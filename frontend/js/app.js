@@ -46,6 +46,8 @@ const state = {
     hidden: hiddenKinds(),         // what the charts leave out: 'Mean', 'Band', 'MEM', 'RRFS'
     load: null,                    // AbortController of the load in progress
     drawn: null,                   // {place, run, date} of the charts on screen
+    status: '',                    // what came of the load, '' while it runs
+    asked: new Map(),              // earlier run switched on -> 'fetching' or 'failed'
     following: true,               // on the latest run: moves on to new ones, until another is picked
     behind: 0,                     // runs back from the latest, which is not out yet (or we are offline)
 };
@@ -320,6 +322,15 @@ function setStatus(text, busy = false) {
     if (busy) elements.status.prepend(Object.assign(document.createElement('span'), { className: 'spinner' }));
 }
 
+/** The load's outcome, or the earlier run still being fetched; a load in progress has its own status */
+function showStatus() {
+    if (!state.status) return;
+    const runs = how => [...state.asked].filter(([, s]) => s === how).map(([run]) => run);
+    const [busy] = runs('fetching');
+    if (busy) setStatus(`Fetching the ${busy}Z run to compare…`, true);
+    else setStatus([state.status, ...runs('failed').map(run => `The ${run}Z run could not be fetched.`)].join(' '));
+}
+
 // ============ Layout ============
 // The key to the charts, each entry a switch for what it names
 const LAYERS = [
@@ -401,6 +412,7 @@ function attachEventHandlers() {
 
     document.querySelectorAll('.download-btn').forEach(btn => {
         btn.addEventListener('click', () => {
+            if (!state.drawn) return;   // still loading: no chart yet
             const param = btn.dataset.params.split(' ').find(p => !$(`card-${p}`).hidden);
             exportChartPng(param,
                 `REFS • ${state.drawn.place.label} • ${state.drawn.run}Z ${state.drawn.date}`,
@@ -485,6 +497,8 @@ async function loadAllCharts() {
     document.title = `${place.label} · Plumes`;
     state.data = {};
     state.previousRuns = {};
+    state.status = '';
+    state.asked.clear();
     // A new run at the same place leaves the last charts up, dimmed; another place's must not stay under its name
     if (state.drawn?.place.path !== place.path || !elements.mainContent.querySelector('.chart-section')) {
         state.drawn = null;
@@ -529,7 +543,8 @@ async function loadAllCharts() {
         renderNextRun();
         if (!params.length) {
             tellSummary(offline ? 'You are offline' : 'No plumes to show');
-            setStatus(`${run}Z run, ${dateText(date)}.`);
+            state.status = `${run}Z run, ${dateText(date)}.`;
+            showStatus();
             elements.ptypeStrip.replaceChildren();
             paintField();
             elements.trendText.textContent = '';
@@ -545,7 +560,8 @@ async function loadAllCharts() {
         updateWeatherSummary(ahead);
         paintField();
         const kept = navigator.onLine === false ? 'You are offline: showing the' : 'REFS';
-        setStatus(`${kept} ${run}Z run, ${dateText(date)}.`);
+        state.status = `${kept} ${run}Z run, ${dateText(date)}.`;
+        showStatus();
         elements.lastUpdate.textContent = `Loaded ${new Date().toLocaleTimeString('en-US', {
             hour: 'numeric', minute: '2-digit', timeZone: zone, timeZoneName: 'short'
         })}.`;
@@ -579,6 +595,8 @@ function showMissing(failure, offline) {
 
 const span = (cls, text) => { const e = document.createElement('span'); e.className = cls; e.textContent = text; return e; };
 const endText = x => new Date(x).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', timeZone: zone });
+// Totals count from the cycle, 3 hours before the first point
+const startText = () => endText(cycleEpoch(state.drawn.date, state.drawn.run));
 
 /** What a chart says, over it: the best estimate in its range, on the shared range mark */
 function renderTake(param, data) {
@@ -622,7 +640,7 @@ function renderTake(param, data) {
         return;
     }
     const top = stats.max * 1.15 || 1;
-    box.replaceChildren(one(total && mean.length ? `${endText(mean[0].x)} to ${endText(mean[mean.length - 1].x)}` : type === 'wind' ? 'Peak' : 'Heaviest 3 hours', stats, 0, top));
+    box.replaceChildren(one(total && mean.length ? `${startText()} to ${endText(mean[mean.length - 1].x)}` : type === 'wind' ? 'Peak' : 'Heaviest 3 hours', stats, 0, top));
 }
 
 /** While a run is being built server-side, show how far along it is. Returns a stop fn. */
@@ -699,12 +717,13 @@ const trendParam = () => state.hasSnow ? 'Total-SNO' : 'Total-QPF';
 
 /** An earlier run asked for: the server may have to fetch it first */
 async function comparePast(run, date) {
-    const { place, load: { signal } } = state, was = elements.status.textContent;
-    setStatus(`Fetching the ${run}Z run to compare…`, true);
+    const { place, load: { signal } } = state;
+    state.asked.set(run, 'fetching');
+    showStatus();
     const all = await fetchRun(place.path, run, date, signal).catch(() => null);
     if (signal.aborted) return;
-    setStatus(all ? was : `${was} The ${run}Z run could not be fetched.`);
-    if (all) state.previousRuns[run] = all; else state.visibleRuns[run] = false;
+    if (all) { state.asked.delete(run); state.previousRuns[run] = all; } else { state.asked.set(run, 'failed'); state.visibleRuns[run] = false; }
+    showStatus();
     renderLayers();
     rebuildCharts();
 }
@@ -738,7 +757,7 @@ function updateWeatherSummary(odds) {
         return { min, mean: mid, max };
     };
     const snow = amount('snow', 'Total-SNO'), rain = amount('rain', 'Total-QPF');
-    const when = !end ? '' : ahead ? `by ${endText(end)}` : `from ${endText(mean[0].x)} to ${endText(end)}`;
+    const when = !end ? '' : ahead ? `by ${endText(end)}` : `from ${startText()} to ${endText(end)}`;
     let lead, stats, digits;
     // Likely: even the low end of the range has some
     if (snow && snow.max >= 0.5) [lead, stats, digits] = [snow.min >= 0.1 ? 'Snow likely' : 'Snow possible', snow, 1];
