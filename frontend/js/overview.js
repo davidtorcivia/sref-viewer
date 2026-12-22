@@ -22,7 +22,7 @@ import { store, getLatestRunWithDate, previousCycle } from './config.js?v=__V__'
 import { applySiteSettings } from './site.js?v=__V__';
 import {
     hourlyRows, condition, nowcast, sunAltitude, sunPosition, sunTimes, moonPhase, moonPath, humidity, feelsLike,
-    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, likely, settled, interp, rebase, rememberDays, whatChanged,
+    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, likely, settled, interp, rebase, rememberDays, whatChanged, near5,
 } from './forecast.js?v=__V__';
 import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldColor } from './signal.js?v=__V__';
 import * as U from './units.js?v=__V__';
@@ -527,11 +527,16 @@ async function renderPlace(place, quiet = false) {
     };
     tell(null);
     const minutes = el('div', 'sg-minutes');   // empty (hidden) unless rain is due within the nowcast's two hours
+    const bolt = el('p', 'sg-bolt');           // empty (hidden) unless lightning struck within 30 miles
+    bolt.setAttribute('role', 'status');
+    storyBox.append(bolt);
     heroText.append(storyBox, minutes);
     const showMinutes = nc => {
         if (seq !== renderSeq) return;
         tell(nc);
         minutes.replaceChildren(...minuteBars(minutes, nc));
+        const said = strikeParts(nc?.lightning);
+        if (said.map(n => n.textContent).join() !== [...bolt.children].map(n => n.textContent).join()) bolt.replaceChildren(...said);
     };
     nowcastFor(place).then(showMinutes);
     // a scan every 2 minutes; the minutes move on with it
@@ -767,6 +772,20 @@ function showHero({ label, num, marks, f }, t) {
 // "12 min ago", "1 h 35 min ago"
 const ago = min => (min < 60 ? `${min} min ago` : `${Math.floor(min / 60)} h${min % 60 ? ` ${min % 60} min` : ''} ago`);
 
+// Lightning within 30 miles in the last half hour: how far, whether it is coming, the odds of it within 10 miles
+function strikeParts(l, now = Date.now()) {
+    if (l?.km == null || l.km > 48.3 || now - l.time * 1000 > 15 * 60000) return [];
+    const far = Math.round(U.distance(l.km, units)), unit = U.distanceUnit(units);
+    const out = [el('b', null, `Lightning ${far < 1 ? `within 1 ${unit}` : `${far} ${unit} ${compass(l.bearing)}`}`)];
+    if (!l.recent) out.push(el('span', null, 'in the last 30 min'));
+    else if (l.coming) out.push(el('span', null, 'approaching'));
+    if (l.p60 >= 10) {
+        const odds = [[l.p30, '30 min'], [l.p60, '1 h']].filter(([p]) => p >= 10).map(([p, t]) => `${Math.min(95, near5(p))}% in ${t}`);
+        out.push(el('span', null, `within ${U.near(10, units)}: ${odds.join(', ')}`));
+    }
+    return out;
+}
+
 // The next hours (the radar, then HRRR) as a bar a minute, from now: height the rain rate;
 // nothing when they stay dry
 function minuteBars(box, nc, now = Date.now()) {
@@ -809,8 +828,8 @@ function story(f, nc = null) {
     const name = d => (Math.round((d.t - zNoon(now)) / 86400000) <= 6 ? zDate(d.t, { weekday: 'long' }) : zDate(d.t, { month: 'short', day: 'numeric' }));
     const days = outlook(f.days, zDay(now), name, wetSoon);
     // the radar knows better than the model's hour whether it is raining now
-    const radarSays = nc && (f.cond.key === 'rain' || f.cond.key === 'snow');
-    const cond = radarSays ? (nc.rain ? '' : sky(f.nowRow?.cloud ?? 0, f.night)) : f.cond.label;
+    const radarSays = nc && ['rain', 'snow', 'storm'].includes(f.cond.key);
+    const cond = nc?.lightning?.recent && nc.lightning.km <= 16 ? 'Thunderstorms' : radarSays ? (nc.rain ? '' : sky(f.nowRow?.cloud ?? 0, f.night)) : f.cond.label;
     const pick = oddsPick(f.raw.odds);
     const odds = pick && pick.by > now ? oddsText(pick) : '';
     // "Snow likely Wednesday (100%)", "Chance of rain Sunday, 40%": the day leads, its chance follows
@@ -1525,7 +1544,7 @@ function oddsSection(f) {
     return sec;
 }
 
-// Freezes, gusts, ice and rain turning to snow
+// Thunderstorms, hail, damaging wind, freezes, gusts, ice and rain turning to snow
 function likelySection(f) {
     const things = likely(f.days, f.raw.everyday, Date.now());
     if (!things.length) return null;
@@ -1541,14 +1560,18 @@ function likelySection(f) {
         const [a, b] = [Math.max(Date.now(), ms - 3 * HOUR), ms + 3 * HOUR].map(zPart), [d1] = a.split(' '), [d2, p2] = b.split(' ');
         return a === b ? a : `${a} to ${d1 === d2 ? p2 : b}`;
     };
+    const hazard = name => [`${name} within ${U.near(25, units)}`, r => [percent(r.chance), r.start <= Date.now() ? `by ${at(r.end)}` : span(r.start, r.end)]];
     const show = {
+        thunder: () => ['Thunderstorms', r => [percent(r.chance), r.start <= Date.now() ? `by ${at(r.end)}` : span(r.start, r.end)]],
+        hail: () => hazard(`Hail ${units.precip === 'mm' ? '25 mm' : '1"'} or more`),
+        wind: () => hazard('Damaging wind'),
         freeze: () => ['Freeze', r => [percent(r.chance), night(r.key)]],
         gust: t => [`Gusts over ${windStr(t.mph)}`, r => [percent(r.chance), r.start <= Date.now() ? `by ${at(r.end)}` : span(r.start, r.end)]],
         ice: () => ['Ice (NOAA)', r => [r.possible ? 'Possible' : 'Slight chance', span(Math.max(r.start, Date.now()), r.end)]],
         to_snow: () => ['Rain to snow', r => ['Possible', about(r.at)]],
     };
     const sec = el('section', 'sg-likely');
-    sec.setAttribute('aria-label', 'Freeze, wind and ice');
+    sec.setAttribute('aria-label', 'Storms, freeze, wind and ice');
     for (const t of things) {
         const [name, say] = show[t.key](t);
         const box = el('div', `sg-like is-${t.key}`);
@@ -1556,7 +1579,7 @@ function likelySection(f) {
         for (const r of t.rows) {
             const [value, when] = say(r);
             const p = el('p');
-            p.append(el('b', null, value), el('span', null, when));
+            p.append(el('b', r.high ? 'is-high' : null, value), el('span', null, when));
             box.append(p);
         }
         sec.append(box);
@@ -1666,6 +1689,9 @@ function amountRange(d, full = false, snowy = d.snowy) {
     return r[0] < (snowy ? 0.1 : 0.01) ? `up to ${say(r[1])}` : U.span(say(r[0]), say(r[1]));
 }
 
+// To 5%, and to 10% from the fifth day on
+const thunderText = d => { const to = d.t - zNoon(Date.now()) > 3.5 * 86400000 ? 10 : 5; return `${to * Math.round(d.thunder / to)}%`; };
+
 // The day opened: hour by hour where the hourly forecast reaches (temperature, cloud cover, rain),
 // else the NBM day's cloud cover, wind and rain
 function dayMore(d, f) {
@@ -1725,14 +1751,16 @@ function dayMore(d, f) {
         if (d.wind != null) stat('Wind', windText(null, d.wind));
         if (gusty(d.wind, d.gust)) stat('Gusts', windStr(d.gust));
         if (d.pop != null) stat(`Chance of ${snow ? 'snow' : 'rain'}`, popText(d.pop), d.pop);
+        if (d.thunder >= 15) stat('Thunderstorms', thunderText(d), d.thunder);
         if (d.qpf >= 0.01 || snow || wetRange) stat(snow ? 'Snow' : 'Rain', wetSay);
         else if ((d.pop ?? 0) < 20) stat('Rain', 'Dry');
         if (wetRange.startsWith('up to')) wetRange = '';   // said in full
         inner.append(stats);
     }
-    if (d.hiRange || d.loRange || wetRange || (!snow && d.snow >= 0.1)) {
+    const thunder = d.thunder >= 15 && inner.querySelector('.sg-ribbon') ? `Thunderstorms ${thunderText(d)}. ` : '';
+    if (d.hiRange || d.loRange || wetRange || thunder || (!snow && d.snow >= 0.1)) {
         const say = (k, v, r) => (v == null || !r ? '' : `${k} ${deg(v)} (${U.span(deg(r[0]), deg(r[1]))}). `);
-        inner.append(el('p', 'sg-day-odds', `${say('High', d.hi, d.hiRange)}${say('Low', d.lo, d.loRange)}${wetRange ? `${snow ? 'Snow' : 'Rain'} ${wetRange.startsWith('up to') ? wetRange : `${wetSay} (${wetRange})`}. ` : ''}${!snow && d.snow >= 0.1 ? `Snow ${amountRange(d, true, true) || rain(d.snow, true)}.` : ''}`));
+        inner.append(el('p', 'sg-day-odds', `${say('High', d.hi, d.hiRange)}${say('Low', d.lo, d.loRange)}${wetRange ? `${snow ? 'Snow' : 'Rain'} ${wetRange.startsWith('up to') ? wetRange : `${wetSay} (${wetRange})`}. ` : ''}${thunder}${!snow && d.snow >= 0.1 ? `Snow ${amountRange(d, true, true) || rain(d.snow, true)}.` : ''}`));
     }
     box.append(inner);
     return box;
@@ -2347,10 +2375,11 @@ function renderAlerts(note = !alertsBusy ? '' : mine ? 'Saving\u2026' : 'Loading
             return choice(label, [[0, 'Off'], ...amounts.map(a => [a, amountText(a, kind === 'snow')])], have.find(is)?.amount ?? 0,
                 amount => set(is, amount && { type: 'odds', kind, amount, chance: ALERT_CHANCE }));
         };
-        const soon = a => a.type === 'soon';
+        const soon = a => a.type === 'soon', strikes = a => a.type === 'lightning';
         const box = el('fieldset', 'setting-alert');
         box.append(el('legend', null, p.name),
             choice('Rain or snow about to start', [[false, 'Off'], [true, 'On']], have.some(soon), on => set(soon, on && { type: 'soon', within: 20 })),
+            ...(p.lat > 24 ? [choice(`Lightning within ${U.near(15, units)}`, [[false, 'Off'], [true, 'On']], have.some(strikes), on => set(strikes, on && { type: 'lightning' }))] : []),
             odds('rain', `Rain, ${ALERT_CHANCE}% chance of`, [0.25, 0.5, 1, 2]), odds('snow', `Snow, ${ALERT_CHANCE}% chance of`, [1, 3, 6, 12]));
         parts.push(box);
     }

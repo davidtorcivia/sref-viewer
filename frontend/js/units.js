@@ -43,6 +43,12 @@ export function precip(inches, u, snow = false) {
     return `${inches.toFixed(snow ? 1 : 2)}"`;
 }
 
+// Distances go with the amounts: miles beside inches, km beside mm
+export const distanceUnit = u => (u.precip === 'mm' ? 'km' : 'mi');
+export const distance = (km, u) => (u.precip === 'mm' ? km : km / 1.609344);
+/** A round distance in miles, as round in km: "10 mi", "15 km" */
+export const near = (miles, u) => (u.precip === 'mm' ? `${5 * Math.round(miles * 1.609344 / 5)} km` : `${miles} mi`);
+
 // timeZone: the place's IANA zone; undefined formats in the device's
 export function clock(ms, u, minutes = true, timeZone) {
     const opts = { timeZone, ...(u.clock === '24'

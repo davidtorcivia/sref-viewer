@@ -20,6 +20,9 @@ const assert = require('node:assert/strict');
     assert.equal(f.condition(row(0, { qpf: 0.15 }), false).label, 'Rain');
     assert.equal(f.condition(row(0, { qpf: 0.05, snowy: true }), false).label, 'Snow');
     assert.equal(f.condition(row(0, { dbz: 55, qpf: 0.4 }), false).key, 'storm');
+    const storm = more => f.condition(row(0, { dbz: 25, qpf: 0.1, ...more }), false).key;
+    assert.deepEqual([storm({ thunder: 30 }), storm({ thunder: 29 }), storm({ thunder: 60, dbz: 10 }), storm({ thunder: 60, snowy: true }), storm({ thunder: 5, dbz: 55 })],
+        ['storm', 'rain', 'rain', 'snow', 'rain'], 'the chance of thunder decides where there is one');
 
     // Next-precipitation sentence
     const dry = Array.from({ length: 24 }, (_, i) => row(i));
@@ -167,6 +170,8 @@ const assert = require('node:assert/strict');
     assert.equal(nd[0].key, '2026-10-4');
     assert.equal(nd[0].cond.key, 'rain');
     assert.equal(nd[1].cond.key, 'partly', 'a 20% chance does not make a rain day');
+    const td = f.nbmDays([[40, 'rain'], [39, null], [80, 'snow']].map(([thunder, ptype]) => ({ date: '2026-10-04', hi: 71, lo: 62, pop_day: 37, qpf: 0.65, ptype, cloud: 77, thunder })));
+    assert.deepEqual(td.map(d => d.cond.key), ['storm', 'rain', 'snow']);
 
     // Twilight: each crossing is where the sun's altitude equals the target, in order through the day
     const day0 = Date.parse('2026-09-28T16:00:00Z');
@@ -333,5 +338,14 @@ const assert = require('node:assert/strict');
         { key: 'to_snow', rows: [{ at: (T0 + 7200) * 1000 }] }]);
     assert.deepEqual(f.likely([day('a', 30, 98, 33), day('b', 60, 2, 30), day('c', 60, null, 60)], null, T0 * 1000), []);
     assert.deepEqual(f.likely([], { ...every, gusts: [] }, (T0 + 90000) * 1000), [], 'over');
+    // Thunderstorms: the three likeliest windows in order, to 5%; SPC's hail and wind as they come
+    const win = (k, chance) => ({ start: T0 + k * 21600, end: T0 + (k + 1) * 21600, chance });
+    const slot = (k, chance) => ({ start: win(k).start * 1000, end: win(k).end * 1000, chance });
+    assert.deepEqual(f.likely([], { thunder: [win(-1, 90), win(0, 7), win(1, 42), win(2, 13), win(4, 29), win(5, 11), win(8, 70)],
+        severe: [{ hazard: 'wind', level: 15, chance: 40, start: T0, end: T0 + 9000 }, { hazard: 'hail', level: 5, chance: 5, start: T0, end: T0 }] }, T0 * 1000), [
+        { key: 'thunder', rows: [slot(1, 0.4), slot(2, 0.15), slot(4, 0.3)] },
+        { key: 'wind', rows: [{ start: T0 * 1000, end: (T0 + 9000) * 1000, chance: 0.4, high: true }] }]);
+    const M10 = { precip: 'mm' }, IN = { precip: 'in' };
+    assert.deepEqual([u.near(10, IN), u.near(10, M10), u.near(25, M10), Math.round(u.distance(19.3, IN)), u.distanceUnit(M10)], ['10 mi', '15 km', '40 km', 12, 'km']);
     console.log('Forecast checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

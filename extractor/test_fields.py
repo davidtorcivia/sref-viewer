@@ -253,13 +253,15 @@ X.field_arrays = real_arrays
 assert [X.nbm_step(m, 24) for m in X.DAILY_MSGS] == \
     ['24 hour fcst', '24 hour fcst', '24 hour fcst', '18-24 hour acc fcst', '18-24 hour acc fcst',
      '18-24 hour acc fcst', '12-24 hour max fcst', '12-24 hour min fcst', '12-24 hour acc fcst:prob >0.254',
-     '12-24 hour max fcst:ens std dev', '12-24 hour min fcst:ens std dev', '18-24 hour acc fcst:prob >0.254']
+     '12-24 hour max fcst:ens std dev', '12-24 hour min fcst:ens std dev', '18-24 hour acc fcst:prob >0.254',
+     '18-24 hour acc fcst:probability forecast']
 assert X.nbm_step('APCP', 6) == '0-6 hour acc fcst' and X.nbm_step('TMAX', 264) == '252-264 hour max fcst'
 # 12 h windows end at 00z (TMAX, day PoP) and 12z (TMIN, night PoP), never before the run
 has = lambda c, m: [fh for fh in range(6, 49, 6) if X.nbm_has(c, m, fh)]
 assert has('00', 'TMAX') == [24, 48] and has('00', 'TMIN') == [12, 36] and has('00', 'POP12') == [12, 24, 36, 48]
 assert has('12', 'TMAX') == [12, 36] and has('12', 'TMIN') == [24, 48] and has('06', 'TMAX') == [18, 42]
 assert has('00', 'APCP') == list(range(6, 49, 6))
+assert X.nbm_has('00', 'TSTM', 192) and not X.nbm_has('00', 'TSTM', 198) and X.nbm_has('00', 'APCP', 264)
 assert X.nbm_has('00', 'ICE', 54) and not X.nbm_has('00', 'ICE', 60)
 
 # .idx matching: a probability row listed before the plain one, percentile
@@ -293,11 +295,19 @@ assert ranges == ['bytes=400-499', 'bytes=200-299', 'bytes=600-699', 'bytes=700-
 hours = list(X.CROPS['nbm'][1])
 value = {'TMAX': lambda fh: 300 + fh / 12, 'TMIN': lambda fh: 280 + fh / 12, 'POP12': lambda fh: fh,
          'APCP': lambda fh: 2.54, 'ASNOW': lambda fh: 0.3 if fh == 42 else 0, 'FICEAC': lambda fh: 0,
-         'TMAXSD': lambda fh: 2, 'TMINSD': lambda fh: 1.5, 'TCDC': lambda fh: fh % 24 * 4, 'ICE': lambda fh: 50, 'WIND': lambda fh: fh / 6, 'GUST': lambda fh: fh / 3}
+         'TMAXSD': lambda fh: 2, 'TMINSD': lambda fh: 1.5, 'TCDC': lambda fh: fh % 24 * 4, 'ICE': lambda fh: 50, 'TSTM': lambda fh: 50, 'WIND': lambda fh: fh / 6, 'GUST': lambda fh: fh / 3}
 series = lambda cycle, msgs: {m: np.array([value[m](fh) if X.nbm_has(cycle, m, fh) else np.nan for fh in hours])
                               for m in msgs}
 rows = X.daily_rows(X.frame_time('nbm', '20260928', '00', 0), hours, series('00', X.DAILY_MSGS))
 by = {r['date']: r for r in rows}
+# The chance of a thunderstorm beside the hours and days it is given for: windows end at 00, 06, 12 and 18z
+_run = X.frame_time('nbm', '20260928', '00', 0)
+_tstm = [(_run + fh * 3600, 40.0 if fh == 24 else 5.0) for fh in range(6, 193, 6)]
+_h, _d = X.with_thunder({'start': _run, 'step': 3600, 'tmp': [60] * 200}, rows, _tstm, X.DAILY_TZ, _run)
+assert _h['thunder'][:1] + _h['thunder'][18:26] == [None, 3, 42, 42, 42, 42, 42, 42, 3] and _h['thunder'][193:] == [None] * 7, _h['thunder']
+_t = {d['date']: d.get('thunder') for d in _d}
+assert _t['2026-09-28'] > 35 > 20 > _t['2026-09-29'] and _t['2026-10-04'] and not any(v for k, v in _t.items() if k > '2026-10-04'), _t
+assert X.with_thunder(None, None, _tstm, X.DAILY_TZ, _run) == (None, None) and X.with_thunder(None, rows, [], X.DAILY_TZ, _run) == (None, rows)
 assert [r['date'] for r in rows] == [f'2026-09-{d}' for d in (28, 29, 30)] + [f'2026-10-{d:02d}' for d in range(1, 9)]
 d = by['2026-09-28']
 # TMAX 12z-00z ends at f024, TMIN 00z-12z at f012; day PoP ends at f024, night PoP at f012

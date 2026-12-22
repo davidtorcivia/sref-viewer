@@ -54,6 +54,7 @@ import eccodes as ec
 import numpy as np
 
 import members
+import storms
 from grib import (earth_winds, fetch_idx_fields, grid_ij, grid_params, grid_values, http_exists,
                   http_get, sample)
 
@@ -186,6 +187,8 @@ def nbm_step(msg, fh):
         return f'{fh - 12}-{fh} hour acc fcst:prob >0.254'
     if msg in ('POP06', 'ICE'):
         return f'{fh - 6}-{fh} hour acc fcst:prob >0.254'
+    if msg == 'TSTM':
+        return f'{fh - 6}-{fh} hour acc fcst:probability forecast'
     if msg in ('APCP', 'ASNOW', 'FICEAC'):
         return f'{fh - 6}-{fh} hour acc fcst'
     return f'{fh} hour fcst'
@@ -215,7 +218,7 @@ SOURCES = {
             'levels': {'TMAX': '2 m above ground', 'TMIN': '2 m above ground', 'POP12': 'surface',
                        'APCP': 'surface', 'ASNOW': 'surface', 'FICEAC': 'surface', 'TCDC': 'surface',
                        'WIND': '10 m above ground', 'GUST': '10 m above ground',
-                       'TMAXSD': '2 m above ground', 'TMINSD': '2 m above ground', 'ICE': 'surface'},
+                       'TMAXSD': '2 m above ground', 'TMINSD': '2 m above ground', 'ICE': 'surface', 'TSTM': 'surface'},
             'names': {'POP12': 'APCP', 'TMAXSD': 'TMAX', 'TMINSD': 'TMIN', 'ICE': 'FICEAC'},
             'step': nbm_step},
     # NBM's rain percentiles, out 6 h after the rest of a run, with that run's own 6-hourly amounts
@@ -789,7 +792,7 @@ _tiles_lock = threading.Lock()
 # NBM messages for the daily forecast, every 6 hours to the last. 12 h
 # windows (TMAX, TMIN and their spreads, POP12) end at 00z and 12z only; amounts are 6 h.
 # New messages go last: crops cut before them still read right.
-DAILY_MSGS = ('TCDC', 'WIND', 'GUST', 'APCP', 'ASNOW', 'FICEAC', 'TMAX', 'TMIN', 'POP12', 'TMAXSD', 'TMINSD', 'ICE')
+DAILY_MSGS = ('TCDC', 'WIND', 'GUST', 'APCP', 'ASNOW', 'FICEAC', 'TMAX', 'TMIN', 'POP12', 'TMAXSD', 'TMINSD', 'ICE', 'TSTM')
 DAILY_LAST = 264
 # NBM hourly guidance (calibrated to observations) leads the hourly forecast; RRFS carries on past it
 # and keeps precipitation, snow and radar throughout.
@@ -805,7 +808,7 @@ def nbm_has(cycle, msg, fh):
     ends = {'TMAX': (0,), 'TMAXSD': (0,), 'TMIN': (12,), 'TMINSD': (12,), 'POP12': (0, 12)}.get(msg)
     if ends:
         return fh >= 12 and end in ends
-    return msg != 'ICE' or fh <= 54
+    return fh <= {'ICE': 54, 'TSTM': 192}.get(msg, DAILY_LAST)
 
 
 # Where the 24 h rain percentiles used here end, per cycle: at 06z, as the days do, while NBM has those, then at 12z
@@ -1064,7 +1067,7 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
     days = {}
     for msg, vals in v.items():
         for fh, x in zip(hours, vals):
-            if np.isnan(x) or msg == 'ICE':
+            if np.isnan(x) or msg in ('ICE', 'TSTM'):
                 continue
             if msg in ('TMP', 'POP06'):
                 at = datetime.fromtimestamp(start + (fh - (3 if msg == 'POP06' else 0)) * 3600, tz)
@@ -1120,6 +1123,29 @@ def ice_windows(date, cycle, lat, lon, now):
     ice = {} if s is None else dict(zip(DAILY_MSGS, s)).get('ICE', [])
     ends = [frame_time('nbm', date, cycle, fh) for fh in CROPS['nbm'][1]]
     return [{'start': b - 6 * 3600, 'end': b, 'pct': round(float(x))} for b, x in zip(ends, ice) if b > now and x >= 5]
+
+
+def thunder_windows(date, cycle, lat, lon):
+    """[(end of a 6 h window, NBM's chance (%) of a thunderstorm in it)] of a run."""
+    s = crop_series(load_crop(crop_path('nbm', date, cycle, forecast_tile(lat, lon))), lat, lon)
+    tstm = {} if s is None else dict(zip(DAILY_MSGS, s)).get('TSTM', [])
+    return [(frame_time('nbm', date, cycle, fh), float(x)) for fh, x in zip(CROPS['nbm'][1], tstm) if not np.isnan(x)]
+
+
+def with_thunder(hourly, daily, tstm, tz, now):
+    """The chance (%) of lightning within 10 miles beside each hour (of the 6 h window it is in) and each day."""
+    if not tstm:
+        return hourly, daily
+    chance = [(b, round(storms.window_chance(p))) for b, p in tstm]
+    if hourly:
+        at = lambda t: next((c for b, c in chance if b - 6 * 3600 < t <= b), None)
+        hourly = {**hourly, 'thunder': [at(hourly['start'] + i * hourly['step']) for i in range(len(hourly['tmp']))]}
+    out = []
+    for d in daily or []:
+        a, b = day_amounts(d['date'], tz)
+        p = storms.day_chance([w for w in tstm if a < w[0] <= b], now)
+        out.append(d if p is None else {**d, 'thunder': round(p)})
+    return hourly, out or daily
 
 
 def rain_quantiles(date, cycle, lat, lon):
@@ -1462,6 +1488,11 @@ def forecast(lat, lon, tz=DAILY_TZ):
         before = datetime.strptime(daily[0]['date'], '%Y-%m-%d') - timedelta(days=1)
         hi = day_extremes(hourly, pts, before.strftime('%Y-%m-%d'), tz).get('hi')
         more['hi_before'] = hi and nearest(hi[0])
+    if dom == 'conus':
+        t, tstm = time.time(), thunder_windows(*drun, lat, lon) if drun else []
+        hourly, daily = with_thunder(hourly, daily, tstm, tz, t)
+        more = {**(more or {}), 'severe': storms.severe(lat, lon, t), 'thunder': [
+            {'start': b - 6 * 3600, 'end': b, 'chance': round(storms.window_chance(p))} for b, p in tstm if t < b < t + 54 * 3600]}
     return {'lat': lat, 'lon': lon, 'now': now, 'hourly': hourly, 'building': building,
             'daily': daily or None, 'daily_run': ''.join(drun) if daily else None, 'daily_building': daily_building,
             'odds': members.odds(pts[0], time.time()) if pts else None,
@@ -3226,7 +3257,12 @@ def nowcast(lat, lon):
     if not times:
         raise NotPublished
     t = times[-1]
-    return nowcast_at(t, nc_rev(t), lat, lon)
+    out = nowcast_at(t, nc_rev(t), lat, lon)
+    if place_domain(lat, lon) != 'conus':
+        return out
+    f = mrms_flow_array(mrms_mean_flow(t), 'conus').astype(np.float32)
+    path = [(MRMS_NORTH - r * MRMS_RES, MRMS_WEST + c * MRMS_RES) for r, c in nc_path(f, lat, lon, 60)]
+    return {**out, 'lightning': storms.lightning(lat, lon, path, time.time())}
 
 
 def nc_train(t):
@@ -3613,6 +3649,8 @@ if __name__ == '__main__':
     threading.Thread(target=preload_fields if FIELD_PRELOAD else purge_fields, daemon=True).start()
     for d in MRMS_GRIDS:
         threading.Thread(target=mrms_poller, args=(d,), daemon=True).start()
+    for poller in (storms.strike_poller, storms.outlook_poller):
+        threading.Thread(target=poller, daemon=True).start()
     threading.Thread(target=nx_poller, daemon=True).start()
     threading.Thread(target=hrrr_poller, daemon=True).start()
     threading.Thread(target=hrrr_poller, args=('hi',), daemon=True).start()

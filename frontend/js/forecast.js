@@ -11,14 +11,15 @@ import * as Z from './zone.js?v=__V__';
 
 const PRECIP_IN = 0.01;     // in/hr that counts as precipitating
 const ECHO_DBZ = 20;        // simulated reflectivity that counts as precipitating
-const STORM_DBZ = 50;       // convective cores
+const STORM_DBZ = 50;       // convective cores: says little, for where there is no chance of thunder (Hawaii)
+const STORM_HOUR = 30, STORM_DAY = 40;   // % chance of lightning within 10 miles that names an hour with rain, a day
 
-/** Hourly rows {t (ms), tmp, dpt, wind, dir, gust, cloud, qpf, snow, snowy, dbz} */
+/** Hourly rows {t (ms), tmp, dpt, wind, dir, gust, cloud, qpf, snow, snowy, dbz, thunder (%, null not given)} */
 export function hourlyRows(h) {
     return h.tmp.map((tmp, i) => ({
         t: (h.start + i * h.step) * 1000, tmp, dpt: h.dpt[i], wind: h.wind[i], dir: h.dir[i],
         gust: h.gust[i], cloud: h.cloud[i], qpf: h.qpf[i] ?? 0, snow: h.snow[i] ?? 0,
-        snowy: h.snowflag[i], dbz: h.dbz[i] ?? -30,
+        snowy: h.snowflag[i], dbz: h.dbz[i] ?? -30, thunder: h.thunder?.[i] ?? null,
     })).filter(r => r.tmp !== null);
 }
 
@@ -45,7 +46,7 @@ const isWet = r => r.qpf >= PRECIP_IN || r.dbz >= ECHO_DBZ;
  */
 export function condition(r, night) {
     if (isWet(r)) {
-        if (r.dbz >= STORM_DBZ && !r.snowy) return { key: 'storm', label: 'Thunderstorms' };
+        if (!r.snowy && (r.thunder == null ? r.dbz >= STORM_DBZ : r.dbz >= ECHO_DBZ && r.thunder >= STORM_HOUR)) return { key: 'storm', label: 'Thunderstorms' };
         if (r.snowy) return { key: 'snow', label: r.qpf >= 0.1 ? 'Heavy snow' : r.qpf >= 0.03 ? 'Snow' : 'Light snow' };
         return { key: 'rain', label: r.qpf >= 0.3 ? 'Heavy rain' : r.qpf >= 0.1 ? 'Rain' : 'Light rain' };
     }
@@ -245,6 +246,9 @@ export function whatChanged(seen, days, todayKey, now) {
     return top;
 }
 
+/** A chance (%) as shown for thunderstorms: they are not good to a point */
+export const near5 = p => 5 * Math.round(p / 5);
+
 /** "Thursday night": the part of the day holding ms, small hours counted with the evening before */
 export function dayPart(ms, weekday, hour) {
     const h = hour(ms);
@@ -253,12 +257,22 @@ export function dayPart(ms, weekday, hour) {
 }
 
 /**
- * Freezes, strong gusts, ice and rain turning to snow, those worth a mention: [{key, mph?, rows}]. days: nbmDays()
+ * Thunderstorms, hail, damaging wind, freezes, strong gusts, ice and rain turning to snow, those worth a mention: [{key, mph?, rows}]. days: nbmDays()
  * with their keys and `before`, the high of the day before; every: the forecast's `everyday`. A freeze counts
  * where the days around it thaw.
  */
 export function likely(days, every, now) {
     const out = [];
+    // the likeliest 6 h windows, in order
+    const thunder = (every?.thunder || []).map(w => ({ start: w.start * 1000, end: w.end * 1000, chance: near5(w.chance) / 100 }))
+        .filter(w => w.chance >= 0.1 && w.end > now && w.start < now + 48 * 3600000)
+        .sort((a, b) => b.chance - a.chance || a.start - b.start).slice(0, 3).sort((a, b) => a.start - b.start);
+    if (thunder.length) out.push({ key: 'thunder', rows: thunder });
+    for (const hazard of ['hail', 'wind']) {
+        const rows = (every?.severe || []).filter(o => o.hazard === hazard && o.end * 1000 > now)
+            .map(o => ({ start: o.start * 1000, end: o.end * 1000, chance: o.chance / 100, high: o.level >= 15 }));
+        if (rows.length) out.push({ key: hazard, rows });
+    }
     const nights = days.map(d => ({ key: d.key, chance: d.freeze / 100, warm: Math.max(d.hi ?? -99, d.before ?? -99) }))
         .filter(n => n.chance >= 0.05 && n.warm >= 40).slice(0, 2);
     if (nights.length) out.push({ key: 'freeze', rows: nights.map(({ key, chance }) => ({ key, chance })) });
@@ -500,12 +514,12 @@ export function nbmDays(daily) {
         const t = new Date(y, m - 1, day, 12).getTime();
         const wet = (d.pop_day ?? 0) >= 30 && (d.qpf ?? 0) >= 0.01;
         const c = d.cloud ?? 50;
-        const cond = wet ? (d.ptype === 'snow' ? { key: 'snow', label: 'Snow' } : { key: 'rain', label: d.ptype === 'ice' ? 'Freezing rain' : 'Rain' })
+        const cond = d.thunder >= STORM_DAY && d.ptype !== 'snow' ? { key: 'storm', label: 'Thunderstorms' } : wet ? (d.ptype === 'snow' ? { key: 'snow', label: 'Snow' } : { key: 'rain', label: d.ptype === 'ice' ? 'Freezing rain' : 'Rain' })
             : c < 25 ? { key: 'clear', label: 'Sunny' } : c < 60 ? { key: 'partly', label: 'Partly cloudy' } : { key: 'cloudy', label: 'Cloudy' };
         const snowy = (d.snow ?? 0) >= 0.1 && (d.ptype == null || d.ptype === 'snow');
         return { key: dayKey(t), t, hi: d.hi, lo: d.lo, hiRange: d.hi_range ?? null, loRange: d.lo_range ?? null,
             qpfRange: d.qpf_range ?? null, snowRange: d.snow_range ?? null,   // [low, high] inches, 8 in 10
-            pop: d.pop_day, qpf: d.qpf ?? null, snow: d.snow ?? null, snowy, freeze: d.freeze ?? null, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
+            pop: d.pop_day, qpf: d.qpf ?? null, snow: d.snow ?? null, snowy, freeze: d.freeze ?? null, thunder: d.thunder ?? null, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
     });
 }
 

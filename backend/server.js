@@ -1382,7 +1382,7 @@ app.get('/api/radar/alerts', async (req, res) => {
 });
 
 // ============ Push alerts ============
-// Rain or snow about to start, and the odds of an amount, sent to the devices that asked (Web Push).
+// Rain or snow about to start, lightning nearby, and the odds of an amount, sent to the devices that asked (Web Push).
 // A device is known by its push endpoint, which works like a password: whoever holds it can read and
 // change that device's alerts. So it comes in request bodies only, and is never logged or listed.
 const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');   // what every subscription is tied to: losing it loses them all
@@ -1464,7 +1464,11 @@ function cleanAlert(a) {
         if (!Number.isInteger(within) || within < 5 || within > 60) throw refuse(400, 'within is 5 to 60 (minutes)');
         return { type: 'soon', ...place, within };
     }
-    if (a.type !== 'odds') throw refuse(400, 'type is soon or odds');
+    if (a.type === 'lightning') {
+        if (lat < 24) throw refuse(400, 'Lightning alerts cover the lower 48');
+        return { type: 'lightning', ...place };
+    }
+    if (a.type !== 'odds') throw refuse(400, 'type is soon, lightning or odds');
     const { kind } = a, amount = typeof a.amount === 'number' ? round2(a.amount) : NaN;
     const chance = Number.isInteger(a.chance ?? 60) ? a.chance ?? 60 : NaN;
     const no = oddsAskError(kind, amount, chance);
@@ -1500,6 +1504,19 @@ function oddsStep(st, o, chance, now) {
     const done = o.chance < Math.max(chance - 10, chance / 2) || now > st.by * 1000 + 12 * HOUR;
     if (st.by && !done) return { send: false, st };
     return o.notify ? { send: true, st: { by: o.by } } : { send: false, st: {} };
+}
+
+// One alert per storm: over after 30 minutes with no strike this near. The strikes it hears of are those that reach
+// the ground, so it goes out from 15 miles off, to be ahead of more of the lightning within 10 (README.md)
+const STRIKE_KM = 24;
+function strikeStep(st, lightning, now) {
+    const near = lightning?.recent && lightning.km <= STRIKE_KM && now - lightning.time * 1000 < 10 * MINUTE;
+    if (!near) return { send: false, st };
+    return { send: !st.at || now - st.at >= 30 * MINUTE, st: { at: now } };
+}
+function strikeText({ km }, precip) {
+    const n = Math.round(precip === 'mm' ? km : km / 1.609344), unit = precip === 'mm' ? 'km' : 'mi';
+    return n < 1 ? `Lightning within 1 ${unit}` : `Lightning ${n} ${unit} away`;
 }
 
 const localMinutes = (now, tz) => {
@@ -1574,10 +1591,10 @@ async function checkPushPlace(key, { lat, lon }, pass) {
     }
     const now = Date.now(), night = quietAt(now, seen.tz);
     // In quiet hours an alert is not looked at: what is still true at 7 AM is told then
-    const awake = type => [...pushStore.devices.values()].filter(d => d.retryAt <= now && !(d.quiet && night))
-        .flatMap(d => d.alerts.filter(a => a.type === type && placeKey(a) === key).map(a => ({ d, a })));
-    const ask = async (type, fetcher, every) => {
-        if (seen[type] > now || !awake(type).length) return null;
+    const awake = (...types) => [...pushStore.devices.values()].filter(d => d.retryAt <= now && !(d.quiet && night))
+        .flatMap(d => d.alerts.filter(a => types.includes(a.type) && placeKey(a) === key).map(a => ({ d, a })));
+    const ask = async (type, wanted, fetcher, every) => {
+        if (seen[type] > now || !awake(...wanted).length) return null;
         try {
             const got = await fetcher({ lat, lon });
             seen[type] = now + every(got) - 30000;   // passes do not come at exact times
@@ -1589,8 +1606,9 @@ async function checkPushPlace(key, { lat, lon }, pass) {
         }
     };
     const [nc, odds, [, forecast]] = await Promise.all([
-        ask('soon', fetchNowcast, n => (n.rain ? PUSH_EVERY_MS : 2 * PUSH_EVERY_MS)),   // dry for 2 hours: every other pass
-        ask('odds', fetchOdds, () => ODDS_EVERY_MS), sharedModules()]);
+        // dry for 2 hours: every other pass, unless it is lightning that is waited for
+        ask('soon', ['soon', 'lightning'], fetchNowcast, n => (n.rain || awake('lightning').length ? PUSH_EVERY_MS : 2 * PUSH_EVERY_MS)),
+        ask('odds', ['odds'], fetchOdds, () => ODDS_EVERY_MS), sharedModules()]);
 
     // (every step from here to the save is synchronous: a device saved meanwhile is seen whole or not at all)
     const sends = [];
@@ -1605,6 +1623,11 @@ async function checkPushPlace(key, { lat, lon }, pass) {
         // TTL: a phone that was off must not hear of rain that has already come
         if (undo) sends.push({ d, type: 'soon', undo: [undo], msg: pushMessage(a, n.text, `soon|${key}`),
             opts: { urgency: 'high', ttl: Math.min(10 * MINUTE, Math.max(MINUTE, n.start * 1000 - now)) } });
+    }
+    if (nc?.lightning) for (const { d, a } of awake('lightning')) {
+        const undo = step(a, strikeStep(a.st, nc.lightning, now));
+        if (undo) sends.push({ d, type: 'soon', undo: [undo], msg: pushMessage(a, strikeText(nc.lightning, d.precip), `lightning|${key}`),
+            opts: { urgency: 'high', ttl: 5 * MINUTE } });
     }
     // Odds that end soon come from an old run: the extractor has stopped getting new ones
     if (odds && odds.times.at(-1) * 1000 - now > 30 * HOUR) {
@@ -1918,4 +1941,4 @@ app.get('/api/og.png', async (req, res) => {
     }
 });
 
-module.exports = { app, loadPush, checkPush, sweep, pushEndpoint, pushSubscription, cleanAlert, soonStep, oddsStep, quietAt, airportOf, parseLatLon, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, shapeOddsNotify, chanceOf, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };
+module.exports = { app, loadPush, checkPush, sweep, pushEndpoint, pushSubscription, cleanAlert, soonStep, strikeStep, strikeText, oddsStep, quietAt, airportOf, parseLatLon, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, shapeOddsNotify, chanceOf, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };

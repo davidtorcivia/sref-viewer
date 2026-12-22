@@ -15,7 +15,7 @@ ENV PYTHONPATH=/opt/cv
 # Two malloc arenas: the pollers' threads each kept their own, the NEXRAD build's
 # transients stranded ~500 MB in them
 ENV MALLOC_ARENA_MAX=2
-COPY extractor.py grib.py calibrate.py members.py stations.json seed.npz /app/
+COPY extractor.py grib.py calibrate.py members.py storms.py stations.json storm_wind.json seed.npz /app/
 ENV PORT=3002
 EXPOSE 3002
 CMD ["python3", "/app/extractor.py"]

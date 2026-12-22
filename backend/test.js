@@ -1,6 +1,6 @@
 // Run: node test.js
 const assert = require('assert');
-const { app, soonStep, oddsStep, quietAt, pushEndpoint, cleanAlert, airportOf, parseLatLon, shapeNotify, oklchHex, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, chanceOf, shapeOddsNotify, pickSettings, takeToken, bucketObservations, zoneByLongitude, validZone } = require('./server');
+const { app, soonStep, strikeStep, strikeText, oddsStep, quietAt, pushEndpoint, cleanAlert, airportOf, parseLatLon, shapeNotify, oklchHex, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, chanceOf, shapeOddsNotify, pickSettings, takeToken, bucketObservations, zoneByLongitude, validZone } = require('./server');
 
 const at = iso => Date.parse(iso);
 
@@ -85,6 +85,19 @@ const at = iso => Date.parse(iso);
     at(458, true);                                                               // two hours without: another
     assert.deepStrictEqual(day, [0, 62, 458]);
     assert.strictEqual(soonStep({}, { notify: false, raining: true }, 1e12).send, false, 'rain already falling');
+}
+
+// Lightning alerts: one per storm, over when none has struck near for half an hour, and none from old or far strikes
+{
+    const M = 60000, T = 1.8e12, told = [];
+    let st = {};
+    const at = (min, km, recent = true, age = 2) => { const now = T + min * M, r = strikeStep(st, km && { km, recent, time: now / 1000 - age * 60 }, now); st = r.st; if (r.send) told.push(min); };
+    at(0, 40); at(2, 24); at(4, 3); at(20, 90); at(33, 10); at(50, 5, false); at(62, 12); at(80, null); at(92, 8);
+    assert.deepStrictEqual(told, [2, 92]);
+    at(200, 5, true, 11);
+    assert.deepStrictEqual(told, [2, 92], 'ten minutes old');
+    assert.deepStrictEqual([[19.3, 'in'], [19.3, 'mm'], [0.5, 'in'], [0, 'mm']].map(([km, u]) => strikeText({ km }, u)),
+        ['Lightning 12 mi away', 'Lightning 19 km away', 'Lightning within 1 mi', 'Lightning within 1 km']);
 }
 
 // Odds alerts: hovering is quiet, well under the chance asked for resets, and so does a storm long past
