@@ -21,8 +21,9 @@
     --track: rgba(20, 19, 18, 0.18);
     --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
     --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%235b5750' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    --tabs-bg: var(--paper);
     --pad: 12px;
-    --bar-h: 40px;
+    --bar-h: 44px;
 }
 
 :root[data-theme="dark"] {
@@ -91,12 +92,38 @@ button {
     pointer-events: auto;
 }
 
+/* the page's name is its tab; kept for screen readers */
+.radar-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+}
+.radar-updated { margin-left: auto; }
+.radar-updated:empty { visibility: hidden; }
+
+.map-note {
+    position: fixed;
+    top: calc(max(var(--pad), env(safe-area-inset-top)) + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9;
+    max-width: calc(100% - 2 * var(--pad));
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: var(--ink);
+    color: var(--paper);
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
 .nav-link,
-.radar-title,
 .radar-updated {
     display: inline-flex;
     align-items: center;
-    height: 40px;
+    height: 44px;
     padding: 0 16px;
     border-radius: 999px;
     background: var(--paper);
@@ -116,18 +143,6 @@ button {
     color: var(--paper);
 }
 
-.back-link {
-    padding-left: 14px;
-}
-
-.radar-title {
-    margin-right: auto;
-    font-size: 19px;
-    font-weight: 800;
-    font-variation-settings: 'wdth' 70;
-    letter-spacing: 0.01em;
-}
-
 .radar-updated {
     color: var(--ink-2);
     font-size: 13px;
@@ -135,7 +150,7 @@ button {
 
 /* Icon shows the theme a click switches to */
 .theme-btn {
-    width: 40px;
+    width: 44px;
     justify-content: center;
     padding: 0;
 }
@@ -170,13 +185,13 @@ button {
     position: fixed;
     left: 50%;
     transform: translateX(-50%);
-    bottom: max(var(--pad), env(safe-area-inset-bottom));
+    bottom: calc(max(var(--pad), env(safe-area-inset-bottom)) + var(--tabbar));
     z-index: 10;
     display: flex;
     align-items: center;
     gap: 6px;
-    width: min(600px, calc(100% - 2 * var(--pad)));
-    padding: 6px 18px 6px 6px;
+    width: min(680px, calc(100% - 2 * var(--pad)));
+    padding: 7px 20px 7px 7px;
     border-radius: 999px;
     background: var(--paper);
 }
@@ -298,18 +313,18 @@ button {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    font-size: 16px;
+    font-size: 19px;
     line-height: 1;
-    font-weight: 700;
-    font-variation-settings: 'wdth' 82;
+    font-weight: 800;
+    font-variation-settings: 'wdth' 68;
 }
 
 .frame-badge {
     flex: none;
     white-space: nowrap;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
     color: var(--ink-2);
 }
 
@@ -324,12 +339,12 @@ button {
 /* ============ Legend + overlay picker ============ */
 .radar-legend {
     position: fixed;
-    top: calc(max(var(--pad), env(safe-area-inset-top)) + 48px);
+    top: calc(max(var(--pad), env(safe-area-inset-top)) + 54px);
     left: max(var(--pad), env(safe-area-inset-left));
     z-index: 10;
-    width: 224px;
-    padding: 10px 12px 12px;
-    font-size: 11px;
+    width: 264px;
+    padding: 10px 14px 14px 10px;
+    font-size: 12px;
     color: var(--ink-2);
     background: var(--paper);
     border-radius: 10px;
@@ -348,7 +363,7 @@ button {
     display: flex;
     align-items: center;
     gap: 10px;
-    height: 40px;
+    height: 44px;
     padding: 0 16px;
     font-size: 14px;
     font-weight: 600;
@@ -366,10 +381,10 @@ button {
 
 .radar-legend[open] .legend-toggle {
     position: absolute;
-    top: 10px;
-    right: 10px;
-    width: 32px;
-    height: 32px;
+    top: 8px;
+    right: 6px;
+    width: 44px;
+    height: 44px;
     padding: 0;
     justify-content: center;
     border-radius: 50%;
@@ -398,14 +413,14 @@ button {
 .overlay-select {
     -webkit-appearance: none;
     appearance: none;
-    width: calc(100% - 40px);
-    height: 32px;
-    padding: 0 28px 0 12px;
+    width: calc(100% - 42px);
+    height: 40px;
+    padding: 0 30px 0 14px;
     border: 0;
     border-radius: 999px;
     font: inherit;
-    font-size: 14px;
-    font-weight: 600;
+    font-size: 16px;
+    font-weight: 700;
     color: var(--ink);
     background: var(--wash) var(--chevron) no-repeat right 11px center / 10px 6px;
     cursor: pointer;
@@ -424,8 +439,8 @@ button {
     display: grid;
     grid-template-columns: auto 1fr;
     align-items: center;
-    gap: 3px 8px;
-    margin-top: 2px;
+    gap: 3px 10px;
+    margin: 2px 0 0 4px;
 }
 
 .legend-grid>span {
@@ -434,8 +449,8 @@ button {
 }
 
 .legend-bar {
-    height: 8px;
-    border-radius: 4px;
+    height: 12px;
+    border-radius: 6px;
 }
 
 .legend-bar.rain {
@@ -448,8 +463,9 @@ button {
 
 .legend-axis {
     position: relative;
-    height: 1.1em;
-    font-size: 10px;
+    height: 1.2em;
+    font-size: 12px;
+    font-weight: 600;
 }
 
 .legend-axis span {
@@ -462,12 +478,12 @@ button {
 }
 
 .legend-caption {
+    margin-left: 4px;
     line-height: 1.35;
 }
 
 .radar-legend[data-overlay="satellite"] .legend-precip,
 .radar-legend[data-overlay="field"] .legend-precip,
-.radar-legend:not([data-overlay="satellite"]):not([data-overlay="both"]) .legend-sat,
 .radar-legend:not([data-overlay="field"]) .legend-field,
 .radar-legend:not([data-model="true"]) .legend-model {
     display: none;
@@ -475,7 +491,7 @@ button {
 
 /* ============ MapLibre chrome ============ */
 .maplibregl-ctrl-top-right {
-    top: calc(max(var(--pad), env(safe-area-inset-top)) + 40px);
+    top: calc(max(var(--pad), env(safe-area-inset-top)) + 46px);
     right: max(0px, calc(env(safe-area-inset-right) - 10px));
 }
 
@@ -491,8 +507,8 @@ button {
 }
 
 .maplibregl-ctrl-group button {
-    width: 40px !important;
-    height: 40px !important;
+    width: 44px !important;
+    height: 44px !important;
 }
 
 .maplibregl-ctrl-group button+button {
@@ -596,18 +612,24 @@ button {
 @media (max-width: 1400px) {
     .maplibregl-ctrl-bottom-left,
     .maplibregl-ctrl-bottom-right {
-        bottom: calc(max(var(--pad), env(safe-area-inset-bottom)) + 60px);
+        bottom: calc(max(var(--pad), env(safe-area-inset-bottom)) + var(--tabbar) + 64px);
     }
 }
 
+/* Phones: the tabs along the bottom, the picker at the top, the time on its own line over the scrubber */
+@media (max-width: 720px) {
+    .radar-legend { top: max(var(--pad), env(safe-area-inset-top)); }
+    .map-note { top: auto; bottom: calc(var(--pad) * 2 + var(--tabbar) + 214px); }
+}
 @media (max-width: 480px) {
-    .radar-updated,
-    .plumes-link {
-        display: none;
-    }
-    .radar-controls {
-        padding-right: 14px;
-    }
+    .radar-updated { display: none; }
+    body:not(.embed-mini) .radar-controls { flex-wrap: wrap; gap: 4px 6px; padding: 10px; border-radius: 22px; }
+    body:not(.embed-mini) .scrubber-wrap { order: -1; flex: 1 0 100%; margin: 0; padding: 0 4px; flex-direction: column-reverse; gap: 2px; }
+    body:not(.embed-mini) #scrubber { height: 32px; }
+    body:not(.embed-mini) .play-btn { flex: 1; width: auto; border-radius: 22px; }
+    body:not(.embed-mini) .speed-btn { min-width: 64px; }
+    .maplibregl-ctrl-bottom-left,
+    .maplibregl-ctrl-bottom-right { bottom: calc(max(var(--pad), env(safe-area-inset-bottom)) + var(--tabbar) + 120px); }
 }
 
 /* Wind particles, drawn over the map canvas (radar.js startParticles) */
@@ -653,8 +675,22 @@ button {
 
 /* ============ Embedded in the overview (radar.js EMBED) ============
    The overview supplies the close button top-right and no header. */
+body.embed {
+    --tabbar: 0px;
+}
+
 body.embed .radar-header {
     display: none;
+}
+
+body.embed .map-note {
+    max-width: calc(100% - 84px);
+    border-radius: 16px;
+    white-space: normal;
+    top: 12px;
+    bottom: auto;
+    left: 12px;
+    transform: none;
 }
 
 body.embed .radar-legend {
@@ -706,7 +742,7 @@ body.embed-mini .overlay-select {
     flex: none;
     width: auto;
     field-sizing: content;   /* the full name; without it the select sizes to its widest option */
-    height: 32px;
+    height: 36px;
     font-size: 13px;
     padding: 0 24px 0 11px;
     background-position: right 9px center;

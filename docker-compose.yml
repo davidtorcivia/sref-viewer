@@ -27,6 +27,8 @@ services:
       - EXTRACTOR_URL=http://extractor:3002
       # Pollen card (Google Pollen API); the card stays empty without it
       - GOOGLE_POLLEN_KEY=${GOOGLE_POLLEN_KEY:-}
+      # Whom push services can contact about alerts; empty, the site's own address
+      - PUSH_CONTACT=${PUSH_CONTACT:-}
     volumes:
       - ./data:/app/data
     depends_on:
@@ -44,8 +46,8 @@ services:
       - "3002"
     environment:
       - PORT=3002
-      # Sources default to the noaa-rrfs-ops-pds bucket; override with
-      # RRFS_TAR_URL / REFS_GRIB_URL (see extractor.py) after the Oct 6 cutover
+      # Sources are NOAA's public buckets; REFS_MEMBER_URL and the others in
+      # members.py and extractor.py override them
       - CACHE_DIR=/data/refs-cache
     volumes:
       - ./data:/data

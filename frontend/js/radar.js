@@ -50,6 +50,7 @@ if (EMBED) {
         if (e.key === 'Escape') parent.postMessage({ type: 'wx-radar-close' }, location.origin);
     });
 }
+import './nav.js?v=__V__';
 import { applySiteSettings } from './site.js?v=__V__';
 import { MrmsLayer, indexAt, timeAt, frameMix, forecastMinutes, STEP_S, shownTime } from './radar-gl.js?v=__V__';
 
@@ -130,7 +131,23 @@ const BASEMAP_STYLE = isLight
     ? 'https://tiles.openfreemap.org/styles/positron'
     : 'https://tiles.openfreemap.org/styles/dark';
 
+// Without the basemap (its host is down or blocked) the radar still plays, over a plain field
+// with a line every 5 degrees of latitude and longitude
+const line5 = coordinates => ({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates } });
+const PLAIN_STYLE = {
+    version: 8,
+    sources: { graticule: { type: 'geojson', data: { type: 'FeatureCollection', features: [
+        ...Array.from({ length: 37 }, (_, i) => line5([[-180 + i * 5, 5], [-180 + i * 5, 75]])),
+        ...Array.from({ length: 15 }, (_, i) => line5([[-180, 5 + i * 5], [0, 5 + i * 5]])),
+    ] } } },
+    layers: [
+        { id: 'plain', type: 'background', paint: { 'background-color': isLight ? '#e2ded3' : '#22211f' } },
+        { id: 'graticule', type: 'line', source: 'graticule', paint: { 'line-color': isLight ? '#141312' : '#efebe2', 'line-opacity': 0.16, 'line-width': 1 } },
+    ],
+};
+
 const els = {
+    mapNote: document.getElementById('mapNote'),
     playBtn: document.getElementById('playBtn'),
     speedBtn: document.getElementById('speedBtn'),
     scrubber: document.getElementById('scrubber'),
@@ -845,6 +862,7 @@ function addNumbersLayer() {
     // An upright font the basemap already serves glyphs for (bold if it has one)
     const fonts = map.getStyle().layers.flatMap(l => l.type === 'symbol' && Array.isArray(l.layout?.['text-font'])
         ? [l.layout['text-font']] : []).filter(f => !/italic/i.test(f.join()));
+    if (!fonts.length) return;   // the plain style has no glyphs to draw them with
     const font = fonts.find(f => /bold/i.test(f.join())) || fonts[0] || ['Noto Sans Regular'];
     map.addSource('numbers', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
     map.addLayer({
@@ -1082,6 +1100,16 @@ function init() {
             readyIds.add(e.sourceId);
         }
     });
+
+    let plain = false;
+    const styleFailed = () => {
+        if (plain || map.isStyleLoaded() || map.style?._loaded) return;
+        plain = true;
+        map.setStyle(PLAIN_STYLE);
+        els.mapNote.textContent = 'Map background unavailable';
+        els.mapNote.hidden = false;
+    };
+    map.on('error', styleFailed);
 
     map.on('load', async () => {
         mapReady = true;

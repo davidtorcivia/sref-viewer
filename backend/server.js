@@ -5,13 +5,10 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3001;
 const EXTRACTOR_URL = process.env.EXTRACTOR_URL || 'http://extractor:3002';
-const USER_AGENT = 'SREF-Viewer/1.0 (Personal Weather Tool)';
+const USER_AGENT = 'WX-Plumes/3.0 (Personal Weather Tool)';
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
-
-// NCEP discontinues SREF at this time (SCN 26-47); its cached runs stay viewable
-const SREF_RETIRED_AT = Date.UTC(2026, 9, 6, 12);
 
 const app = express();
 
@@ -19,12 +16,9 @@ const app = express();
 app.set('trust proxy', 1);
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const SREF_RUNS = ['03', '09', '15', '21'];
 const REFS_RUNS = ['00', '06', '12', '18'];
-const PARAMS = ['Total-SNO', '3hrly-SNO', 'Total-QPF', '3hrly-QPF', '3hrly-TMP', '3h-10mWND'];
 
 const round2 = v => Math.round(v * 100) / 100;
-const todayUtc = () => new Date().toISOString().slice(0, 10);
 
 /**
  * GET a URL with a timeout. Non-2xx responses throw an Error carrying
@@ -46,96 +40,13 @@ async function httpGet(url, timeoutMs) {
 
 const getJson = async (url, timeoutMs) => (await httpGet(url, timeoutMs)).json();
 
-// ============ Persistent Cache ============
-const DATA_DIR = path.join(__dirname, 'data');
-const CACHE_FILE = path.join(DATA_DIR, 'cache.json');
+// ============ Files ============
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');   // (the tests use their own)
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-const CACHE_MAX_ENTRIES = 1000;
-const COMPLETE_TTL_MS = 14 * DAY;       // Complete runs never change
-const INCOMPLETE_TTL_MS = 10 * MINUTE;  // Partial data: retry after 10 min
-const NEGATIVE_TTL_MS = 5 * MINUTE;     // Upstream failure: retry after 5 min
-
-const cache = new Map();
-try {
-    const now = Date.now();
-    for (const [key, val] of Object.entries(JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')))) {
-        if (val.expiry > now) cache.set(key, val);
-    }
-    console.log(`[CACHE] Loaded ${cache.size} items from disk`);
-} catch (err) {
-    if (err.code !== 'ENOENT') console.error('[CACHE] Failed to load cache from disk:', err.message);
-}
-
-/**
- * A cache entry or null if missing/expired. Entries may carry `incomplete`
- * (partial member set) or `negative` (upstream failure) flags.
- */
-function getFromCache(key) {
-    const item = cache.get(key);
-    if (!item) return null;
-    if (Date.now() > item.expiry) {
-        cache.delete(key);
-        return null;
-    }
-    return item;
-}
-
-function setInCache(key, data, ttlMs = COMPLETE_TTL_MS, flags = {}) {
-    if (cache.size >= CACHE_MAX_ENTRIES) {
-        const now = Date.now();
-        for (const [k, v] of cache) if (v.expiry <= now) cache.delete(k);
-    }
-    if (cache.size >= CACHE_MAX_ENTRIES) {
-        // Map order is insertion order: drop the oldest 10% in one go
-        const drop = [...cache.keys()].slice(0, CACHE_MAX_ENTRIES / 10);
-        for (const k of drop) cache.delete(k);
-        console.log(`[CACHE] Evicted ${drop.length} oldest entries`);
-    }
-    cache.delete(key);  // re-insert at the end so eviction order stays by age
-    cache.set(key, { data, expiry: Date.now() + ttlMs, cachedAt: new Date().toISOString(), ...flags });
-    scheduleCacheSave();
-}
-
-let saveTimeout;
-function scheduleCacheSave() {
-    clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(() => {
-        // Write-then-rename: a crash mid-write must not destroy the cache
-        const tmp = `${CACHE_FILE}.tmp`;
-        fs.writeFile(tmp, JSON.stringify(Object.fromEntries(cache)), (err) => {
-            if (err) return console.error('[CACHE] Write error:', err.message);
-            fs.rename(tmp, CACHE_FILE, (e) => e && console.error('[CACHE] Rename error:', e.message));
-        });
-    }, 5000);
-}
-
-// Serve a cached/negative entry. Returns true when the response was sent.
-function sendCached(res, key, errorLabel) {
-    const cached = getFromCache(key);
-    if (!cached) return false;
-    if (cached.negative) {
-        res.set('X-Cache', 'NEGATIVE');
-        res.status(502).json({ error: errorLabel, details: cached.data, cached: true });
-    } else {
-        res.set('X-Cache', cached.incomplete ? 'INCOMPLETE-HIT' : 'HIT');
-        res.json(cached.data);
-    }
-    return true;
-}
-
-// Complete data for the long TTL; partial data briefly so every visitor
-// doesn't re-hit upstream for a run that is still publishing
-function cacheResult(res, key, data, complete) {
-    if (complete) setInCache(key, data);
-    else setInCache(key, data, INCOMPLETE_TTL_MS, { incomplete: true });
-    res.set('X-Cache', complete ? 'MISS' : 'INCOMPLETE');
-}
-
 // ============ Rate Limiting (token buckets, per client IP) ============
-// Only upstream work (cache misses) spends tokens.
 const apiBuckets = new Map();
 const tileBuckets = new Map();
 
@@ -168,78 +79,7 @@ function rateLimited(req, res, buckets, max, perSecond) {
 // ============ Routes ============
 
 app.get('/health', (req, res) => {
-    res.json({ status: 'ok', cacheSize: cache.size, uptime: process.uptime() });
-});
-
-// ============ SREF (SPC plumes) ============
-
-async function fetchSref(station, run, param, date) {
-    const ymd = date.replace(/-/g, '');
-    const url = 'https://www.spc.noaa.gov/exper/sref/srefplumes/returndata.php?' +
-        `search=${station}-${run}-${param}&file=json_sid/${ymd}_${run}/${station}&mem=:&means=`;
-    // Retry network errors, timeouts and 5xx with exponential backoff
-    for (let attempt = 1; ; attempt++) {
-        try {
-            const text = await (await httpGet(url, 15000)).text();
-            // SPC double-encodes the JSON (a JSON string holding JSON)
-            const parsed = JSON.parse(text);
-            return typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
-        } catch (err) {
-            if (attempt === 3 || err.status < 500 || err instanceof SyntaxError) throw err;
-            console.log(`[RETRY] Attempt ${attempt} failed (${err.message})`);
-            await new Promise(r => setTimeout(r, 1000 * 2 ** (attempt - 1)));
-        }
-    }
-}
-
-/** Raw SPC member series -> { label: [{x, y}] } plus a computed 'Mean'. */
-function processSref(raw) {
-    const processed = {};
-    const sums = new Map();
-    for (const [label, series] of Object.entries(raw)) {
-        if (!series.data || series.data.length === 0) continue;
-        processed[label] = series.data.map(([x, value]) => {
-            const y = parseFloat(value) || 0;
-            const agg = sums.get(x) || { sum: 0, count: 0 };
-            agg.sum += y;
-            agg.count++;
-            sums.set(x, agg);
-            return { x, y };
-        });
-    }
-    if (sums.size > 0) {
-        processed['Mean'] = [...sums.entries()].sort((a, b) => a[0] - b[0])
-            .map(([x, agg]) => ({ x, y: agg.sum / agg.count }));
-    }
-    return processed;
-}
-
-app.get('/api/sref/:station/:run/:param', async (req, res) => {
-    const station = req.params.station.toUpperCase();
-    const { run, param } = req.params;
-    const date = String(req.query.date || todayUtc());
-
-    if (!/^[A-Z]{3,4}$/.test(station)) return res.status(400).json({ error: 'Invalid station format' });
-    if (!SREF_RUNS.includes(run)) return res.status(400).json({ error: 'Invalid run time' });
-    if (!PARAMS.includes(param)) return res.status(400).json({ error: 'Invalid parameter' });
-    if (!DATE_RE.test(date)) return res.status(400).json({ error: 'Invalid date' });
-
-    const cacheKey = `${date}_${run}_${station}_${param}`;
-    if (sendCached(res, cacheKey, 'Failed to fetch from NOAA')) return;
-    if (rateLimited(req, res)) return;
-
-    console.log(`[SREF MISS] ${cacheKey}`);
-    try {
-        const processed = processSref(await fetchSref(station, run, param, date));
-        const memberCount = Object.keys(processed).length - 1;
-        cacheResult(res, cacheKey, processed, memberCount >= 10);
-        res.json(processed);
-    } catch (err) {
-        console.error(`[SREF ERROR] ${cacheKey}:`, err.message);
-        // Negative-cache so repeated loads don't hammer NOAA for runs that don't exist
-        setInCache(cacheKey, err.message, NEGATIVE_TTL_MS, { negative: true });
-        res.status(502).json({ error: 'Failed to fetch from NOAA', details: err.message });
-    }
+    res.json({ status: 'ok', uptime: process.uptime() });
 });
 
 // ============ Admin ============
@@ -396,16 +236,6 @@ app.use('/uploads', express.static(UPLOADS_DIR, {
     setHeaders: res => res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 }));
 
-app.get('/api/cache-stats', requireAuth, (req, res) => {
-    const now = Date.now();
-    res.json({
-        entries: cache.size,
-        keys: [...cache].map(([key, v]) => ({
-            key, cachedAt: v.cachedAt, expiresInMinutes: Math.round((v.expiry - now) / MINUTE)
-        }))
-    });
-});
-
 // Public site config for the frontend
 app.get('/api/settings', (req, res) => {
     const s = loadSettings();
@@ -418,187 +248,117 @@ app.get('/api/settings', (req, res) => {
     });
 });
 
-// ============ REFS (RRFS Ensemble) via extractor ============
-// NOAA publishes no per-member REFS files. The extractor returns the
-// deterministic RRFS station sounding (hourly) plus the REFS ensemble
-// mean and spread at the station grid point (3-hourly). This route shapes
-// them into the { member: [{x, y}] } format the charts consume: one
-// 'RRFS' member line and a 'Mean' whose points carry p10/p25/p75/p90
-// derived from mean +/- spread.
+// ============ Ensemble plumes ============
+// The extractor holds every REFS member for the lower 48 and Hawaii: a plume is a point in it.
+// This shapes one into the { line: [{x, y}] } the charts draw: the members (M01...), the
+// deterministic RRFS, and 'Mean', the best estimate, whose points carry p10/p25/p75/p90: the range
+// that has been right 80% (and 50%) of the time, not how far the members happen to spread.
 
-// ICAO -> 6-digit BUFR station number (verified against RPID in the files)
-const REFS_STATIONS = { JFK: '744860', LGA: '725030', EWR: '725020', BOS: '725090' };
+let airports = { list: null, at: 0 };
 
-// Full RPID -> station-number index built by the extractor (~1900 stations)
-let refsStationIndex = { stations: null, fetchedAt: 0 };
-const STATION_INDEX_TTL_MS = 6 * HOUR;
+// The list has ICAO codes; people type three letters. The lower 48 add a K; Hawaii's follow no rule
+const HAWAII_ICAO = { HNL: 'PHNL', OGG: 'PHOG', KOA: 'PHKO', LIH: 'PHLI', ITO: 'PHTO', MKK: 'PHMK', LNY: 'PHNY', JHM: 'PHJH', HNM: 'PHHN' };
+const airportOf = (list, id) => (id.length === 3 && (list?.[HAWAII_ICAO[id]] || list?.[`K${id}`])) || list?.[id] || null;
 
-async function resolveRefsSid(station) {
-    const key = station.toUpperCase();
-    if (REFS_STATIONS[key]) return REFS_STATIONS[key];
-    if (/^\d{6}$/.test(key)) return key;
-    if (!/^[A-Z]{3,4}$/.test(key)) return null;
+/** "lat,lon" as a place, or null: malformed, or off the globe */
+function parseLatLon(text) {
+    const m = /^(-?\d{1,2}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?)$/.exec(text);
+    const [lat, lon] = m ? [Number(m[1]), Number(m[2])] : [NaN, NaN];
+    return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
+}
 
-    if (!refsStationIndex.stations || Date.now() - refsStationIndex.fetchedAt > STATION_INDEX_TTL_MS) {
+/** A plume's place from its URL segment: an airport code (JFK, KJFK, HNL) or "lat,lon". Null when neither. */
+async function plumePlace(text) {
+    const at = parseLatLon(text);
+    if (at) return at;
+    const id = text.toUpperCase();
+    if (!/^[A-Z]{3,4}$/.test(id)) return null;
+    if (!airports.list || Date.now() - airports.at > 6 * HOUR) {
         try {
-            const idx = await getJson(`${EXTRACTOR_URL}/stations`, 30000);
-            refsStationIndex = { stations: idx.stations || null, fetchedAt: Date.now() };
-            console.log(`[REFS] Station index loaded: ${idx.count} stations (${idx.source})`);
+            airports = { list: (await getJson(`${EXTRACTOR_URL}/stations`, 10000)).stations, at: Date.now() };
         } catch (err) {
-            console.log('[REFS] Station index unavailable:', err.message);
+            console.log('[PLUME] Airport list unavailable:', err.message);
         }
     }
-    const idx = refsStationIndex.stations;
-    if (!idx) return null;
-    // 3-letter US identifiers are usually K-prefixed in the feed (JFK -> KJFK)
-    for (const candidate of key.length === 3 ? [`K${key}`, key] : [key]) {
-        if (idx[candidate]) return idx[candidate].sid;
+    if (!airports.list) throw new Error('Airport list unavailable');
+    return airportOf(airports.list, id);
+}
+
+// A plume as the extractor gives it, shared for ten minutes: every param is cut from the same one
+const plumes = new Map();   // query -> {until, promise}
+const PLUMES_MAX = 300;     // ~20 KB each
+function fetchPlume(place, ymd, run, onDisk) {
+    const any = `lat=${place.lat.toFixed(3)}&lon=${place.lon.toFixed(3)}&date=${ymd}&cycle=${run}`;
+    const key = onDisk ? `${any}&disk=1` : any;   // apart: "not on disk" is not "not published"
+    const hit = [plumes.get(any), plumes.get(key)].find(h => h && Date.now() < h.until);
+    if (hit) return hit.promise;
+    const promise = getJson(`${EXTRACTOR_URL}/plume?${key}`, 30000);
+    const entry = { until: Date.now() + 10 * MINUTE, promise };
+    const forget = () => { if (plumes.get(key) === entry) plumes.delete(key); };
+    // 404: not published yet. Worth a minute, since each asking costs the extractor five requests to S3
+    promise.then(p => { if (p.building) forget(); }, err => { if (err.status === 404) entry.until = Date.now() + MINUTE; else forget(); });
+    plumes.delete(key);
+    if (plumes.size >= PLUMES_MAX) plumes.delete(plumes.keys().next().value);
+    plumes.set(key, entry);
+    return promise;
+}
+
+const MPH_TO_KTS = 0.868976;
+// param -> the members' series, the best line it goes with, the unit's factor, and whether it is a 3-hour amount
+const PLUME_PARAMS = {
+    '3hrly-TMP': { key: 'tmp', best: 'tmp' },
+    '3h-10mWND': { key: 'wnd', best: 'wnd', k: MPH_TO_KTS },
+    'Total-QPF': { key: 'qpf', best: 'total' },
+    '3hrly-QPF': { key: 'qpf', best: 'step', step: true },
+    'Total-SNO': { key: 'sno', best: 'snow' },
+    '3hrly-SNO': { key: 'sno', best: null, step: true },   // no record of 3-hour snow to learn a range from
+};
+
+function shapePlume(plume, param) {
+    const { key, best, k = 1, step } = PLUME_PARAMS[param];
+    const xs = plume.leads.map(h => (plume.start + h * 3600) * 1000);
+    const points = ys => xs.map((x, i) => ({ x, y: ys[i] })).filter(p => p.y != null).map(p => ({ x: p.x, y: round2(p.y * k) }));
+    const each = a => a.map((v, i) => (v == null || (i && a[i - 1] == null) ? null : Math.max(0, v - (i ? a[i - 1] : 0))));
+    const out = {};
+    for (const [name, run] of Object.entries(plume.runs)) {
+        // NBM is in the best line already; drawn as a member it would read as a seventh opinion
+        if (name === 'NBM' || !run[key]) continue;
+        out[name] = points(step ? each(run[key]) : run[key]);
     }
-    return null;
-}
-
-// Every param of a page load asks for the same plume at once: one extractor call
-const plumeInFlight = new Map();
-function fetchPlume(sid, ymd, run) {
-    const key = `${sid}_${ymd}_${run}`;
-    if (!plumeInFlight.has(key)) {
-        // Above a cold cycle's build time; nginx's proxy timeout is longer still
-        plumeInFlight.set(key, getJson(`${EXTRACTOR_URL}/plume?sid=${sid}&date=${ymd}&cycle=${run}`, 120000)
-            .finally(() => plumeInFlight.delete(key)));
+    const b = best && plume.best[best];
+    if (b) {
+        out.Mean = xs.map((x, i) => ({ x, y: b.mid[i], p10: b.p10[i], p25: b.p25[i], p75: b.p75[i], p90: b.p90[i] }))
+            .filter(p => p.y != null && p.p10 != null)
+            .map(p => Object.fromEntries(Object.entries(p).map(([n, v]) => [n, n === 'x' ? v : round2(v * k)])));
+    } else {
+        const members = Object.keys(out).filter(n => n !== 'RRFS');
+        out.Mean = xs.map(x => {
+            const ys = members.map(n => out[n].find(p => p.x === x)?.y).filter(y => y != null);
+            return { x, y: ys.length ? round2(ys.reduce((a, y) => a + y, 0) / ys.length) : null };
+        }).filter(p => p.y != null);
     }
-    return plumeInFlight.get(key);
+    return out;
 }
 
-const K_TO_F = k => (k - 273.15) * 9 / 5 + 32;
-const MS_TO_KTS = 1.94384;
-const MM_TO_IN = 1 / 25.4;
-const M_TO_IN = 39.3701;
+/** Per step, the share of the runs with each precip type. */
+const shapePtype = plume => plume.leads.map((h, i) => ({
+    x: (plume.start + h * 3600) * 1000,
+    snow: plume.ptype.snow[i], rain: plume.ptype.rain[i], zr: plume.ptype.zr[i], ip: plume.ptype.ip[i],
+}));
 
-/**
- * Liquid-equivalent snowfall (mm) -> snow depth (inches) using the
- * model's explicit snow ratio when it looks sane, else 10:1.
- * SNRA is nominally percent; values that look like ratio*100 are scaled.
- */
-function snowInches(snflMm, snra) {
-    if (snflMm === null || snflMm === undefined) return 0;
-    let ratio = 10;
-    if (typeof snra === 'number' && snra > 0) {
-        const r = snra > 100 ? snra / 100 : snra;
-        if (r >= 2 && r <= 40) ratio = r;
+// Where a plume place is and its time zone: /api/place/JFK or /api/place/39.74,-104.99
+app.get('/api/place/:place', async (req, res) => {
+    if (rateLimited(req, res)) return;
+    try {
+        const place = await plumePlace(req.params.place);
+        if (!place) return res.status(404).json({ error: 'No such place' });
+        // Asked alongside the plume, so it can wait for NWS; a guess must not stick
+        const { tz, guess } = await findZone(place.lat, place.lon, 5000);
+        res.set('Cache-Control', guess ? 'no-store' : 'public, max-age=3600').json({ lat: place.lat, lon: place.lon, tz });
+    } catch (err) {
+        res.status(502).json({ error: 'Place unavailable', details: err.message });
     }
-    return snflMm * MM_TO_IN * ratio;
-}
-
-/** Shape one member's raw hourly series into [{x, y}] for a param. */
-function shapeMemberSeries(series, param, cycleEpochMs) {
-    const hourly = series.ftimes.map((ftime, i) => ({
-        x: cycleEpochMs + ftime * 1000,
-        tmp: series.t2ms[i] !== null ? K_TO_F(series.t2ms[i]) : null,
-        wnd: (series.u10m[i] !== null && series.v10m[i] !== null)
-            ? Math.hypot(series.u10m[i], series.v10m[i]) * MS_TO_KTS : null,
-        qpf: series.tp01[i] !== null ? series.tp01[i] * MM_TO_IN : 0,
-        sno: snowInches(series.snfl[i], series.snra ? series.snra[i] : null)
-    }));
-
-    const cumulative = key => {
-        let sum = 0;
-        return hourly.map(h => ({ x: h.x, y: round2(sum += h[key]) }));
-    };
-    // Sum hours 1-3, 4-6, ... into 3-hour buckets (x at bucket end), matching SREF
-    const buckets = key => {
-        const out = [];
-        for (let i = 1; i < hourly.length; i += 3) {
-            const bucket = hourly.slice(i, i + 3);
-            out.push({ x: bucket[bucket.length - 1].x, y: round2(bucket.reduce((s, h) => s + h[key], 0)) });
-        }
-        return out;
-    };
-    const instant = key => hourly.filter(h => h[key] !== null).map(h => ({ x: h.x, y: round2(h[key]) }));
-
-    switch (param) {
-        case '3hrly-TMP': return instant('tmp');
-        case '3h-10mWND': return instant('wnd');
-        case 'Total-QPF': return cumulative('qpf');
-        case 'Total-SNO': return cumulative('sno');
-        case '3hrly-QPF': return buckets('qpf');
-        case '3hrly-SNO': return buckets('sno');
-        default: return [];
-    }
-}
-
-/**
- * REFS ensemble mean at 3h steps as Mean points carrying a band:
- * p10/p90 = mean -/+ 1.28 spread, p25/p75 = mean -/+ 0.67 spread
- * (Gaussian quantiles). Accumulations sum the 3h buckets; their spread
- * is summed too, which assumes member wetness persists across buckets.
- */
-function shapeEnsembleMean(ens, param, cycleEpochMs) {
-    const { hours, mean, sprd } = ens;
-    const total = param.startsWith('Total-');
-    const pick = {
-        '3hrly-TMP': i => [K_TO_F(mean.tmp[i]), sprd.tmp[i] * 9 / 5],
-        '3h-10mWND': i => [mean.wnd[i] * MS_TO_KTS, sprd.wnd[i] * MS_TO_KTS],
-        '3hrly-QPF': i => [mean.qpf[i] * MM_TO_IN, sprd.qpf[i] * MM_TO_IN],
-        '3hrly-SNO': i => [mean.sno[i] * M_TO_IN, sprd.sno[i] * M_TO_IN],
-    }[total ? param.replace('Total-', '3hrly-') : param];
-    if (!pick || !hours) return [];
-
-    const nonNegative = param !== '3hrly-TMP';
-    let sum = 0, sumSprd = 0;
-    return hours.map((hour, i) => {
-        let [m, s] = pick(i);
-        if (total) {
-            m = sum += m;
-            s = sumSprd += s;
-        }
-        const q = k => round2(nonNegative ? Math.max(0, m + k * s) : m + k * s);
-        return {
-            x: cycleEpochMs + hour * HOUR,
-            y: round2(m),
-            p10: q(-1.28), p25: q(-0.67), p75: q(0.67), p90: q(1.28)
-        };
-    });
-}
-
-/** Per-hour fraction of members flagging each precip type. */
-function shapePtype(members, cycleEpochMs) {
-    const list = Object.values(members);
-    const steps = Math.min(...list.map(m => m.ftimes.length));
-    const frac = (flag, i) => list.filter(m => (m[flag] || [])[i] === 1).length / list.length;
-    return Array.from({ length: steps }, (_, i) => ({
-        x: cycleEpochMs + list[0].ftimes[i] * 1000,
-        snow: frac('wxts', i), rain: frac('wxtr', i), zr: frac('wxtz', i), ip: frac('wxtp', i)
-    }));
-}
-
-function shapePlume(plume, param, cycleEpochMs) {
-    const shaped = {};
-    for (const member of Object.keys(plume.members).sort()) {
-        const label = member === 'rrfs' ? 'RRFS' : 'M' + member.replace(/^m0*/, '').padStart(2, '0');
-        const pts = shapeMemberSeries(plume.members[member], param, cycleEpochMs);
-        if (pts.length > 0) shaped[label] = pts;
-    }
-    const labels = Object.keys(shaped);
-    const ensMean = plume.ens ? shapeEnsembleMean(plume.ens, param, cycleEpochMs) : [];
-    if (ensMean.length > 0) {
-        shaped['Mean'] = ensMean;
-    } else if (labels.length > 0) {
-        // No ensemble products: fall back to the mean across member lines
-        const sums = new Map();
-        for (const label of labels) {
-            for (const p of shaped[label]) {
-                const agg = sums.get(p.x) || { sum: 0, count: 0 };
-                agg.sum += p.y;
-                agg.count++;
-                sums.set(p.x, agg);
-            }
-        }
-        shaped['Mean'] = [...sums.entries()].sort((a, b) => a[0] - b[0])
-            .map(([x, agg]) => ({ x, y: round2(agg.sum / agg.count) }));
-    }
-    const steps = labels.length ? Math.min(...labels.map(l => shaped[l].length)) : 0;
-    return { shaped, steps };
-}
+});
 
 // What the extractor is doing for a cycle right now (drives the UI status line)
 const statusCache = new Map();
@@ -622,46 +382,109 @@ app.get('/api/refs/status/:run', async (req, res) => {
     res.json(data);
 });
 
-app.get('/api/refs/:station/:run/:param', async (req, res) => {
-    const { station, run, param } = req.params;
-    const date = String(req.query.date || todayUtc());
+// A run at a place: one param, 'ptype', or 'all' of them in one answer ({param: ...}).
+// disk=1: only a run already fetched, else 404
+app.get('/api/refs/:place/:run/:param', async (req, res) => {
+    const { run, param } = req.params;
+    const date = String(req.query.date || new Date().toISOString().slice(0, 10));
 
     if (!REFS_RUNS.includes(run)) return res.status(400).json({ error: 'Invalid run time' });
-    if (!PARAMS.includes(param) && param !== 'ptype') return res.status(400).json({ error: 'Invalid parameter' });
+    if (!PLUME_PARAMS[param] && param !== 'ptype' && param !== 'all') return res.status(400).json({ error: 'Invalid parameter' });
     if (!DATE_RE.test(date)) return res.status(400).json({ error: 'Invalid date' });
-    const sid = await resolveRefsSid(station);
-    if (!sid) {
-        return res.status(400).json({
-            error: 'Unknown REFS station. Use an ICAO code from the RRFS feed (e.g. KJFK/JFK) or a 6-digit BUFR station number.'
-        });
-    }
-
-    // Prefix versions the persisted cache: bump when the shaped output changes
-    const cacheKey = `refs2_${date}_${run}_${sid}_${param}`;
-    if (sendCached(res, cacheKey, 'REFS data unavailable')) return;
     if (rateLimited(req, res)) return;
-
-    const ymd = date.replace(/-/g, '');
     try {
-        const plume = await fetchPlume(sid, ymd, run);
-        const cycleEpochMs = Date.UTC(+ymd.slice(0, 4), +ymd.slice(4, 6) - 1, +ymd.slice(6, 8), +run);
-
-        if (param === 'ptype') {
-            const out = shapePtype(plume.members, cycleEpochMs);
-            cacheResult(res, cacheKey, out, plume.complete && out.length >= 16);
-            return res.json(out);
-        }
-
-        const { shaped, steps } = shapePlume(plume, param, cycleEpochMs);
-        const complete = plume.complete && steps >= 16;
-        cacheResult(res, cacheKey, shaped, complete);
-        console.log(`[REFS] ${cacheKey}: ${steps} pts, complete=${complete}`);
-        res.json(shaped);
+        const place = await plumePlace(req.params.place);
+        if (!place) return res.status(400).json({ error: 'Unknown place. Use an airport code (JFK, KORD) or lat,lon.' });
+        const plume = await fetchPlume(place, date.replace(/-/g, ''), run, req.query.disk === '1');
+        // The run is being fetched (an older one, or the newest minutes after it came out): ask again
+        if (plume.building) return res.status(202).set('Cache-Control', 'no-store').json({ building: true });
+        const shape = p => (p === 'ptype' ? shapePtype(plume) : shapePlume(plume, p));
+        res.set('Cache-Control', 'public, max-age=600')
+            .json(param === 'all' ? Object.fromEntries([...Object.keys(PLUME_PARAMS), 'ptype'].map(p => [p, shape(p)])) : shape(param));
     } catch (err) {
-        console.error(`[REFS ERROR] ${cacheKey}:`, err.message);
-        // A timed-out build keeps running in the extractor: let the next request pick it up
-        if (err.name !== 'TimeoutError') setInCache(cacheKey, err.message, NEGATIVE_TTL_MS, { negative: true });
-        res.status(502).json({ error: 'REFS data unavailable', details: err.message });
+        console.error(`[PLUME] ${req.params.place} ${date} ${run}Z:`, err.message);
+        res.status([400, 404].includes(err.status) ? err.status : 502).json({ error: 'Ensemble data unavailable', details: err.message });
+    }
+});
+
+// ============ Odds ============
+// The chance of rain and snow amounts from now on, from every member and how past forecasts like
+// this one turned out. /api/forecast carries the same; these are for asking just that.
+
+const placeOf = req => {
+    const [lat, lon] = [Number(req.query.lat ?? NaN), Number(req.query.lon ?? NaN)];
+    return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
+};
+const fetchOdds = p => getJson(`${EXTRACTOR_URL}/odds?lat=${p.lat.toFixed(3)}&lon=${p.lon.toFixed(3)}`, 15000);
+
+app.get('/api/odds', async (req, res) => {
+    const place = placeOf(req);
+    if (!place) return res.status(400).json({ error: 'Invalid lat/lon' });
+    if (rateLimited(req, res)) return;
+    try {
+        const odds = await fetchOdds(place);   // before the header: an error must not be cached
+        res.set('Cache-Control', 'public, max-age=600').json(odds);
+    } catch (err) {
+        res.status(err.status === 400 ? 400 : 503).json({ error: 'Odds unavailable', details: err.message });
+    }
+});
+
+/** The chance of at least `amount` inches by each hour ahead, between the amounts the odds carry. */
+function chanceOf(odds, kind, amount) {
+    const rows = Object.entries(odds?.[kind]?.chance || {}).map(([a, c]) => [Number(a), c]).sort((a, b) => a[0] - b[0]);
+    const k = rows.findIndex(([a]) => a >= amount);
+    if (!rows.length || k < 0 || (k === 0 && rows[0][0] > amount)) return null;
+    if (rows[k][0] === amount) return rows[k][1];
+    const [[a0, c0], [a1, c1]] = [rows[k - 1], rows[k]];
+    const w = (Math.sqrt(amount) - Math.sqrt(a0)) / (Math.sqrt(a1) - Math.sqrt(a0));
+    return c0.map((c, i) => c + (c1[i] - c) * w);
+}
+
+// Amounts in a message, as the overview words them (amountText()): inches unless `precip` is 'mm'
+const amountIn = (inches, snow, precip) => (precip !== 'mm' ? `${inches} in`
+    : snow ? `${Math.round(inches * 2.54)} cm` : `${+(inches * 25.4).toFixed(inches < 0.3 ? 1 : 0)} mm`);
+
+/** Whether to tell someone who asked about `amount` of `kind` at `chance` percent. `units`: {precip, clock} for the text */
+function shapeOddsNotify(odds, kind, amount, chance, tz, units = {}) {
+    const by = chanceOf(odds, kind, amount);
+    if (!by) return null;
+    const p = by[by.length - 1];
+    // The first hour that already has the percent named: an earlier one would overstate it (forecast.js settled())
+    const at = odds.times[by.findIndex(c => Math.round(c * 100) === Math.round(p * 100))];
+    const when = new Date(at * 1000).toLocaleString('en-US', { weekday: 'long', timeZone: tz,
+        ...(units.clock === '24' ? { hour: '2-digit', hourCycle: 'h23' } : { hour: 'numeric' }) }) + (units.clock === '24' ? ':00' : '');
+    const percent = Math.min(99, Math.round(p * 100));     // never certain
+    // Rain counts melted snow: say so when there may be some (the overview's rule)
+    const what = kind === 'rain' && (odds.snow?.chance?.['1']?.at(-1) ?? 0) >= 0.1 ? 'rain and melted snow' : kind;
+    return {
+        notify: p * 100 >= chance, chance: percent, kind, amount, by: at,
+        text: `${percent}% chance of at least ${amountIn(amount, kind === 'snow', units.precip)} of ${what} by ${when.replace(/ at |, /, ' ')}`,
+    };
+}
+
+/** What is wrong with an ask for `amount` inches of `kind` at `chance` percent, or null */
+function oddsAskError(kind, amount, chance) {
+    const [least, most] = kind === 'snow' ? [1, 12] : [0.1, 3];
+    if (!['rain', 'snow'].includes(kind) || !(amount >= least && amount <= most)) return 'Give rain (0.1 to 3) or snow (1 to 12), in inches';
+    return chance >= 5 && chance <= 95 ? null : 'chance is 5 to 95 (percent)';
+}
+
+app.get('/api/odds/notify', async (req, res) => {
+    const place = placeOf(req);
+    const kind = req.query.snow !== undefined ? 'snow' : 'rain';
+    const amount = Number(req.query[kind]);
+    const chance = req.query.chance === undefined ? 60 : Number(req.query.chance);
+    if (!place) return res.status(400).json({ error: 'Invalid lat/lon' });
+    const no = oddsAskError(kind, amount, chance);
+    if (no) return res.status(400).json({ error: no });
+    if (rateLimited(req, res)) return;
+    try {
+        const [odds, tz] = await Promise.all([fetchOdds(place), placeZone(place.lat, place.lon)]);
+        const out = shapeOddsNotify(odds, kind, amount, chance, tz);
+        if (!out) return res.status(503).json({ error: 'Odds unavailable' });
+        res.set('Cache-Control', 'no-store').json(out);
+    } catch (err) {
+        res.status(err.status === 400 ? 400 : 503).json({ error: 'Odds unavailable', details: err.message });
     }
 });
 
@@ -1066,16 +889,24 @@ app.get('/api/nowcast', async (req, res) => {
 // whether anything is falling now, so a caller can notify once per wet spell. start/end: epoch s,
 // null = already started / past the lead; peak: light | moderate | heavy (snow on its own scale);
 // kind: rain | snow | wet snow | sleet | freezing rain (the spell's worst); rate: peak liquid mm/h.
-function shapeNotify(nc, now, within, nextHour) {
+function shapeNotify(nc, now, within, nextHour, units = {}) {
+    const depth = units.precip === 'mm' ? inches => `${(inches * 2.54).toFixed(1)} cm` : undefined;
     const r = nc?.rain;
     const soon = !!r && r.start != null && r.start * 1000 > now && r.start * 1000 - now <= within * 60000;
     const at = r ? Math.max(0, Math.round(((r.start ?? nc.time) - nc.time) / 60)) : 0;
     const kind = r ? r.kind ?? (nc.snow?.[at] ? 'snow' : 'rain') : null;
     return {
-        notify: soon, raining: !!r && r.start == null, text: r ? nextHour(nc, now) : '',
+        notify: soon, raining: !!r && r.start == null, text: r ? nextHour(nc, now, depth) : '',
         start: r?.start ?? null, end: r?.end ?? null, peak: r?.peak ?? null, kind, rate: r?.rate ?? null,
         snow: kind === 'snow' || kind === 'wet snow', scan: nc?.time ?? null,
     };
+}
+
+// The newest nowcast. A stale ring says nothing about the next hour: nobody is ever told anything from it
+async function fetchNowcast(p) {
+    const nc = await getJson(`${EXTRACTOR_URL}/nowcast?lat=${p.lat.toFixed(4)}&lon=${p.lon.toFixed(4)}`, 20000);
+    if (!(Date.now() / 1000 - nc.time < MRMS_STALE_S)) throw Object.assign(new Error('Radar is stale'), { status: 503 });
+    return nc;
 }
 
 app.get('/api/nowcast/notify', async (req, res) => {
@@ -1084,16 +915,10 @@ app.get('/api/nowcast/notify', async (req, res) => {
     if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180) || !(within >= 5 && within <= 60)) return res.status(400).json({ error: 'Invalid lat/lon/within' });
     if (rateLimited(req, res)) return;
     try {
-        const up = await fetch(`${EXTRACTOR_URL}/nowcast?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, { signal: AbortSignal.timeout(20000) });
-        const nc = await up.json();
-        res.set('Cache-Control', 'no-store');
-        if (!up.ok) return res.status(up.status >= 500 ? 502 : up.status).json(nc);
-        // a stale ring says nothing about the next hour: never notify from it
-        if (!(Date.now() / 1000 - nc.time < MRMS_STALE_S)) return res.status(503).json({ error: 'Radar is stale' });
-        const [, forecast] = await sharedModules();
-        res.json(shapeNotify(nc, Date.now(), within, forecast.nextHour));
+        const [nc, [, forecast]] = await Promise.all([fetchNowcast({ lat, lon }), sharedModules()]);
+        res.set('Cache-Control', 'no-store').json(shapeNotify(nc, Date.now(), within, forecast.nextHour));
     } catch (err) {
-        res.status(502).json({ error: 'Nowcast unavailable', details: err.message });
+        res.status([400, 503].includes(err.status) ? err.status : 502).json({ error: err.status ? err.message : 'Nowcast unavailable', details: err.message });
     }
 });
 
@@ -1109,13 +934,14 @@ const validZone = z => {
 // Indiana and Dakota splits come out wrong); NWS answers cover those
 const zoneByLongitude = lon => lon > -87.5 ? 'America/New_York' : lon > -101 ? 'America/Chicago'
     : lon > -114.5 ? 'America/Denver' : lon > -140 ? 'America/Los_Angeles' : 'Pacific/Honolulu';
-async function placeZone(lat, lon, waitMs = 1500) {
+async function findZone(lat, lon, waitMs = 1500) {
     let timer;
     const late = new Promise(r => { timer = setTimeout(r, waitMs, null); });
     const zone = await Promise.race([nwsPoint(lat, lon).then(p => p.timeZone, () => null), late]);
     clearTimeout(timer);
-    return validZone(zone) ? zone : zoneByLongitude(lon);
+    return validZone(zone) ? { tz: zone, guess: false } : { tz: zoneByLongitude(lon), guess: true };
 }
+const placeZone = async (lat, lon) => (await findZone(lat, lon)).tz;
 
 // OpenStreetMap Nominatim: identifying User-Agent, at most one request a
 // second across all users (its usage policy), answers cached for a day.
@@ -1304,7 +1130,7 @@ const kmBetween = (lat1, lon1, lat2, lon2) => {
 // NWS /points for a place (its station list and time zone) and place ->
 // station change only when NWS redraws its grid; observations every 10
 // minutes per station. Concurrent askers share one request.
-// ponytail: unbounded Maps, fine at personal-tool scale; add an LRU cap if traffic grows
+// ponytail: the last two are unbounded, fine at personal-tool scale; add an LRU cap if traffic grows
 const pointsCache = new Map();
 const stationCache = new Map();
 const obsCache = new Map();
@@ -1315,6 +1141,8 @@ function nwsPoint(lat, lon) {
     const promise = getJson(`https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`, 10000)
         .then(d => d.properties);
     const entry = { promise, pending: true };
+    pointsCache.delete(key);
+    if (pointsCache.size >= 2000) pointsCache.delete(pointsCache.keys().next().value);
     pointsCache.set(key, entry);
     promise.then(() => Object.assign(entry, { pending: false, ok: true, at: Date.now() }),
         err => {
@@ -1553,61 +1381,357 @@ app.get('/api/radar/alerts', async (req, res) => {
     }
 });
 
-// ============ Cache Warming ============
-// Prefetch the latest run for the default stations so the first visitor
-// after a new run publishes gets instant charts. Negative caching keeps
-// retries for not-yet-published runs cheap (one upstream attempt per
-// 5 minutes at most).
-const WARM_MODELS = [
-    { base: '/api/sref', runs: SREF_RUNS, lagHours: 5.33, until: SREF_RETIRED_AT },
-    // Tarball lands ~3h after the cycle, the last ensemble file ~3.5h
-    { base: '/api/refs', runs: REFS_RUNS, lagHours: 3.6 },
-];
-const WARM_INTERVAL_MS = 5 * MINUTE;
+// ============ Push alerts ============
+// Rain or snow about to start, and the odds of an amount, sent to the devices that asked (Web Push).
+// A device is known by its push endpoint, which works like a password: whoever holds it can read and
+// change that device's alerts. So it comes in request bodies only, and is never logged or listed.
+const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');   // what every subscription is tied to: losing it loses them all
+const PUSH_FILE = path.join(DATA_DIR, 'push.json');     // the devices: endpoint, keys, alerts and what each was last told
+// Who push services can contact about these messages; unset, the address the person subscribed at
+const PUSH_CONTACT = process.env.PUSH_CONTACT || '';
+const PUSH_CONTACT_OK = /^(https:\/\/|mailto:)[^\s<>"]+$/.test(PUSH_CONTACT);
+if (PUSH_CONTACT && !PUSH_CONTACT_OK) console.warn('[PUSH] PUSH_CONTACT ignored: give an https:// or mailto: address');
+// The browsers' push services (Chrome, Firefox, Safari, Edge): the only hosts this server posts to
+const PUSH_HOSTS = /^(fcm\.googleapis\.com|([a-z0-9-]+\.)+(push\.services\.mozilla\.com|push\.apple\.com|notify\.windows\.com))$/;
+const PUSH_DEVICES_MAX = 500, PUSH_PLACES_MAX = 200;    // in all: 200 places cost the extractor under a minute of work every 4
+const DEVICE_ALERTS_MAX = 20, DEVICE_PLACES_MAX = 5;
+const PUSH_EVERY_MS = 2 * MINUTE;                       // a radar scan every 2
+const ODDS_EVERY_MS = 30 * MINUTE;                      // new odds every 6 hours
+const QUIET_FROM = 22, QUIET_TO = 7;                    // hours at the place
+const pushBuckets = new Map(), pushNewBuckets = new Map(), pushTestBuckets = new Map();
+let pushStore = null;   // { keys, devices: id -> device }; null while the files cannot be used, and alerts are off
 
-/** Most recent cycle whose data should be out by `now`. */
-function latestReadyRun(runs, lagHours, now = Date.now()) {
-    let best = null;
-    for (const dayOffset of [0, -1]) {
-        const day = new Date(now + dayOffset * DAY);
-        for (const run of runs) {
-            const runEpoch = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), Number(run));
-            if (runEpoch + lagHours * HOUR <= now && (!best || runEpoch > best.runEpoch)) {
-                best = { runEpoch, run, date: new Date(runEpoch).toISOString().slice(0, 10) };
-            }
-        }
-    }
-    return best;
+function writePrivate(file, data) {
+    fs.rmSync(`${file}.tmp`, { force: true });   // a leftover one would keep its own mode
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
 }
+const savePush = () => writePrivate(PUSH_FILE, { devices: [...pushStore.devices.values()] });
+const readPrivate = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { if (err.code === 'ENOENT') return null; throw err; } };
+// Percent-decoded: %61 and a are one endpoint, so they are one device
+const pushId = endpoint => crypto.createHash('sha256')
+    .update(endpoint.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))).digest('base64url');
 
-let warming = false;
-async function warmCache() {
-    if (warming) return;
-    warming = true;
+async function loadPush() {
     try {
-        for (const model of WARM_MODELS) {
-            // A retired model's last run is already cached
-            if (model.until && Date.now() > model.until + model.lagHours * HOUR) continue;
-            const latest = latestReadyRun(model.runs, model.lagHours);
-            if (!latest) continue;
-            for (const station of loadSettings().defaultStations) {
-                for (const param of PARAMS) {
-                    // Through the routes so warming shares their cache and validation
-                    await fetch(`http://localhost:${PORT}${model.base}/${station}/${latest.run}/${param}?date=${latest.date}`,
-                        { signal: AbortSignal.timeout(150000) }).then(r => r.arrayBuffer()).catch(() => {});
-                    await new Promise(r => setTimeout(r, 250));
-                }
-            }
-        }
-    } finally {
-        warming = false;
+        // A damaged file turns alerts off rather than being replaced: new keys would orphan every device
+        let keys = readPrivate(VAPID_FILE);
+        if (!keys) writePrivate(VAPID_FILE, keys = (await import('web-push')).generateVAPIDKeys());
+        const devices = readPrivate(PUSH_FILE)?.devices || [];
+        pushStore = { keys, devices: new Map(devices.map(d => [pushId(d.endpoint), d])) };
+        console.log(`[PUSH] ${devices.length} devices`);
+    } catch (err) {
+        console.error('[PUSH] Alerts are off:', err.code || err.name, 'reading or writing', DATA_DIR);
     }
 }
 
+/**
+ * An endpoint this server may post to (https, a known push service, nothing odd), or null. No fragment, and
+ * no query but Windows' own token: with those added, one subscription could pass for any number of devices.
+ */
+function pushEndpoint(v) {
+    if (typeof v !== 'string' || v.length > 2048 || !/^https:\/\/[\x21-\x7e]+$/.test(v) || !URL.canParse(v)) return null;
+    const u = new URL(v);
+    const bare = u.hostname.endsWith('.notify.windows.com') ? v.replace(/\?token=[^?&#]+$/, '') : v;
+    return PUSH_HOSTS.test(u.hostname) && !u.port && !u.username && !u.password && !/[?#]/.test(bare) ? u.href : null;
+}
+
+/** A browser's PushSubscription, checked and cut to what is needed, or null */
+function pushSubscription(s) {
+    const endpoint = pushEndpoint(s?.endpoint);
+    const { p256dh, auth } = s?.keys || {};
+    if (!endpoint || ![p256dh, auth].every(k => typeof k === 'string' && /^[\w-]{22,88}$/.test(k))) return null;
+    if (Buffer.from(auth, 'base64url').length !== 16) return null;
+    try {   // throws when the key is not a point on the curve: no message could be encrypted to it
+        const own = crypto.createECDH('prime256v1');
+        own.generateKeys();
+        own.computeSecret(p256dh, 'base64url');
+    } catch { return null; }
+    return { endpoint, keys: { p256dh, auth } };
+}
+
+const refuse = (status, message) => Object.assign(new Error(message), { status });
+const inForecastArea = (lat, lon) => (lat > 24 && lat < 50 && lon > -126 && lon < -66) || (lat > 18 && lat < 23.5 && lon > -161.5 && lon < -154);
+
+/** One alert as it is stored: known fields only, the place to 2 decimals (about a kilometer) */
+function cleanAlert(a) {
+    const [lat, lon] = [a?.lat, a?.lon].map(v => (typeof v === 'number' ? round2(v) : NaN));
+    if (!inForecastArea(lat, lon)) throw refuse(400, 'Alerts cover the lower 48 and Hawaii');
+    const name = [...(typeof a.name === 'string' ? a.name : '').slice(0, 300).replace(/[\p{C}\p{Z}]+/gu, ' ').trim()].slice(0, 60).join('');
+    const place = { name: name || `${lat.toFixed(2)}, ${lon.toFixed(2)}`, lat, lon };
+    if (a.type === 'soon') {
+        const { within = 20 } = a;
+        if (!Number.isInteger(within) || within < 5 || within > 60) throw refuse(400, 'within is 5 to 60 (minutes)');
+        return { type: 'soon', ...place, within };
+    }
+    if (a.type !== 'odds') throw refuse(400, 'type is soon or odds');
+    const { kind } = a, amount = typeof a.amount === 'number' ? round2(a.amount) : NaN;
+    const chance = Number.isInteger(a.chance ?? 60) ? a.chance ?? 60 : NaN;
+    const no = oddsAskError(kind, amount, chance);
+    if (no) throw refuse(400, no);
+    return { type: 'odds', ...place, kind, amount, chance };
+}
+/** The units a device's messages are written in */
+function cleanUnits({ precip = 'in', clock = '12' }) {
+    if (!['in', 'mm'].includes(precip) || !['12', '24'].includes(clock)) throw refuse(400, 'precip is in or mm, clock is 12 or 24');
+    return { precip, clock };
+}
+const placeKey = a => `${a.lat},${a.lon}`;
+const alertKey = a => [a.type, placeKey(a), a.kind, a.amount, a.chance].join('|');   // the same alert keeps what it was told
+
+/**
+ * Whether to tell of rain starting, and the alert's state after. One alert per wet spell: a spell is
+ * over after 30 minutes with none falling or about to, or 2 hours when the rain told of never came.
+ * st: {at: last falling or about to, wet: it did fall}
+ */
+function soonStep(st, n, now) {
+    const over = !st.at || now - st.at >= (st.wet ? 30 * MINUTE : 2 * HOUR);
+    if (n.raining) return { send: false, st: { at: now, wet: true } };
+    if (!n.notify) return { send: false, st };
+    return over ? { send: true, st: { at: now, wet: false } } : { send: false, st: { ...st, at: now } };
+}
+
+/**
+ * The same for the odds of an amount. Told once, then again only after the chance has dropped well under
+ * the one asked for (10 points, so odds hovering around it stay quiet), or half a day past the storm told
+ * of, when it must be another. st: {by: when that one was due (epoch s)}, {} when nothing was told
+ */
+function oddsStep(st, o, chance, now) {
+    const done = o.chance < Math.max(chance - 10, chance / 2) || now > st.by * 1000 + 12 * HOUR;
+    if (st.by && !done) return { send: false, st };
+    return o.notify ? { send: true, st: { by: o.by } } : { send: false, st: {} };
+}
+
+const localMinutes = (now, tz) => {
+    const [h, m] = new Date(now).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: tz }).split(':');
+    return h * 60 + Number(m);
+};
+const quietAt = (now, tz) => { const m = localMinutes(now, tz); return m >= QUIET_FROM * 60 || m < QUIET_TO * 60; };
+
+/** Send one message: 'ok', 'gone' (the device is forgotten), or 'failed' (left alone for a while) */
+async function sendPush(dev, msg, { ttl, urgency = 'normal' }) {
+    const id = pushId(dev.endpoint), now = Date.now();
+    const { host } = new URL(dev.endpoint);
+    let status, wait = 0;
+    try {
+        if (!pushEndpoint(dev.endpoint)) throw new Error('Not a push service');   // the file was edited
+        const { endpoint, headers, body } = (await import('web-push')).generateRequestDetails(dev, JSON.stringify({ ...msg, at: now }), {
+            vapidDetails: { subject: PUSH_CONTACT_OK ? PUSH_CONTACT : dev.site, ...pushStore.keys },
+            TTL: Math.round(ttl / 1000), urgency,
+            // a newer message replaces an undelivered one. Keyed: the service must not read the place from it
+            topic: crypto.createHmac('sha256', dev.keys.auth).update(msg.tag).digest('base64url').slice(0, 32),
+        });
+        delete headers['Content-Length'];   // fetch sets it
+        const res = await fetch(endpoint, { method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(10000) });
+        res.body?.cancel().catch(() => {});
+        status = res.status;
+        wait = Number(res.headers.get('retry-after')) * 1000 || 0;
+    } catch (err) {
+        status = err.cause?.code || err.name;   // not the message, which may quote the endpoint
+    }
+    if (status >= 200 && status < 300) {
+        Object.assign(dev, { fails: 0, failing: 0, retryAt: 0 });
+        return 'ok';
+    }
+    dev.fails += 1;
+    dev.failing ||= now;
+    const gone = status === 404 || status === 410 || (dev.fails >= 5 && now - dev.failing > 7 * DAY);
+    dev.retryAt = now + Math.min(6 * HOUR, Math.max(wait, 2 * MINUTE * 2 ** Math.min(dev.fails - 1, 8)));
+    console.log(`[PUSH] ${host} answered ${status} for device ${id.slice(0, 6)}${gone ? ': forgotten' : ''}`);
+    if (gone) pushStore.devices.delete(id);
+    return gone ? 'gone' : 'failed';
+}
+
+// ---- The checking loop: each place once, however many devices ask about it ----
+const pushPlaces = new Map();   // place -> { soon, odds: when to look again, tz, tzUntil }
+let pushChecking = false;
+async function checkPush() {
+    if (!pushStore || pushChecking) return;
+    pushChecking = true;
+    const pass = { down: 0, dirty: false };
+    try {
+        const places = new Map([...pushStore.devices.values()].flatMap(d => d.alerts).map(a => [placeKey(a), a]));
+        for (const key of pushPlaces.keys()) if (!places.has(key)) pushPlaces.delete(key);
+        const todo = [...places];
+        // Two at a time, and not on to the rest while the extractor is down
+        await Promise.all([0, 1].map(async () => {
+            while (todo.length && pass.down < 3) await checkPushPlace(...todo.shift(), pass);
+        }));
+        if (pass.dirty) savePush();
+    } catch (err) {
+        console.error('[PUSH]', err.code || err.message);
+    } finally {
+        pushChecking = false;
+    }
+}
+
+async function checkPushPlace(key, { lat, lon }, pass) {
+    const seen = pushPlaces.get(key) || { soon: 0, odds: 0, tzUntil: 0 };
+    pushPlaces.set(key, seen);
+    if (Date.now() > seen.tzUntil) {
+        const { tz, guess } = await findZone(lat, lon);
+        Object.assign(seen, { tz, tzUntil: Date.now() + (guess ? 10 * MINUTE : 7 * DAY) });
+    }
+    const now = Date.now(), night = quietAt(now, seen.tz);
+    // In quiet hours an alert is not looked at: what is still true at 7 AM is told then
+    const awake = type => [...pushStore.devices.values()].filter(d => d.retryAt <= now && !(d.quiet && night))
+        .flatMap(d => d.alerts.filter(a => a.type === type && placeKey(a) === key).map(a => ({ d, a })));
+    const ask = async (type, fetcher, every) => {
+        if (seen[type] > now || !awake(type).length) return null;
+        try {
+            const got = await fetcher({ lat, lon });
+            seen[type] = now + every(got) - 30000;   // passes do not come at exact times
+            return got;
+        } catch (err) {
+            if (!err.status) pass.down++;
+            seen[type] = now + (err.status === 400 ? 6 * HOUR : type === 'odds' ? 10 * MINUTE : 0);
+            return null;
+        }
+    };
+    const [nc, odds, [, forecast]] = await Promise.all([
+        ask('soon', fetchNowcast, n => (n.rain ? PUSH_EVERY_MS : 2 * PUSH_EVERY_MS)),   // dry for 2 hours: every other pass
+        ask('odds', fetchOdds, () => ODDS_EVERY_MS), sharedModules()]);
+
+    // (every step from here to the save is synchronous: a device saved meanwhile is seen whole or not at all)
+    const sends = [];
+    const step = (a, { send, st }) => {
+        const was = a.st;
+        if (st !== was) { a.st = st; pass.dirty = true; }
+        return send && (() => { a.st = was; });
+    };
+    if (nc && nc.rate?.[0] != null) for (const { d, a } of awake('soon')) {
+        const n = shapeNotify(nc, now, a.within, forecast.nextHour, d);
+        const undo = step(a, soonStep(a.st, n, now));
+        // TTL: a phone that was off must not hear of rain that has already come
+        if (undo) sends.push({ d, type: 'soon', undo: [undo], msg: pushMessage(a, n.text, `soon|${key}`),
+            opts: { urgency: 'high', ttl: Math.min(10 * MINUTE, Math.max(MINUTE, n.start * 1000 - now)) } });
+    }
+    // Odds that end soon come from an old run: the extractor has stopped getting new ones
+    if (odds && odds.times.at(-1) * 1000 - now > 30 * HOUR) {
+        const told = new Map();   // device and kind -> its message: several amounts at once are one storm, the largest names it
+        for (const { d, a } of awake('odds').sort((x, y) => y.a.amount - x.a.amount)) {
+            const o = shapeOddsNotify(odds, a.kind, a.amount, a.chance, seen.tz, d);
+            const undo = o && step(a, oddsStep(a.st, o, a.chance, now));
+            if (!undo) continue;
+            const id = `${pushId(d.endpoint)}|${a.kind}`, one = told.get(id);
+            if (one) { one.undo.push(undo); continue; }
+            const untilQuiet = d.quiet ? Math.max(30, QUIET_FROM * 60 - localMinutes(now, seen.tz)) * MINUTE : Infinity;
+            told.set(id, { d, type: 'odds', undo: [undo], msg: pushMessage(a, o.text, `odds|${key}|${a.kind}`), opts: { ttl: Math.min(6 * HOUR, untilQuiet) } });
+        }
+        sends.push(...told.values());
+    }
+    if (!sends.length) return;
+    // Before sending: a restart in between loses one alert rather than repeating it
+    try { savePush(); } catch (err) { sends.forEach(s => s.undo.forEach(u => u())); throw err; }
+    await Promise.all(sends.map(async s => {
+        if (await sendPush(s.d, s.msg, s.opts) === 'failed') {
+            s.undo.forEach(u => u());   // told again after the wait, if it is still true
+            seen[s.type] = 0;
+        }
+    }));
+    pass.dirty = true;
+}
+
+const pushMessage = (a, body, tag) => ({ title: a.name, body, tag, url: `/?${new URLSearchParams({ at: placeKey(a), name: a.name })}` });
+
+// ---- Routes ----
+app.get('/api/push/key', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!pushStore) return res.status(503).json({ error: 'Alerts are not available on this server' });
+    res.json({ key: pushStore.keys.publicKey });
+});
+
+function pushRoute(name, handler) {
+    app.post(`/api/push/${name}`, (req, res, next) => { if (!rateLimited(req, res, pushBuckets, 60, 0.4)) next(); },
+        express.json({ limit: '16kb', inflate: false }), async (req, res) => {
+            res.set('Cache-Control', 'no-store');
+            try {
+                if (!pushStore) throw refuse(503, 'Alerts are not available on this server');
+                res.json(await handler(req.body || {}, req));
+            } catch (err) {
+                if (!err.status) console.error(`[PUSH] ${name}:`, err.code || err.name);
+                res.status(err.status || 500).json({ error: err.status ? err.message : 'Alerts are unavailable right now' });
+            }
+        });
+}
+const shapeDevice = d => ({ alerts: (d?.alerts || []).map(({ st, ...a }) => a), quiet: d?.quiet ?? true,
+    precip: d?.precip ?? 'in', clock: d?.clock ?? '12' });
+const pushSite = req => { const h = String(req.headers.host || '').replace(/:\d+$/, ''); return `https://${/^[a-z0-9.-]{1,253}$/i.test(h) ? h : 'localhost'}`; };
+const newDevice = req => {
+    if (pushStore.devices.size >= PUSH_DEVICES_MAX) throw refuse(503, 'This server has all the devices it can take');
+    if (!takeToken(req.ip, pushNewBuckets, 10, 10 / 3600)) throw refuse(429, 'Too many new devices. Try again later.');
+};
+const SENT = { ok: { ok: true }, gone: refuse(410, 'The push service no longer knows this device'), failed: refuse(502, 'The push service did not take the message. Try again later.') };
+
+// Save or replace a device's alerts. A new device first gets a message saying so: it shows the person
+// that alerts reach them, and a made-up endpoint is refused by its push service and never stored.
+pushRoute('save', async (body, req) => {
+    const sub = pushSubscription(body.subscription);
+    if (!sub) throw refuse(400, 'Not a push subscription this server can use');
+    if (!Array.isArray(body.alerts) || body.alerts.length > DEVICE_ALERTS_MAX) throw refuse(400, `Give up to ${DEVICE_ALERTS_MAX} alerts`);
+    const id = pushId(sub.endpoint), { devices } = pushStore, units = cleanUnits(body);
+    const alerts = [...new Map(body.alerts.map(cleanAlert).map(a => [alertKey(a), a])).values()];
+    if (!alerts.length) {   // nothing to tell this device: nothing to keep
+        if (devices.delete(id)) savePush();
+        return shapeDevice(null);
+    }
+    const mine = new Set(alerts.map(placeKey));
+    if (mine.size > DEVICE_PLACES_MAX) throw refuse(400, `Give up to ${DEVICE_PLACES_MAX} places`);
+    const all = new Set([...devices].flatMap(([k, d]) => (k === id ? [] : d.alerts.map(placeKey))).concat(...mine));
+    if (all.size > PUSH_PLACES_MAX) throw refuse(503, 'This server watches all the places it can');
+    if (!devices.has(id)) {
+        newDevice(req);
+        const names = [...new Set(alerts.map(a => a.name))].join('; ');
+        const dev = { ...sub, site: pushSite(req), alerts: [], fails: 0, failing: 0, retryAt: 0 };
+        const sent = await sendPush(dev, { ...pushMessage(alerts[0], `For ${names}`, 'wx-on'), title: 'Weather alerts are on' }, { ttl: 5 * MINUTE });
+        if (sent !== 'ok') throw SENT[sent];
+        if (!devices.has(id)) devices.set(id, dev);
+    }
+    const dev = devices.get(id), told = new Map(dev.alerts.map(a => [alertKey(a), a.st]));
+    Object.assign(dev, sub, units, { quiet: body.quiet !== false, alerts: alerts.map(a => ({ ...a, st: told.get(alertKey(a)) || {} })) });
+    savePush();
+    for (const key of mine) Object.assign(pushPlaces.get(key) || {}, { soon: 0, odds: 0 });   // looked at in the next pass
+    return shapeDevice(dev);
+});
+
+pushRoute('get', body => shapeDevice(pushStore.devices.get(pushId(pushEndpoint(body.endpoint) || ''))));
+
+pushRoute('delete', body => {
+    if (pushStore.devices.delete(pushId(pushEndpoint(body.endpoint) || ''))) savePush();
+    return { ok: true };
+});
+
+// The browser gave the device a new endpoint: its alerts move over, for whoever knows the old one
+pushRoute('move', (body, req) => {
+    const sub = pushSubscription(body.subscription), from = pushEndpoint(body.from), { devices } = pushStore;
+    if (!sub || !from) throw refuse(400, 'Not a push subscription this server can use');
+    const old = devices.get(pushId(from)), id = pushId(sub.endpoint);
+    if (!old || from === sub.endpoint) return shapeDevice(devices.get(id));
+    if (!takeToken(req.ip, pushNewBuckets, 10, 10 / 3600)) throw refuse(429, 'Too many new devices. Try again later.');
+    devices.delete(pushId(from));
+    if (!devices.has(id)) devices.set(id, { ...old, ...sub, fails: 0, failing: 0, retryAt: 0 });
+    savePush();
+    return shapeDevice(devices.get(id));
+});
+
+pushRoute('test', async body => {
+    const id = pushId(pushEndpoint(body.endpoint) || ''), dev = pushStore.devices.get(id);
+    if (!dev) throw refuse(404, 'This device has no alerts. Save some first.');
+    if (!takeToken(id, pushTestBuckets, 5, 1 / 60)) throw refuse(429, 'Too many tests. Try again in a minute.');
+    const sent = await sendPush(dev, { ...pushMessage(dev.alerts[0], 'This is what a weather alert looks like.', 'wx-test'), title: 'Test alert' }, { ttl: 5 * MINUTE });
+    savePush();
+    if (sent !== 'ok') throw SENT[sent];
+    return SENT.ok;
+});
+
+// The body parser's errors quote the body, and Express would log them: say only that it was wrong
+app.use('/api/push', (err, req, res, next) => res.status(err.status || 400).json({ error: err.status === 413 ? 'Too large' : 'Invalid request' }));
+
+// ============ Startup ============
 // Drop idle rate-limit buckets, stale login failures and expired sessions
 function sweep() {
     const now = Date.now();
-    for (const buckets of [apiBuckets, tileBuckets, ogBuckets]) {
+    for (const buckets of [apiBuckets, tileBuckets, ogBuckets, pushBuckets, pushNewBuckets, pushTestBuckets]) {
         for (const [ip, b] of buckets) if (now - b.lastRefill > HOUR) buckets.delete(ip);
     }
     for (const ip of loginFailures.keys()) recentFailures(ip);
@@ -1615,12 +1739,11 @@ function sweep() {
 }
 
 if (require.main === module) {
-    app.listen(PORT, () => console.log(`SREF proxy listening on :${PORT}`));
-    setTimeout(warmCache, 10000);
-    setInterval(warmCache, WARM_INTERVAL_MS);
+    app.listen(PORT, () => console.log(`WX-Plumes backend listening on :${PORT}`));
     setTimeout(warmRadarTiles, 5000);
     setInterval(warmRadarTiles, MINUTE);
     setInterval(sweep, 10 * MINUTE);
+    loadPush().then(() => { setTimeout(checkPush, 20000); setInterval(checkPush, PUSH_EVERY_MS); });
 }
 
 // ============ Link-preview card (/api/og.png) ============
@@ -1731,18 +1854,15 @@ async function ogSvg(place, body, hist, tz, now) {
 // that the cache or the rate limit answers must not queue a reverse geocode.
 function ogPlace(q) {
     if (typeof q.at === 'string') {
-        const m = /^(-?\d{1,2}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?)$/.exec(q.at);
-        if (!m) return null;
-        const lat = Number(m[1]), lon = Number(m[2]);
-        if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
-        return { lat, lon, name: null };
+        const at = parseLatLon(q.at);
+        return at && { ...at, name: null };
     }
     if (typeof q.station === 'string') {
         const id = q.station.toUpperCase();
         if (!/^[A-Z]{3,4}$/.test(id)) return null;
         let st = null;
         try { st = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'refs-stations.json'), 'utf8')).stations; } catch { /* list not built yet */ }
-        const hit = st?.[id] || st?.[`K${id}`];
+        const hit = airportOf(st, id);
         return hit ? { lat: hit.lat, lon: hit.lon, name: id } : { ...NYC };
     }
     return { ...NYC };
@@ -1798,4 +1918,4 @@ app.get('/api/og.png', async (req, res) => {
     }
 });
 
-module.exports = { app, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, latestReadyRun, snowInches, shapeMemberSeries, shapeEnsembleMean, processSref, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };
+module.exports = { app, loadPush, checkPush, sweep, pushEndpoint, pushSubscription, cleanAlert, soonStep, oddsStep, quietAt, airportOf, parseLatLon, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, shapeOddsNotify, chanceOf, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };

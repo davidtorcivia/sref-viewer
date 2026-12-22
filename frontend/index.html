@@ -5,23 +5,23 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Plumes</title>
-    <meta name="description" content="Ensemble forecast plumes from NOAA's SREF and REFS models: temperature, precipitation, snow and wind at airports, with previous runs to compare.">
+    <meta name="description" content="Ensemble forecast plumes for any US address from NOAA's REFS: every member, the best estimate and an honest range for temperature, precipitation, snow and wind.">
     <!-- Link previews and search: __ORIGIN__ is the site's own address (nginx fills it in) -->
-    <link rel="canonical" href="__ORIGIN__/plumes__OG_STATION__">
+    <link rel="canonical" href="__ORIGIN__/plumes__OG_PLUME__">
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="WX-Plumes">
     <meta property="og:title" content="Plumes - WX-Plumes">
-    <meta property="og:description" content="Ensemble forecast plumes from NOAA's SREF and REFS models: temperature, precipitation, snow and wind at airports, with previous runs to compare.">
-    <meta property="og:url" content="__ORIGIN__/plumes__OG_STATION__">
-    <meta property="og:image" content="__ORIGIN__/api/og.png__OG_STATION__">
+    <meta property="og:description" content="Ensemble forecast plumes for any US address from NOAA's REFS: every member, the best estimate and an honest range for temperature, precipitation, snow and wind.">
+    <meta property="og:url" content="__ORIGIN__/plumes__OG_PLUME__">
+    <meta property="og:image" content="__ORIGIN__/api/og.png__OG_PLUME__">
     <meta property="og:image:type" content="image/png">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
     <meta property="og:image:alt" content="The weather now: the temperature, and a spiral of the last 24 hours and the next 24">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="Plumes - WX-Plumes">
-    <meta name="twitter:description" content="Ensemble forecast plumes from NOAA's SREF and REFS models: temperature, precipitation, snow and wind at airports, with previous runs to compare.">
-    <meta name="twitter:image" content="__ORIGIN__/api/og.png__OG_STATION__">
+    <meta name="twitter:description" content="Ensemble forecast plumes for any US address from NOAA's REFS: every member, the best estimate and an honest range for temperature, precipitation, snow and wind.">
+    <meta name="twitter:image" content="__ORIGIN__/api/og.png__OG_PLUME__">
 
     <!-- Icons -->
     <link rel="icon" href="/icons/favicon.svg" type="image/svg+xml">
@@ -34,6 +34,7 @@
 
     <!-- Styles -->
     <link rel="preload" href="/fonts/anybody-latin.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/css/shared.css?v=__V__">
     <link rel="stylesheet" href="/css/styles.css?v=__V__">
 
     <!-- PWA Manifest -->
@@ -59,91 +60,72 @@
 
 <body>
     <header class="header">
-        <div class="header-top">
-            <h1 class="title" id="pageTitle">Plumes</h1>
-            <nav class="header-nav">
-                <a href="/" class="nav-link nav-home" title="Weather overview"><span class="nav-text">Weather</span></a>
-                <a href="/radar" class="nav-link" title="Live radar map" aria-label="Radar"><span class="nav-text">Radar</span></a>
-                <button class="btn btn-ghost theme-btn" id="themeBtn" title="Switch light / dark" aria-label="Switch to dark theme"></button>
-                <button class="btn btn-ghost help-btn" id="helpBtn" title="What is this?" aria-label="Help">?</button>
-            </nav>
-        </div>
-
-        <div class="controls">
-            <div class="btn-group" id="modelBtns" role="group" aria-label="Forecast model"
-                title="Forecast model (SREF retires Oct 6, 2026; REFS is its successor)">
-                <button data-model="sref">SREF</button>
-                <button data-model="refs">REFS</button>
-            </div>
-            <div class="btn-group" id="stationBtns" role="group" aria-label="Station">
-                <button data-val="JFK">JFK</button>
-                <button data-val="LGA">LGA</button>
-                <button data-val="EWR">EWR</button>
-                <input type="text" id="customStation" placeholder="ICAO" maxlength="4" pattern="[A-Za-z]{3,4}"
-                    autocapitalize="characters" autocomplete="off" spellcheck="false" aria-label="Custom station"
-                    title="Any 3-4 letter airport code, e.g. BOS or KORD">
-                <button id="customStationBtn" title="Load custom station">Go</button>
-            </div>
-
-            <input type="date" id="dateInput" aria-label="Run date (UTC)">
-
-            <select id="runSelect" aria-label="Model run"></select>
-
-            <div class="time-display" id="timeDisplay">--:-- ET</div>
-
-            <button class="btn btn-ghost" id="shareBtn" title="Copy link to clipboard">Share</button>
-            <button class="btn btn-ghost" id="reloadBtn" title="Reload latest data">Reload</button>
+        <nav class="wx-tabs" aria-label="Pages">
+            <a href="/" data-page="weather"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.4"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.5 1.5M17.1 17.1l1.5 1.5M5.4 18.6l1.5-1.5M17.1 6.9l1.5-1.5"/></svg>Weather</a>
+            <a href="/plumes" data-page="plumes" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15c6 0 8-1.5 18-10M3 15c7 0 10-1 18-3.5M3 15c7 0 10 .5 18 3.5"/></svg>Plumes</a>
+            <a href="/radar" data-page="radar"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 12l6.3-6.3M12 7.2a4.8 4.8 0 1 0 4.8 4.8"/></svg>Radar</a>
+        </nav>
+        <form class="place-form" id="placeForm" role="search">
+            <svg class="place-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.2" /><path d="M15.2 15.2L20 20" /></svg>
+            <input type="text" id="placeInput" placeholder="City, ZIP, address or airport" maxlength="120"
+                autocomplete="off" spellcheck="false" aria-label="Place" enterkeyhint="search">
+            <div class="place-results" id="placeResults" role="status" hidden></div>
+        </form>
+        <div class="header-actions">
+            <button class="btn btn-ghost" id="shareBtn" title="Copy a link to this run">Share</button>
+            <button class="btn btn-ghost theme-btn" id="themeBtn" title="Switch light / dark" aria-label="Switch to dark theme"></button>
+            <button class="btn btn-ghost help-btn" id="helpBtn" title="What is this?" aria-label="Help">?</button>
         </div>
     </header>
 
-    <!-- Weather Summary Bar -->
-    <div class="summary-bar" id="summaryBar">
-        <span id="weatherSummary">Loading forecast…</span>
-        <span class="trend-text" id="trendText"></span>
-    </div>
+    <!-- What this run says, on the overview's color field: the run's own temperatures, left to right -->
+    <section class="pl-top" id="plTop" aria-label="Summary">
+        <div class="pl-where">
+            <h1 class="title" id="pageTitle">Plumes</h1>
+            <p class="pl-run"><span id="status" role="status">Loading…</span> <span id="lastUpdate"></span> <span id="nextRun"></span></p>
+        </div>
+        <div class="controls">
+            <div class="btn-group" id="stationBtns" role="group" aria-label="Airports">
+                <button data-val="JFK">JFK</button>
+                <button data-val="LGA">LGA</button>
+                <button data-val="EWR">EWR</button>
+            </div>
+            <div class="run-pick" role="group" aria-label="Model run">
+                <input type="date" id="dateInput" aria-label="Run date (UTC)">
+                <select id="runSelect" aria-label="Model run"></select>
+                <button class="icon-btn" id="reloadBtn" title="Load the latest data" aria-label="Reload"></button>
+            </div>
+        </div>
+        <div class="summary-bar" id="summaryBar">
+            <div id="weatherSummary"><p class="sum-lead">&nbsp;</p><p class="sum-figure is-waiting">--</p><p class="sum-note">&nbsp;</p></div>
+            <p class="trend-text" id="trendText"></p>
+        </div>
+        <div class="ptype-strip" id="ptypeStrip"></div>
+    </section>
+
+    <!-- What the charts draw: their key, and the switches for it -->
+    <div class="pl-bar" id="layerBar"></div>
 
     <main class="main" id="mainContent">
         <!-- Chart sections will be dynamically generated -->
     </main>
 
-    <footer class="status-bar">
-        <span id="status" role="status">Loading…</span>
-        <span class="status-meta"><span id="lastUpdate"></span><span id="nextRun"></span></span>
-    </footer>
+    <footer class="pl-foot"><span id="timeDisplay"></span><span>REFS, RRFS and NBM from NOAA</span></footer>
 
     <dialog class="modal" id="helpDialog" aria-labelledby="helpTitle">
         <div class="modal-content">
-            <h2 id="helpTitle" tabindex="-1" autofocus>Understanding Ensemble Plumes</h2>
-            <p>An <strong>ensemble</strong> runs a forecast model many times with slightly different starting
-                conditions or physics. Where the runs agree the forecast is confident; where they fan out, several
-                outcomes are possible.</p>
-
-            <h3>SREF and REFS</h3>
-            <p><strong>SREF</strong> (26 members, to 87 hours, runs at 03/09/15/21Z, ready ~5h20m later) retires
-                on <strong>October 6, 2026</strong>. Its successor is <strong>REFS</strong>, the RRFS ensemble at
-                3km (runs at 00/06/12/18Z, ready ~3.5h later). NOAA doesn't publish individual REFS members, so the
-                REFS view shows the <strong>deterministic RRFS</strong> run as an hourly line and the
-                <strong>REFS ensemble mean</strong> with a band of mean &plusmn; spread (3-hourly to 60 hours),
-                plus a precipitation-type timeline. Switch models in the header; the latest available run is
-                picked automatically.</p>
-
-            <h3>Reading the charts</h3>
+            <h2 id="helpTitle" tabindex="-1" autofocus>Plumes</h2>
             <ul>
-                <li><strong>Thin lines</strong> are individual members. SREF has two cores: <strong>ARW</strong>
-                    (solid) and <strong>NMB</strong> (dashed); when both agree, confidence is higher.</li>
-                <li><strong>Bands</strong> show the middle 50% (darker) and 80% (lighter) of outcomes.</li>
-                <li>The heavy line is the <strong>ensemble mean</strong>, usually the best single guess. In REFS
-                    the dashed line is the deterministic <strong>RRFS</strong> run.</li>
-                <li><strong>Compare</strong> overlays the means of the three previous runs, so you can see
-                    whether the forecast is trending up or down.</li>
+                <li><strong>Best estimate</strong>: REFS and NBM together, corrected for recent local error.</li>
+                <li><strong>Range</strong>: 10th to 90th percentile, darker from the 25th to the 75th.</li>
+                <li><strong>Members</strong>: the five REFS runs. <strong>RRFS</strong>: the deterministic run.</li>
+                <li><strong>Earlier runs</strong>: their best estimates.</li>
+                <li>3-hour snow: the members' average, no range.</li>
+                <li>Runs at 00, 06, 12 and 18Z, out about 4 hours later, to 60 hours. Lower 48 and Hawaii.</li>
             </ul>
 
-            <h3>Summary statistics</h3>
-            <p>Each chart lists the mean and the range across the ensemble (SREF: member max/min; REFS: the
-                10th-90th percentile of the band). A smaller spread means more agreement.</p>
-
             <form method="dialog">
-                <button class="btn">Got it</button>
+                <button class="btn">Close</button>
             </form>
         </div>
     </dialog>

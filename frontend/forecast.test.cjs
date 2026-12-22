@@ -1,4 +1,5 @@
-// Run: TZ=America/New_York node frontend/forecast.test.cjs
+// Run: node frontend/forecast.test.cjs
+process.env.TZ = 'America/New_York';   // the times below are Eastern, wherever this runs
 const assert = require('node:assert/strict');
 
 (async () => {
@@ -28,6 +29,59 @@ const assert = require('node:assert/strict');
     const now = dry.map((r, i) => (i < 2 ? { ...r, qpf: 0.05, snowy: true } : r));
     assert.match(f.nowcast(now, start + 30 * 60000), /^Snow ending around 2 AM$/);
     assert.equal(f.nowcast(later, start, () => '03:00'), 'Rain starting around 03:00', 'the clock comes from the caller');
+
+    // Totals of two runs, each from its own cycle with the first point 3 hours in: compared from the newer
+    // one's cycle, at the last hour both have
+    const run = (cycle, ...ys) => ys.map((y, i) => ({ x: (cycle + 3 + i * 3) * H, y }));
+    assert.equal(f.interp(run(0, 0, 3), 4 * H), 1);
+    assert.equal(f.interp(run(0, 0, 3), 7 * H), null);
+    assert.deepEqual(f.rebase(run(0, 1, 2, 3, 4), run(6, 0.5, 1)), run(6, 1, 2));
+    assert.equal(f.rebase(run(0, 1), run(6, 0)), null, 'it ends before the newer one starts');
+    assert.deepEqual(f.totalChange(run(6, 0.5, 1, 9), run(0, 1, 2, 3, 4), 0), { diff: -1, x: 12 * H });
+    assert.deepEqual(f.totalChange(run(6, 2, 2.5), run(0, 0, 0, 1, 2), 0), { diff: 0.5, x: 12 * H }, 'the first 3 hours count');
+    assert.equal(f.totalChange(run(6, 0.5, 1, 9), run(0, 1, 2, 3, 4), 13 * H), null, 'nothing ahead to compare');
+    assert.equal(f.totalChange(run(6, 0), undefined, 0), null);
+
+    // What changed since the last look, 3 hours ago or more
+    const wed = (o = {}) => [{ key: '2026-12-22', hi: 40, lo: 30, qpf: 1, snow: 9 }, { key: '2026-12-23', hi: 28, lo: 20, qpf: 0.3, snow: 3.4, snowy: true, ...o }];
+    let seen = f.rememberDays([], wed(), 0);
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-22', 2 * H), null, 'the same visit');
+    assert.deepEqual(f.whatChanged(seen, wed({ snow: 5.6, lo: 13 }), '2026-12-22', 10 * H), { what: 'snow', key: '2026-12-23', from: 3.4, to: 5.6, since: 0 });
+    assert.equal(f.whatChanged(seen, wed({ lo: 13 }), '2026-12-22', 10 * H).what, 'lo');
+    assert.equal(f.whatChanged(seen, wed({ snow: 4, hi: 30, qpf: 0.6 }), '2026-12-22', 10 * H), null, 'small changes, and the water in the snow');
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-23', 10 * H), null, 'today is under way');
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-22', 50 * H), null, 'too long ago');
+    assert.equal(f.rememberDays(seen, wed(), H).length, 1);
+    seen = f.rememberDays(seen, wed({ snow: 5 }), 4 * H);
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-22', 5 * H).from, 3.4, 'a reload keeps what it said');
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-22', 8 * H).from, 5);
+    assert.equal(f.rememberDays(seen, wed(), 50 * H).length, 2, 'old ones go');
+
+    // Odds: the largest even-or-better amount, else the smallest with one in five; nothing small
+    const od2 = (rain, snow) => ({ times: [1, 2, 3], rain: { chance: rain }, ...(snow ? { snow: { chance: snow } } : {}) });
+    assert.equal(f.settled([0.1, 0.55, 0.6]), 2, 'not before the chance is what it says');
+    assert.equal(f.settled([0.1, 0.597, 0.6]), 1);
+    assert.deepEqual(f.oddsPick(od2({ 0.1: [0.5, 0.9, 0.95], 0.5: [0.1, 0.6, 0.62], 1: [0, 0.2, 0.4] })), { kind: 'rain', amount: 0.5, chance: 0.62, by: 3000 });
+    assert.deepEqual(f.oddsPick(od2({ 0.1: [0, 0.4, 0.4], 0.25: [0, 0, 0.21], 1: [0, 0, 0.02] })), { kind: 'rain', amount: 0.25, chance: 0.21, by: 3000 });
+    assert.equal(f.oddsPick(od2({ 0.1: [0.9, 0.9, 0.9], 0.25: [0, 0.1, 0.1] })), null, 'a tenth of an inch is not news');
+    assert.equal(f.oddsPick(od2({ 0.5: [0.9, 0.9, 0.9] }, { 1: [0, 0.7, 0.8], 3: [0, 0.3, 0.55], 6: [0, 0, 0.1] })).amount, 3, 'snow goes first');
+    assert.equal(f.oddsPick(null), null);
+    const wd = ms => new Date(ms).toLocaleDateString('en-US', { weekday: 'long' }), hr = ms => new Date(ms).getHours();
+    assert.deepEqual([2, 8, 14, 18, 23].map(h => f.dayPart(start + h * H, wd, hr)),
+        ['Sunday night', 'Monday morning', 'Monday afternoon', 'Monday evening', 'Monday night'], 'the small hours are the night before');
+
+    // A rainy day with a trace of snow is a rainy day
+    const mixed = f.nbmDays([{ date: '2026-12-18', hi: 49, lo: 43, pop_day: 90, qpf: 0.8, snow: 0.2, ptype: 'rain', wind: 5, gust: 9, cloud: 90, hi_range: [46, 52] },
+        { date: '2026-12-19', hi: 33, lo: 25, pop_day: 90, qpf: 0.4, snow: 4, ptype: 'snow', wind: 5, gust: 9, cloud: 90 }]);
+    assert.deepEqual(mixed.map(d => [d.snowy, d.cond.key, d.hiRange]), [[false, 'rain', [46, 52]], [true, 'snow', null]]);
+
+    // An amount the forecast does not give yet is not a dry day: no change to or from it
+    const last = o => f.nbmDays([{ date: '2027-01-01', hi: 47, lo: 39, pop_day: 8, cloud: 49, ptype: null, ...o }]);
+    assert.deepEqual([last({ qpf: null, snow: null })[0].qpf, last({})[0].snow, last({ qpf: 0 })[0].qpf], [null, null, 0]);
+    const amounts = [last({ qpf: null, snow: null }), last({ qpf: 0.6, snow: 3 })], change = (a, b) => f.whatChanged(f.rememberDays([], a, 0), b, '2026-12-22', 7 * H);
+    assert.equal(change(...amounts), null);
+    assert.equal(change(...amounts.reverse()), null);
+    assert.equal(change(last({ qpf: 0 }), last({ qpf: 0.6 })).what, 'rain');
 
     // The next hour from the radar
     const T = 1790000000, nc = (rain, snow) => ({ time: T, rain, ...(snow ? { snow } : {}) });
@@ -95,8 +149,6 @@ const assert = require('node:assert/strict');
     assert.ok(Math.abs(f.nextMoon(Date.parse('2026-09-28T00:00:00Z'), 0) - Date.parse('2026-10-10T15:50:00Z')) < 18 * 3600000);
 
     // Comfort
-    assert.equal(f.comfort(68), 'Muggy');
-    assert.equal(f.comfort(58), 'A little humid');
     assert.ok(Math.abs(f.feelsLike(20, 5, 20) - 4) < 1.5, 'wind chill 20°F at 20 mph ~4°F');
     assert.ok(Math.abs(f.feelsLike(95, 75, 5) - 108) < 2, 'heat index 95°F at ~52% humidity ~108°F (NWS table)');
     assert.ok(Math.abs(f.humidity(70, 70) - 100) < 0.1);
@@ -269,5 +321,17 @@ const assert = require('node:assert/strict');
     assert.equal(u.precip(0.1, MM), '3 mm');
     assert.equal(u.span('-5°', '-3°'), '-5 to -3°');
     assert.equal(u.span('57°', '59°'), '57–59°');
+    // Everyday odds: a freeze only where it thaws by day, nothing under 5%, NOAA's ice in joined windows
+    const T0 = 1797900000, day = (key, hi, freeze, before) => ({ key, hi, freeze, before });
+    const every = { gusts: [{ start: T0, chance: { 40: 0.02, 50: 0 } }, { start: T0 + 86400, chance: { 40: 0.6, 50: 0.1 } }],
+        ice: [{ start: T0, end: T0 + 21600, pct: 8 }, { start: T0 + 21600, end: T0 + 43200, pct: 30 }, { start: T0 + 43200, end: T0 + 64800, pct: 22 }], to_snow: T0 + 7200 };
+    assert.deepEqual(f.likely([day('a', 45, 35), day('b', 38, 98, 45), day('c', 30, 98, 38)], every, T0 * 1000), [
+        { key: 'freeze', rows: [{ key: 'a', chance: 0.35 }, { key: 'b', chance: 0.98 }] },
+        { key: 'gust', mph: 40, rows: [{ start: (T0 + 86400) * 1000, end: (T0 + 172800) * 1000, chance: 0.6 }] },
+        { key: 'gust', mph: 50, rows: [{ start: (T0 + 86400) * 1000, end: (T0 + 172800) * 1000, chance: 0.1 }] },
+        { key: 'ice', rows: [{ start: (T0 + 21600) * 1000, end: (T0 + 64800) * 1000, possible: true }] },
+        { key: 'to_snow', rows: [{ at: (T0 + 7200) * 1000 }] }]);
+    assert.deepEqual(f.likely([day('a', 30, 98, 33), day('b', 60, 2, 30), day('c', 60, null, 60)], null, T0 * 1000), []);
+    assert.deepEqual(f.likely([], { ...every, gusts: [] }, (T0 + 90000) * 1000), [], 'over');
     console.log('Forecast checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

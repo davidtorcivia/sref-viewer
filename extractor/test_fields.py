@@ -11,8 +11,8 @@ import tempfile
 
 # Always a scratch dir: the purge test below deletes cycle directories
 os.environ['CACHE_DIR'] = tempfile.mkdtemp()
-os.environ.setdefault('STATIONS_FILE', os.path.join(os.environ['CACHE_DIR'], 's.json'))
-os.environ.setdefault('GRID_INDEX_FILE', os.path.join(os.environ['CACHE_DIR'], 'g.json'))
+os.environ['MEMBERS_DIR'] = os.path.join(os.environ['CACHE_DIR'], 'members')
+os.environ['CALIBRATION_FILE'] = os.path.join(os.environ['CACHE_DIR'], 'c.npz')
 os.environ.setdefault('NOWCAST_SCORE_FILE', os.path.join(os.environ['CACHE_DIR'], 'n.json'))
 os.environ.setdefault('NOWCAST_PENDING_FILE', os.path.join(os.environ['CACHE_DIR'], 'p.json'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eccodes as ec
 import numpy as np
 import extractor as X
+import grib
 
 g = ec.codes_grib_new_from_samples('GRIB2')
 ec.codes_set(g, 'gridDefinitionTemplateNumber', 30)   # Lambert conformal
@@ -61,7 +62,6 @@ assert X.crop_box(p, (40, -74)) and not X.crop_box(mp, (40, -74)), 'New York bel
 assert [X.place_domain(*ll) for ll in ((40.71, -74.0), (21.31, -157.86), (19.72, -155.08), (61.2, -149.9))] \
     == ['conus', 'hi', 'hi', None]
 assert 'ASNOW' not in X.CROPS['nbmhi'][0] and 'TMAX' in X.CROPS['nbmhi'][0], 'NBM Hawaii has no snow messages'
-assert X.ens_dom(21.31, -157.86) == 'hi' and X.ens_dom(40.71, -74.0) == 'conus'
 
 # NBM scans every other row east to west: grid_values must agree with
 # ecCodes' own nearest-point lookup (which honours the scan) on odd and even rows
@@ -252,13 +252,15 @@ X.field_arrays = real_arrays
 # NBM .idx step text, as published: hours throughout, the probability descriptor after the step
 assert [X.nbm_step(m, 24) for m in X.DAILY_MSGS] == \
     ['24 hour fcst', '24 hour fcst', '24 hour fcst', '18-24 hour acc fcst', '18-24 hour acc fcst',
-     '18-24 hour acc fcst', '12-24 hour max fcst', '12-24 hour min fcst', '12-24 hour acc fcst:prob >0.254']
+     '18-24 hour acc fcst', '12-24 hour max fcst', '12-24 hour min fcst', '12-24 hour acc fcst:prob >0.254',
+     '12-24 hour max fcst:ens std dev', '12-24 hour min fcst:ens std dev', '18-24 hour acc fcst:prob >0.254']
 assert X.nbm_step('APCP', 6) == '0-6 hour acc fcst' and X.nbm_step('TMAX', 264) == '252-264 hour max fcst'
 # 12 h windows end at 00z (TMAX, day PoP) and 12z (TMIN, night PoP), never before the run
 has = lambda c, m: [fh for fh in range(6, 49, 6) if X.nbm_has(c, m, fh)]
 assert has('00', 'TMAX') == [24, 48] and has('00', 'TMIN') == [12, 36] and has('00', 'POP12') == [12, 24, 36, 48]
 assert has('12', 'TMAX') == [12, 36] and has('12', 'TMIN') == [24, 48] and has('06', 'TMAX') == [18, 42]
 assert has('00', 'APCP') == list(range(6, 49, 6))
+assert X.nbm_has('00', 'ICE', 54) and not X.nbm_has('00', 'ICE', 60)
 
 # .idx matching: a probability row listed before the plain one, percentile
 # and std dev rows beside them; each wanted message gets its own byte range
@@ -280,18 +282,18 @@ def fake_get(url, headers=None, timeout=None):
     return b''
 
 
-real_get, X.http_get = X.http_get, fake_get
+real_get, grib.http_get = grib.http_get, fake_get
 X.fetch_idx_fields('u', [('APCP', 'surface')], X.nbm_step('APCP', 24))
 X.fetch_idx_fields('u', [('APCP', 'surface')], X.nbm_step('POP12', 24))
 X.fetch_idx_fields('u', [('TMP', '2 m above ground'), ('WIND', '10 m above ground')], '24 hour fcst')
-X.http_get = real_get
+grib.http_get = real_get
 assert ranges == ['bytes=400-499', 'bytes=200-299', 'bytes=600-699', 'bytes=700-'], ranges
 
 # Daily rows from a 00z run on 2026-09-28 (EDT, UTC-4), every message every 6 h where published
 hours = list(X.CROPS['nbm'][1])
 value = {'TMAX': lambda fh: 300 + fh / 12, 'TMIN': lambda fh: 280 + fh / 12, 'POP12': lambda fh: fh,
          'APCP': lambda fh: 2.54, 'ASNOW': lambda fh: 0.3 if fh == 42 else 0, 'FICEAC': lambda fh: 0,
-         'TCDC': lambda fh: fh % 24 * 4, 'WIND': lambda fh: fh / 6, 'GUST': lambda fh: fh / 3}
+         'TMAXSD': lambda fh: 2, 'TMINSD': lambda fh: 1.5, 'TCDC': lambda fh: fh % 24 * 4, 'ICE': lambda fh: 50, 'WIND': lambda fh: fh / 6, 'GUST': lambda fh: fh / 3}
 series = lambda cycle, msgs: {m: np.array([value[m](fh) if X.nbm_has(cycle, m, fh) else np.nan for fh in hours])
                               for m in msgs}
 rows = X.daily_rows(X.frame_time('nbm', '20260928', '00', 0), hours, series('00', X.DAILY_MSGS))
@@ -300,6 +302,9 @@ assert [r['date'] for r in rows] == [f'2026-09-{d}' for d in (28, 29, 30)] + [f'
 d = by['2026-09-28']
 # TMAX 12z-00z ends at f024, TMIN 00z-12z at f012; day PoP ends at f024, night PoP at f012
 assert (d['hi'], d['lo'], d['pop_day'], d['pop_night']) == (round(X.K_TO_F(302)), round(X.K_TO_F(281)), 24, 12), d
+# 8 in 10 around the high: 1.28 of the NBM's own 2 K spread each way
+assert d['hi_range'] == [round(X.K_TO_F(302 + s * 1.2816 * 2)) for s in (-1, 1)], d['hi_range']
+assert d['lo_range'] == [round(X.K_TO_F(281 + s * 1.2816 * 1.5 * 1.3)) for s in (-1, 1)], d['lo_range']
 # 6 h amounts 06z-06z: f012..f030. The 00z-06z bucket (f006, middle 11pm on the 27th)
 # makes a 27th with no hi or lo, which is left out
 assert d['qpf'] == 0.4 and d['snow'] == 0 and d['ptype'] == 'rain', d
@@ -339,7 +344,7 @@ assert lb['2026-09-29']['snow'] == 11.8
 # 3-hourly temperatures; day PoP is the 6 h windows whose middle is 6am-6pm HST
 hh = list(X.CROPS['nbmhi'][1])
 hv = {'TMAX': lambda fh: 302, 'TMIN': lambda fh: 293, 'TMP': lambda fh: 290 if fh % 24 == 15 else 300,
-      'POP06': lambda fh: fh, 'APCP': lambda fh: 0, 'TCDC': lambda fh: 50, 'WIND': lambda fh: 3, 'GUST': lambda fh: 6}
+      'POP06': lambda fh: fh, 'TMAXSD': lambda fh: 2, 'TMINSD': lambda fh: 1.5, 'APCP': lambda fh: 0, 'TCDC': lambda fh: 50, 'WIND': lambda fh: 3, 'GUST': lambda fh: 6}
 hs = {m: np.array([hv[m](fh) if X.nbm_hi_has('00', m, fh) else np.nan for fh in hh]) for m in X.CROPS['nbmhi'][0]}
 assert not X.nbm_hi_has('00', 'APCP', 3) and X.nbm_hi_has('00', 'TMP', 3) and not X.nbm_hi_has('00', 'TMP', 195)
 hb = {r['date']: r for r in X.daily_rows(X.frame_time('nbmhi', '20260928', '00', 0), hh, hs, X.place_zone('Pacific/Honolulu'))}
@@ -350,6 +355,102 @@ assert (hb['2026-09-28']['pop_day'], hb['2026-09-28']['pop_night']) == (30, 18),
 assert hb['2026-09-28']['snow'] is None and hb['2026-09-28']['ptype'] is None
 # The run starts 2pm on the 27th HST: its 5pm sample alone makes no row for the 27th
 assert min(hb) == '2026-09-28', sorted(hb)[:2]
+# Days the ensemble covers read from the hourly line and the members; the rest stay NBM's
+C, L3 = X.members.C, np.array(X.members.LEADS)
+warmth = lambda t: 50 + 15 * np.sin((np.asarray(t, float) / 3600 - 15) / 24 * 2 * np.pi)      # warmest 21z, coldest 09z
+
+
+def ensemble(start, lon=-74.0, plus=0.0):
+    mid = warmth(start + 3600 * L3) + plus
+    q = np.array([mid + z for z in (-4, -2, 0, 2, 4)])
+    return {'start': start, 'lon': lon, 'best': {n: {'mid': mid, 'q': q} for n in ('tmp', 'wnd')}}
+
+
+def hours_of(start, pt, plus=0.0):
+    t = start + 3600 * np.arange(85)
+    flat = [50.0] * 85
+    return X.with_ranges({'start': start, 'tmp': [round(float(x), 1) for x in warmth(t) + plus], 'wind': flat, 'gust': flat, 'dpt': [10.0] * 85}, pt)
+
+
+t0 = X.frame_time('nbm', '20260928', '00', 0)
+pt = ensemble(t0)
+ln = hours_of(t0, pt)
+at = lambda h: ln['tmp'][h]
+assert at(21) == 67 and at(9) == 33 and at(15) == 50 and at(5) == round(float(warmth(5 * 3600)), 1), 'a thermometer goes 2 F past the line at the extremes, and only there'
+assert ln['tmp'][70] == round(float(warmth(t0 + 70 * 3600)), 1), 'past the ensemble the line is left alone'
+p10, p90 = (ln['range']['tmp'][k] for k in ('p10', 'p90'))
+assert p10[21] == round(67 - 4 * 1.15, 1) and p90[9] == round(33 + 4 * 1.45, 1) and p90[15] == 54
+real_amount, X.members.amount = X.members.amount, lambda pt, name, a, b: [0.1, 0.32, 0.9] if name == 'rain' else [0, 0, 0.04]
+got = {r['date']: r for r in X.with_line(rows, ln, [pt], now=t0)}
+d = got['2026-09-29']
+assert (d['hi'], d['hi_range'], d['lo'], d['lo_range']) == (67, [62, 72], 33, [27, 39]), d
+assert d['hi'] == max(ln['tmp'][36:49]) and d['lo'] == min(ln['tmp'][24:40]), 'the printed ones are the line\'s own'
+assert 40 < d['freeze'] < 50 and 'freeze' not in got['2026-10-02'], d
+# rain adds up 06z-06z: the 28th and 29th lie inside a 00z run's 60 hours, the 30th does not
+assert (d['qpf'], d['qpf_range'], d['snow_range']) == (0.32, [0.1, 0.9], [0, 0]) and 'qpf_range' not in got['2026-09-30']
+assert got['2026-10-02'] == by['2026-10-02'] and by['2026-09-29']['hi'] != 67, 'other days, and the rows given, are not changed'
+# A run that starts at the day's end knows neither this morning's low nor the rain so far: the run before it does, or NBM's stay
+late = t0 + 24 * 3600
+new = ensemble(late)
+ln2 = hours_of(late, new)
+got = {r['date']: r for r in X.with_line(rows, ln2, [new, pt], now=late)}
+assert (got['2026-09-28']['lo'], got['2026-09-28']['hi'], got['2026-09-28']['qpf']) == (33, 67, 0.32) and 'freeze' not in got['2026-09-28'], got['2026-09-28']
+alone = {r['date']: r for r in X.with_line(rows, ln2, [new], now=late)}
+assert all(alone['2026-09-28'][k] == by['2026-09-28'][k] for k in ('hi', 'lo', 'qpf')) and alone['2026-09-29']['hi'] == 67
+X.members.amount = real_amount
+# A day that only cools: no invented turn at the window's edge
+fall = 60 - np.arange(85) / 2
+flat = C.bend(t0 + 3600.0 * np.arange(85), fall, np.array([fall - 4, fall - 2, fall + 2, fall + 4]), t0 + 3600 * L3, -74)
+assert np.allclose(flat[0], fall)
+# The hourly line and the 3-hourly one bend the same extremes: here only the hours between turn
+t1, wob = t0 + 3600.0 * np.arange(61), 60 - np.arange(61) / 2
+wob[13:15] = 40, 39
+sides = lambda x: np.array([x - 4, x - 2, x + 2, x + 4])
+assert np.allclose(C.bend(t1, wob, sides(wob), t1[::3], -74)[0], wob) and np.allclose(C.bend(t1[::3], wob[::3], sides(wob[::3]), t1[::3], -74)[0], wob[::3])
+# The ensemble ends at 12z on the 30th with the line still falling: the low goes on down with it to 15z, and a
+# high left from NBM that ends up under the low takes NBM's low back
+cold = {'start': t0, 'tmp': [round(x, 1) for x in fall], 'range': {'tmp': {k: [round(x + z, 1) if n <= 60 else None for n, x in enumerate(fall)] for k, z in (('p10', -4), ('p90', 4))}}}
+lo = X.day_extremes(cold, [pt], '2026-09-30', X.DAILY_TZ)
+assert list(lo) == ['lo'] and np.allclose(lo['lo'], (28.5, 24.5, 32.5)), lo
+X.members.amount = lambda *a: None
+one = lambda hi, lo_: X.with_line([{'date': '2026-09-30', 'hi': hi, 'lo': lo_, 'lo_range': [1, 2]}], cold, [pt], now=t0)[0]
+assert one(40, 20) == {'date': '2026-09-30', 'hi': 40, 'lo': 29, 'lo_range': [25, 33], 'freeze': one(40, 20)['freeze']}
+back = one(27, 20)
+assert (back['hi'], back['lo'], back['lo_range'], back['hi_range']) == (27, 20, [1, 2], None) and back['freeze'] > 85, back
+X.members.amount = real_amount
+# Days start where their 6-hourly windows do: 06z in the lower 48 all year, 12z in Hawaii
+z = lambda day, name: [X.time.strftime('%d%H', X.time.gmtime(x)) for x in X.day_amounts(day, X.place_zone(name))]
+for day in ('2026-07-10', '2026-12-10', '2026-11-01'):
+    nxt = f'{int(day[-2:]) + 1:02d}'
+    assert all(z(day, n) == [day[-2:] + '06', nxt + '06'] for n in ('America/New_York', 'America/Denver', 'America/Los_Angeles')), day
+    assert z(day, 'Pacific/Honolulu') == [day[-2:] + '12', nxt + '12']
+assert [X.nearest(v) for v in (44.5, 44.449, -0.5, -1.6)] == [45, 44, 0, -2]
+# Rain of days 3 to 7: NBM's percentiles for days ending 12z, moved to ones ending 06z by where its amounts fall
+assert 'qmd/blend.t{cycle}z.qmd.f{fh}' in X.NBM_QMD_URL
+assert [X.quantile_step(m, fh) for m, fh in (('P10', 78), ('P90', 96), ('APCP', 84))] == \
+    ['54-78 hour acc fcst:10% level', '3-4 day acc fcst:90% level', '78-84 hour acc fcst']
+qh = X.CROPS['nbmq'][1]
+rain = np.full((4, len(qh)), np.nan)
+rain[0] = [25.4 if 90 < fh <= 102 else 0 for fh in qh]                  # 2 in, all of it from 18z on day 3 to 06z
+for k, v in ((1, 0.4), (2, 1.6), (3, 4.0)):
+    rain[k] = [25.4 * v if fh in (78, 108) else 0 if fh in X.QUANTILE_ENDS['00'] else np.nan for fh in qh]
+real = X.load_crop, X.crop_path, X.crop_series
+X.load_crop, X.crop_path, X.crop_series = (lambda p: p), (lambda *a: a), (lambda crop, la, lo: rain)
+q = X.rain_quantiles('20260928', '00', 40.7, -74.0)
+X.load_crop, X.crop_path, X.crop_series = real
+ends = {fh: t0 + fh * 3600 for fh in (78, 102, 126, 150, 174)}
+assert sorted(q) == sorted(ends.values())
+assert np.allclose(q[ends[78]], (0.2, 1.6, 3.0)), 'a day NBM has itself is taken as it is'
+share = 2.3 / 2.4                                                      # of the window ending 108
+assert np.allclose(q[ends[102]], (0.3 * 0.4 * share, 1.6 * share, 0.75 * 4 * share)), q[ends[102]]
+later = {r['date']: r for r in X.later_amounts([{'date': f'2026-10-0{k}', 'qpf': a, 'snow': b, **c} for k, a, b, c in (
+    (1, 2.0, 0, {}), (3, 0.0, 3.0, {}), (2, None, None, {}), (4, 0.1, 0, {'qpf_range': [0, 1]}), (9, 0.5, 3.0, {}))], q, t0, X.DAILY_TZ)}
+assert later['2026-10-01']['qpf'] == round((1.6 * share + 2) / 2, 2) and later['2026-10-01']['qpf_range'][0] < later['2026-10-01']['qpf'] < later['2026-10-01']['qpf_range'][1]
+assert later['2026-10-03']['snow_range'] == [0, 6.0] and 'qpf_range' not in later['2026-10-03'], 'no range for a dry day'
+assert later['2026-10-02'] == {'date': '2026-10-02', 'qpf': None, 'snow': None} and later['2026-10-04']['qpf_range'] == [0, 1]
+for pop, has in ((4, False), (10, True)):
+    assert ('qpf_range' in X.later_amounts([{'date': '2026-10-01', 'qpf': 0.0, 'snow': 0, 'pop_day': pop, 'pop_night': None}], q, t0, X.DAILY_TZ)[0]) is has
+assert not {'qpf_range', 'snow_range'} & later['2026-10-09'].keys(), 'past day 7 nothing was tested'
 # Zone names: anything unusable falls back to New York
 assert str(X.place_zone('America/Denver')) == 'America/Denver'
 assert all(X.place_zone(n) is X.DAILY_TZ for n in ('', None, 'Nowhere/Land', '../etc/passwd', 'UTC', 'America/' + 'x' * 60))

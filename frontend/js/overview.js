@@ -1,14 +1,18 @@
 /**
  * Weather overview, Signal layout: one place per page, switched by the place
  * chips. Color is temperature and nothing else (signal.js rampColor).
- *   hero      the next 24 hours as a color field, the observed temperature,
- *             one sentence, and the 48-hour spiral (last 24 h observed inside,
- *             next 24 h forecast outside)
- *   readouts  eight values at the cursor time; a card slides its detail open below
- *   hours     48 hours: NBM-then-RRFS line, the ensemble spread as a band, cloud cover, wind
- *   days      the NBM days on one temperature axis, the chance of rain as 20 squares
+ *   hero      where, the observed temperature, one story in two sizes, and the next 24 hours as a
+ *             landscape along the bottom, on a color field that runs through the same hours
+ *   dial      the 48-hour spiral (last 24 h observed inside, next 24 h forecast outside) with
+ *             daylight and wind, beside the readouts
+ *   odds      how much rain or snow, and how its chance builds up to then (hidden when dry)
+ *   hours     48 hours: the forecast line in its 8-in-10 range, rain and snow, cloud cover, wind
+ *   days      the NBM days on one temperature axis
+ *   readouts  ten values at the cursor time; a card slides its detail open below
  *   radar, ensemble plumes
- * One cursor time drives the hero number, the readouts, the chart and the
+ * One mark for uncertainty everywhere: a pale band from the 10th to the 90th percentile, the best estimate
+ * solid on it.
+ * One cursor time drives the hero number, the landscape, the readouts, the chart and the
  * spiral; a drag on the chart or the spiral moves it, release returns to now.
  * Data: /api/forecast, /api/history, /api/refs, /api/geocode, /api/radar/alerts.
  * Routes: #  (the first place)  and  #p=<id>.
@@ -18,11 +22,13 @@ import { store, getLatestRunWithDate, previousCycle } from './config.js?v=__V__'
 import { applySiteSettings } from './site.js?v=__V__';
 import {
     hourlyRows, condition, nowcast, sunAltitude, sunPosition, sunTimes, moonPhase, moonPath, humidity, feelsLike,
-    comfort, compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH,
+    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, likely, settled, interp, rebase, rememberDays, whatChanged,
 } from './forecast.js?v=__V__';
 import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldColor } from './signal.js?v=__V__';
 import * as U from './units.js?v=__V__';
 import * as Z from './zone.js?v=__V__';
+import { setTabPlace } from './nav.js?v=__V__';
+import { pushSupport, getAlerts, saveAlerts, fitAlerts, near2, isAt, sendTest, refreshAlerts } from './push.js?v=__V__';
 
 const PLACES_KEY = 'wx-places';
 const UNITS_KEY = 'wx-units';
@@ -34,10 +40,10 @@ const POLL_TRIES = 10;
 const HOURS_SHOWN = 48;
 const HOLD_MS = 180;                   // a touch held this long scrubs instead of scrolling
 const HOUR = 3600000;
-const ENSEMBLE_MAX_KM = 40;            // farther than this, the station's spread says little about the place
 const NS = 'http://www.w3.org/2000/svg';
 const PAPER = '#f3f0e8';
 const SAVED_KEY = 'wx-fc:';            // + place id: the last forecast, drawn at once on the next visit
+const SEEN_KEY = 'wx-seen:';           // + place id: the forecasts seen there lately, for what changed
 const SAVED_MAX_AGE = 6 * HOUR;        // older than this the page waits for a fresh one
 
 const view = document.getElementById('view');
@@ -155,9 +161,10 @@ function shape(d, place) {
     const temp = obs.tmp ?? cur?.tmp;
     const dpt = obs.dpt ?? cur?.dpt;
     const wind = obs.wind?.mph ?? cur?.wind ?? 0;
-    const days = daysWithObserved(d.daily, temp, d.tz);
+    const days = daysWithObserved(d.daily, temp, d.tz, d.everyday?.hi_before);
     return {
         raw: d, rows, upcoming, night, sun, obs: d.now, nowRow, days,
+        ranges: { tmp: rangeSeries(d.hourly, 'tmp'), wind: rangeSeries(d.hourly, 'wind') },
         cond: nowRow ? condition(nowRow, night) : { key: night ? 'clear-night' : 'clear', label: '' },
         temp, dpt, wind, gust: obs.gust ?? cur?.gust, dir: obs.wind?.from ?? cur?.dir,
         feels: temp != null && dpt != null ? feelsLike(temp, dpt, wind) : null,
@@ -165,18 +172,25 @@ function shape(d, place) {
 }
 
 // NBM days, today's range widened by what has actually been observed
-function daysWithObserved(daily, temp, tz) {
+function daysWithObserved(daily, temp, tz, before) {
     // keyed by the NBM date itself, which is the place's calendar date
     // t: noon of that date in the place (UTC noon of a date is on that date in every US zone)
     const days = daily?.length ? nbmDays(daily).map((x, i) => {
         const [y, m, d] = daily[i].date.split('-').map(Number);
-        return { ...x, key: daily[i].date, t: Z.noon(Date.UTC(y, m - 1, d, 12), tz) };
-    }) : [];
+        return { ...x, key: daily[i].date, before: i ? daily[i - 1].hi : before, t: Z.noon(Date.UTC(y, m - 1, d, 12), tz) };
+    }).filter(x => x.key >= zDay(Date.now(), tz)) : [];   // one saved before midnight still has yesterday
     const today = days.find(x => x.key === zDay(Date.now(), tz));
     if (today && temp != null) {
         today.hi = Math.max(today.hi ?? temp, temp);
         today.lo = today.lo == null ? null : Math.min(today.lo, temp);
+        // what has happened bounds the ranges too; one that has come down to a number is no range
+        const bound = (r, f) => { const b = r?.map(v => f(v, temp)); return b && b[1] - b[0] >= 1 ? b : null; };
+        today.hiRange = bound(today.hiRange, Math.max);
+        today.loRange = bound(today.loRange, Math.min);
     }
+    // a night's window opens at 00z, the evening before in the US
+    const tonight = days.find(x => x.key === new Date().toISOString().slice(0, 10));
+    if (tonight?.freeze != null && temp != null && Math.round(temp) <= 32) tonight.freeze = 100;
     return days;
 }
 
@@ -192,7 +206,7 @@ function forecastFor(place) {
         let instant = null;
         // the same spot: GPS drifts a little between opens (locate() moves "here" past 0.01°)
         if (saved && Date.now() - saved.at < SAVED_MAX_AGE && Math.abs(saved.lat - place.lat) <= 0.01 && Math.abs(saved.lon - place.lon) <= 0.01) {
-            try { instant = Promise.resolve(shape(saved.d, place)); } catch { /* an older format: wait for the fresh one */ }
+            try { instant = Promise.resolve({ ...shape(saved.d, place), saved: true }); } catch { /* an older format: wait for the fresh one */ }
         }
         if (instant) {
             forecasts.set(place.id, instant);
@@ -255,36 +269,36 @@ async function alertsFor(place) {
     }
 }
 
-// REFS plume series at the nearest plume station: {RRFS: [{x, y}], Mean:
-// [{x, y, p10, p25, p75, p90}] every 3 hours to 60 h}, or null
-const refsCache = new Map();   // station|param -> Promise
-function refsSeries(st, param, cycle = getLatestRunWithDate('refs')) {
-    if (!st || st.km > ENSEMBLE_MAX_KM) return Promise.resolve(null);
-    const { run, date } = cycle;
-    const key = `${st.id}|${param}|${date}${run}`;
-    if (!refsCache.has(key)) {
-        refsCache.set(key, fetch(`/api/refs/${encodeURIComponent(st.id)}/${run}/${param}?date=${date}`)
-            .then(r => (r.ok ? r.json() : null))
-            .then(d => (d?.Mean?.some(m => m.p10 != null && m.p90 != null)
-                ? { RRFS: d.RRFS || [], Mean: d.Mean.filter(m => m.p10 != null && m.p90 != null) } : null))
-            .catch(() => null)
-            .then(d => { if (!d) refsCache.delete(key); return d; }));
+// One plume at a place: {members: [[{x, y}]], RRFS: [{x, y}], Mean: [{x, y, p10, p25, p75, p90}]}
+// every 3 hours to 60 h, or null
+const runCache = new Map();   // place|run -> Promise<{param: ...} | null>
+async function refsSeries(place, param, { run, date }) {
+    const at = `${place.lat.toFixed(3)},${place.lon.toFixed(3)}`;
+    const key = `${at}|${date}${run}`;
+    if (!runCache.has(key)) {
+        runCache.set(key, fetch(`/api/refs/${at}/${run}/all?date=${date}`)
+            .then(r => (r.status === 200 ? r.json() : null)).catch(() => null)
+            .then(d => { if (!d) runCache.delete(key); return d; }));
     }
-    return refsCache.get(key);
-}
-const ensembleFor = f => refsSeries(f.raw.station, '3hrly-TMP').then(d => d?.Mean || null);
-
-// Linear value of a series' key at time t; null outside it
-function interp(series, t, key = 'y') {
-    const k = series.findIndex(p => p.x >= t);
-    if (k < 0 || series[k][key] == null) return null;
-    if (series[k].x === t || k === 0) return series[k].x === t ? series[k][key] : null;
-    const a = series[k - 1], b = series[k];
-    if (a[key] == null) return null;
-    return a[key] + (b[key] - a[key]) * (t - a.x) / (b.x - a.x);
+    const d = (await runCache.get(key))?.[param];
+    const Mean = d?.Mean?.filter(m => m.p10 != null && m.p90 != null);
+    return Mean?.length ? { members: Object.keys(d).filter(k => /^M\d+$/.test(k)).map(k => d[k]), RRFS: d.RRFS || [], Mean } : null;
 }
 
-// Ensemble p10..p90 at time t, or null
+// The run behind the forecast's ranges, else the one that should be out
+function ensembleRun(f) {
+    const r = f.raw.hourly?.range_run;
+    return r ? { run: r.slice(8), date: `${r.slice(0, 4)}-${r.slice(4, 6)}-${r.slice(6, 8)}` } : getLatestRunWithDate();
+}
+
+// The forecast's own hourly range for tmp or wind: [{x, p10, p25, p75, p90}], null when it has none
+function rangeSeries(h, key) {
+    const r = h?.range?.[key];
+    const out = r ? r.p10.map((p10, i) => ({ x: (h.start + i * h.step) * 1000, p10, p25: r.p25[i], p75: r.p75[i], p90: r.p90[i] })).filter(m => m.p10 != null) : [];
+    return out.length > 1 ? out : null;
+}
+
+// The 8-in-10 range at time t, or null
 function rangeAt(ens, t) {
     if (!ens) return null;
     const lo = interp(ens, t, 'p10'), hi = interp(ens, t, 'p90');
@@ -429,11 +443,6 @@ function renderChips(activeId) {
 
 // ============ One place ============
 
-// Phones: the color field fills the first screen and the spiral follows it
-const narrowScreen = matchMedia('(max-width: 860px)');
-let placeSpiral = () => {};   // the current page's: move the spiral in or out of the color field
-narrowScreen.addEventListener?.('change', () => placeSpiral());
-
 let renderSeq = 0;
 // the user has done something on the page a redraw would undo (the radar map reloading is fine:
 // on wide screens it is in view from the start, and old data must not stay for that)
@@ -451,36 +460,77 @@ async function renderPlace(place, quiet = false) {
     renderChips(place.id);
     view.replaceChildren();
     const top = el('section', 'sg-top');
+    top.classList.add('is-loading');
     const heroText = el('div', 'sg-hero');
-    const label = el('div', 'sg-label', place.name);
+    const where = el('div', 'sg-where');
+    where.append(el('h1', 'sg-place', place.name));
+    if (place === shared) where.append(saveButton(place));
+    const label = el('div', 'sg-label', 'Loading the forecast');
+    const figure = el('div', 'sg-figure');
     const num = el('div', 'sg-num sg-skeleton', '--');
-    heroText.append(label, num);
+    const marks = el('dl', 'sg-marks');
+    figure.append(num, marks);
+    heroText.append(where, label, figure);
     top.append(heroText);
     view.append(top);
     document.title = `${place.name} · WX-Plumes`;
+    const tabPlace = () => setTabPlace({ ...(place.here ? { lat: Number(place.lat.toFixed(2)), lon: Number(place.lon.toFixed(2)) } : place), name: place.name === 'My location' ? '' : place.name, tz: zone });
+    tabPlace();
 
+    // a place nobody has asked for before takes a while: say so instead of an empty page
+    const waiting = el('div', 'sg-story');
+    waiting.setAttribute('role', 'status');
+    const slow = setTimeout(() => {
+        if (seq !== renderSeq) return;
+        waiting.append(el('p', 'sg-lead', 'Loading'), el('p', 'sg-sentence', 'About 15 seconds the first time.'));
+        heroText.append(waiting);
+    }, 2500);
     let f;
     try {
         f = await forecastFor(place);
     } catch {
-        if (seq === renderSeq) heroText.append(el('p', 'sg-sentence', 'Forecast unavailable. Try again in a moment.'));
+        if (seq !== renderSeq) return;
+        top.classList.remove('is-loading');
+        label.textContent = '';
+        figure.remove();
+        const failed = el('div', 'sg-story');
+        failed.setAttribute('role', 'alert');
+        const again = el('button', 'sg-btn', 'Try again');
+        again.type = 'button';
+        again.addEventListener('click', () => route(true));
+        failed.append(el('p', 'sg-lead', 'Forecast unavailable'),
+            el('p', 'sg-sentence', navigator.onLine === false ? 'You are offline. It loads again once you are back.' : 'The forecast did not load. Try again in a moment.'), again);
+        heroText.append(failed);
         return;
     }
+    finally { clearTimeout(slow); waiting.remove(); }
     if (seq !== renderSeq) return;   // another render started meanwhile (navigation, refresh)
     zone = f.raw.tz || undefined;
+    tabPlace();
+    top.classList.remove('is-loading');
     num.classList.remove('sg-skeleton');
     const next24 = f.upcoming.slice(0, 25);
     top.style.background = fieldGradient(next24, f.temp);
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--paper').trim() || PAPER);
-    top.prepend(skyTicks(next24));
-    const strip = hourStrip(next24);
+    const land = landscape(place, f, !quiet);
 
-    const sentence = el('p', 'sg-sentence', headline(f));
+    const storyBox = el('div', 'sg-story');
+    const lead = el('p', 'sg-lead'), sentence = el('p', 'sg-sentence');
+    storyBox.append(lead, sentence);
+    const changed = changeText(place, f);
+    if (changed) storyBox.append(el('p', 'sg-changed', changed));
+    const tell = nc => {
+        const s = story(f, nc);
+        lead.textContent = s.lead;
+        lead.classList.toggle('is-long', s.lead.length > 40);
+        sentence.textContent = s.rest;
+    };
+    tell(null);
     const minutes = el('div', 'sg-minutes');   // empty (hidden) unless rain is due within the nowcast's two hours
-    heroText.append(sentence, minutes);
+    heroText.append(storyBox, minutes);
     const showMinutes = nc => {
         if (seq !== renderSeq) return;
-        sentence.textContent = headline(f, nc);
+        tell(nc);
         minutes.replaceChildren(...minuteBars(minutes, nc));
     };
     nowcastFor(place).then(showMinutes);
@@ -492,24 +542,24 @@ async function renderPlace(place, quiet = false) {
     const alerts = el('section', 'sg-alertbox');   // empty (hidden) unless an alert covers the place
     alerts.setAttribute('aria-label', 'Weather alerts');
     top.after(alerts);
-    const hero = { label, num, place, f };
-    showHero(hero, null, null);
+    const hero = { label, num, marks, f };
+    showHero(hero, null);
 
     const spiralBox = el('div', 'sg-spiral');
-    placeSpiral = () => {
-        if (narrowScreen.matches) { top.append(strip.el); alerts.after(spiralBox); } else top.append(spiralBox, strip.el);
-    };
-    placeSpiral();
     const cells = readouts(place, f);
-    const hours = hoursSection(place, f, null);
+    cells.head.after(spiralBox);
+    if (land) top.append(land);
+    const hours = hoursSection(place, f);
+    const oddsSec = oddsSection(f);
+    let also = likelySection(f);
     const daysSec = daysSection(f);
     const more = el('div', 'sg-more');
     const radar = radarPanel(place);
-    const plume = plumePanel(f);
+    const plume = plumePanel(place, f);
     more.append(radar, ...(plume ? [plume] : []));
-    view.append(cells.sec, ...(hours ? [hours.sec] : []), ...(daysSec ? [daysSec] : []), more, placeFooter(place, f));
+    view.append(...[oddsSec, also, hours, daysSec, cells.sec, more, placeFooter(place, f)].filter(Boolean));
 
-    let ens = null, hist = null;
+    let hist = null;
     // a redraw keeps keyboard focus on the spiral
     // only the first drawing sweeps in; a redraw when the history lands appears in place
     const drawSpiral = () => {
@@ -526,16 +576,9 @@ async function renderPlace(place, quiet = false) {
         drawSpiral();
         history.then(h => { if (h && seq === renderSeq && !spiralBox.firstChild?.hasHistory) drawSpiral(); });
     });
-    onCursor(top, t => { showHero(hero, t, ens); });
-    onCursor(cells.sec, t => cells.update(t, ens));
+    onCursor(top, t => { showHero(hero, t); });
+    onCursor(cells.sec, t => cells.update(t));
     alertsFor(place).then(al => { if (seq === renderSeq) alerts.replaceChildren(...al.map(alertRow)); });
-    ensembleFor(f).then(e => {
-        if (!e || seq !== renderSeq) return;
-        ens = e;
-        cells.update(cursor.t, ens);
-        cells.lock();   // the ensemble's ranges lengthen the later cards' lines
-        hours?.setEnsemble(ens);
-    });
     // A new region's days are cut after its hourly series: ask again until they land
     if (f.raw.daily_building) {
         (async () => {
@@ -544,11 +587,15 @@ async function renderPlace(place, quiet = false) {
                 try {
                     const d = await (await fetch(`/api/forecast?lat=${place.lat.toFixed(4)}&lon=${place.lon.toFixed(4)}`)).json();
                     if (d.daily?.length && !d.daily_building) {
-                        Object.assign(f.raw, { daily: d.daily, daily_run: d.daily_run, daily_building: false });
-                        f.days = daysWithObserved(d.daily, f.temp, f.raw.tz);
+                        Object.assign(f.raw, { daily: d.daily, daily_run: d.daily_run, daily_building: false, everyday: d.everyday });
+                        f.days = daysWithObserved(d.daily, f.temp, f.raw.tz, d.everyday?.hi_before);
                         if (seq !== renderSeq) return;
+                        const was = also;
+                        also = likelySection(f);
+                        if (was) was.replaceWith(...[also].filter(Boolean));
+                        else if (also) (hours || daysSec || cells.sec).before(also);
                         const d2 = daysSection(f);
-                        if (d2) (daysSec ? daysSec.replaceWith(d2) : more.before(d2));
+                        if (d2) (daysSec ? daysSec.replaceWith(d2) : cells.sec.before(d2));
                         return;
                     }
                 } catch { /* try again */ }
@@ -573,56 +620,148 @@ function fieldGradient(rows, temp) {
     return stops.length > 1 ? `linear-gradient(90deg, ${stops.join(', ')})` : temp != null ? soft(temp) : '';
 }
 
-// Cloud cover along the top edge of the color field: ink density per hour
-function skyTicks(rows) {
-    const strip = el('div', 'sg-sky');
-    strip.setAttribute('aria-hidden', 'true');
-    for (const r of rows.slice(0, 24)) {
-        const i = el('i');
-        i.style.opacity = ((r.cloud ?? 0) / 100 * 0.85).toFixed(2);
-        strip.append(i);
-    }
-    return strip;
+// The next 24 hours along the bottom of the color field: the temperature as a landscape in its
+// 8-in-10 range, night shaded, rain and snow rising from the ground, the sky and the hours beneath.
+// Pointing at it (or the arrow keys) moves the cursor.
+function landscape(place, f, sweep = true) {
+    const all = f.upcoming.slice(0, 28);
+    if (all.length < 3) return null;
+    const box = el('div', 'sg-land');
+    const now = Date.now(), first = all[0].t, last = all[Math.min(24, all.length - 1)].t;
+    // the first hour is now, and now is measured
+    const rows = all.map((r, i) => (i || f.temp == null ? r : { ...r, tmp: f.temp }));
+    const nights = nightsAround(place, now);
+    const isNight = t => nights.some(([a, b]) => t >= a && t < b);
+    let show = () => {};
+    const draw = () => {
+        const W = box.clientWidth, H = box.clientHeight;
+        if (!W || !H) return;
+        const edge = parseFloat(getComputedStyle(box).paddingLeft) + 8;
+        const slot = (W - 2 * edge) / 24, step = slot > 44 ? 1 : slot > 24 ? 2 : 3, small = step > 1;
+        const X = t => edge + (t - first) / HOUR * slot;
+        const TOP = 38, BASE = H - 58;   // the ground: the sky and the hours go under it
+        const ens = (f.ranges.tmp || []).filter(m => m.x >= first - 3 * HOUR && X(m.x) <= W + 4 * slot);
+        const vals = [...rows.map(r => r.tmp), ...ens.flatMap(m => [m.p10, m.p90])];
+        let lo = Math.min(...vals), hi = Math.max(...vals);
+        if (hi - lo < 14) { const m = (hi + lo) / 2; lo = m - 7; hi = m + 7; }   // a flat day looks flat
+        const Y = v => TOP + (1 - (v - lo) / (hi - lo)) * (BASE - TOP - 22);
+        const s = svgEl('svg', { width: W, height: H, class: `sg-svg land${sweep ? ' land-in' : ''}`, role: 'img',
+            'aria-label': 'Temperature, sky, rain and snow for the next 24 hours. Arrow keys step through the hours.' });
+        const defs = svgEl('defs', {}, s);
+        const dusk = svgEl('linearGradient', { id: 'landDusk', x1: 0, x2: 0, y1: 0, y2: 1 }, defs);
+        svgEl('stop', { offset: 0, class: 'l-dusk0' }, dusk);
+        svgEl('stop', { offset: 0.5, class: 'l-dusk1' }, dusk);
+        // (dusk and dawn come on in steps, half an hour each)
+        for (const [a, b] of nights.flatMap(([a, b]) => [0, 0.5, 1].map(k => [a + k * HOUR, b - k * HOUR]))) {
+            const xa = X(a) <= edge ? 0 : X(a), xb = Math.min(W, X(b));
+            if (xb > 0 && xa < W) svgTitle(svgEl('rect', { x: xa, y: 0, width: xb - xa, height: H, fill: 'url(#landDusk)' }, s), isNight(a + 60000) && isNight(a - 60000) ? 'Night' : `Night: ${timeOf(a)} to ${timeOf(b)}`);
+        }
+        const line = rows.map(r => [X(r.t), Y(r.tmp)]);
+        const path = monotonePath(line), [xe] = line[line.length - 1];
+        svgEl('path', { d: `M0,${line[0][1].toFixed(1)}L${path.slice(1)}L${xe.toFixed(1)},${BASE}L0,${BASE}Z`, class: 'l-ground' }, s);
+        if (ens.length > 1) {
+            const top = monotonePath(ens.map(m => [X(m.x), Y(m.p90)])), bot = monotonePath(ens.map(m => [X(m.x), Y(m.p10)]).reverse());
+            const id = 'landClip';
+            svgEl('rect', { x: edge, y: 0, width: W - edge, height: H }, svgEl('clipPath', { id }, defs));
+            svgEl('path', { d: `${top}L${bot.slice(1)}Z`, class: 'l-band', 'clip-path': `url(#${id})` }, s);
+        }
+        for (const r of rows) {
+            if (!(r.qpf >= 0.01)) continue;
+            const h = 8 + Math.sqrt(Math.min(1, r.qpf / 0.3)) * (BASE - TOP) * 0.55, w = Math.max(5, slot * 0.62);
+            svgTitle(svgEl('rect', { x: X(r.t) + (slot - w) / 2, y: BASE - h, width: w, height: h, rx: 2, class: r.snowy ? 'l-wet l-snow' : 'l-wet' }, s),
+                `${weekday(r.t)} ${hourText(r.t)} · ${precipText(r.qpf, r.snow, r.snowy)}`);
+        }
+        svgEl('path', { d: path, class: 'l-line', pathLength: 1 }, s);
+        svgEl('line', { x1: 0, x2: W, y1: BASE, y2: BASE, class: 'l-base' }, s);
+        const day = rows.slice(0, 25), peak = day.reduce((a, r) => (r.tmp > a.tmp ? r : a)), low = day.reduce((a, r) => (r.tmp < a.tmp ? r : a));
+        // labels on round clock hours; the day's high and low heavier
+        const labeled = day.filter((r, i) => !i || (i * slot > (step === 1 ? 24 : 38) && zHour(r.t) % step === 0));
+        // the line's highest point under a label, so a steep stretch does not run through it
+        const clear = x => Math.min(...line.map(([lx, ly], i) => {
+            const [nx, ny] = line[i + 1] || [lx, ly], at = [x - 15, x, x + 15].filter(q => q >= lx && q <= nx);
+            return Math.min(Math.abs(lx - x) <= 15 ? ly : H, ...at.map(q => ly + (ny - ly) * (q - lx) / (nx - lx || 1)));
+        }));
+        for (const r of labeled) {
+            const x = X(r.t), strong = Math.round(r.tmp) === Math.round(peak.tmp) || Math.round(r.tmp) === Math.round(low.tmp);
+            const g = svgEl('g', { class: 'l-hour' }, s);
+            svgEl('text', { x, y: clear(x) - 11, class: `l-temp${strong ? ' strong' : ''}`, 'text-anchor': 'middle' }, g).textContent = deg(r.tmp);
+            const night = isNight(r.t + HOUR / 2);
+            const cond = r === rows[0] ? f.cond : condition(r, night);
+            const size = small ? 22 : 24;
+            svgTitle(svgEl('use', { href: `#i-${cond.key}`, x: x - size / 2, y: BASE + 8, width: size, height: size }, g), `${hourText(r.t)} · ${cond.label}`);
+            const newDay = zHour(r.t) === 0 && r !== rows[0];
+            svgEl('text', { x, y: H - 9, class: `l-time${newDay || r === rows[0] ? ' strong' : ''}`, 'text-anchor': 'middle' }, g).textContent = r === rows[0] ? 'Now' : newDay ? zDate(r.t, { weekday: 'short' }) : hourOf(r.t);
+        }
+        svgEl('circle', { cx: line[0][0], cy: line[0][1], r: 6, class: 'l-now' }, s);
+        const cur = svgEl('g', { class: 'l-cursor', visibility: 'hidden' }, s);
+        const bar = svgEl('line', { y1: 0, y2: BASE }, cur), dot = svgEl('circle', { r: 7 }, cur);
+        show = t => {
+            const r = t == null ? null : rows.find(x => x.t <= t && x.t + HOUR > t);
+            if (!r || r.t > last) { cur.setAttribute('visibility', 'hidden'); return; }
+            const x = X(r.t);
+            bar.setAttribute('x1', x); bar.setAttribute('x2', x);
+            dot.setAttribute('cx', x); dot.setAttribute('cy', Y(r.tmp));
+            cur.setAttribute('visibility', 'visible');
+        };
+        const old = box.querySelector('svg'), hadFocus = old && old === document.activeElement;
+        box.replaceChildren(s);
+        keyScrub(s, first, last);
+        if (hadFocus) s.focus();
+        scrubSurface(s, e => {
+            const t = first + Math.round((e.clientX - s.getBoundingClientRect().left - edge) / slot) * HOUR;
+            return t <= first ? null : Math.min(last, t);
+        });
+        show(cursor.t);
+        sweep = false;
+    };
+    onCursor(box, t => show(t));
+    let size = '', timer = 0;
+    new ResizeObserver(() => {
+        const k = `${box.clientWidth}x${box.clientHeight}`;
+        if (k === size) return;
+        const isFirst = !size;
+        size = k;
+        clearTimeout(timer);
+        if (isFirst) draw(); else timer = setTimeout(draw, 80);
+    }).observe(box);
+    return box;
 }
 
-// The next 24 hours as blocks along the bottom of the color field, time and temperature;
-// pointing at one moves the cursor there
-function hourStrip(rows) {
-    const box = el('div', 'sg-strip');
-    const cells = rows.slice(0, 24).map((r, i) => {
-        const c = el('div', 'sg-strip-h');
-        c.append(el('span', null, hourOf(r.t)), el('b', null, deg(r.tmp)));
-        const t = i ? r.t : null;   // the first block is the current hour: now
-        c.tabIndex = 0;
-        c.setAttribute('role', 'button');
-        c.setAttribute('aria-label', `${hourText(r.t)}, ${deg(r.tmp)}`);
-        const toggle = () => { const on = !(pinned && cursor.t === t); setCursor(on ? t : null); pinned = on && t != null; };
-        c.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse' && !pinned) setCursor(t); });
-        c.addEventListener('pointerup', toggle);
-        c.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
-        box.append(c);
-        return [r, c];
+// A shared link's place, kept with a tap
+function saveButton(place) {
+    const b = el('button', 'sg-save');
+    b.type = 'button';
+    b.append(icon('plus', 'ic-xs'), 'Save place');
+    b.addEventListener('click', () => {
+        const id = `${place.lat.toFixed(4)},${place.lon.toFixed(4)}`;
+        if (!places.some(x => x.id === id)) places.push({ id, name: place.name, lat: place.lat, lon: place.lon });
+        savePlaces();
+        route(true);
     });
-    box.classList.add('scrub');
-    box.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && !pinned) setCursor(null); });
-    onCursor(box, t => { for (const [r, c] of cells) c.classList.toggle('on', t != null && r.t <= t && r.t + HOUR > t); });
-    return { el: box };
+    return b;
 }
 
 // The hero number: the observation at rest, the forecast at the cursor
-function showHero({ label, num, place, f }, t, ens) {
-    if (t == null) {
+function showHero({ label, num, marks, f }, t) {
+    const now = t == null, r = now ? null : rowAt(f, t);
+    if (!now && !r) return;
+    if (now) {
         const age = f.obs?.time ? Math.round((Date.now() - f.obs.time * 1000) / 60000) : null;
         label.textContent = f.obs?.time
-            ? `Now · observed ${timeOf(f.obs.time * 1000)}${zoneTag(f.obs.time * 1000)}${age != null && age >= 2 ? `, ${ago(age)}` : ''} · ${place.name}`
-            : `Now · ${place.name}`;
+            ? `Now, observed ${timeOf(f.obs.time * 1000)}${zoneTag(f.obs.time * 1000)}${age != null && age >= 2 ? ` (${ago(age)})` : ''}`
+            : 'Now';
         num.textContent = deg(f.temp);
-        return;
+    } else {
+        label.textContent = `Forecast for ${weekday(t).replace('Today', 'today')} ${hourText(t)}`;
+        num.textContent = deg(r.tmp);
     }
-    const r = rowAt(f, t);
-    if (!r) return;
-    label.textContent = `${weekday(t)} ${hourText(t)} · forecast`;
-    num.textContent = deg(r.tmp);
+    const feels = now ? f.feels : r.tmp != null && r.dpt != null ? feelsLike(r.tmp, r.dpt, r.wind ?? 0) : null;
+    const day = f.days.find(d => d.key === zDay(now ? Date.now() : t));
+    marks.replaceChildren(...[['Feels like', feels], ['High', day?.hi], ['Low', day?.lo]].filter(([, v]) => v != null).map(([k, v]) => {
+        const m = el('div');
+        m.append(el('dt', null, k), el('dd', null, deg(v)));
+        return m;
+    }));
 }
 
 // "12 min ago", "1 h 35 min ago"
@@ -657,21 +796,64 @@ function minuteBars(box, nc, now = Date.now()) {
     return out;
 }
 
-// One sentence: the sky now, the next 12 hours, and the next rain in the days;
-// the radar's next hour (nc) words the near part when it has rain
-function headline(f, nc = null) {
+// The story in two sizes: lead, the one thing to know (rain or snow about to start or falling, else the
+// wettest day ahead, else how long it stays dry), and rest, the sky now, the next 12 hours and the odds.
+// The radar's next hour (nc) words the near part when it has rain.
+function story(f, nc = null) {
     const now = Date.now();
-    const soon = nextHour(nc, now, v => rain(v, true)) || nowcast(f.rows, now, hourText);
+    // dry on the radar: the model counts from the first hour the radar does not mostly cover
+    const radarEnd = nc && !nc.rain ? (nc.time + (nc.dbz.length - 1) * 60) * 1000 : 0;
+    const soon = nextHour(nc, now, v => rain(v, true)) || nowcast(f.rows.map(r => (r.t + HOUR / 2 < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText);
     const wetSoon = !!soon && !soon.startsWith('Dry');
     // the weekday within six days, else the date
     const name = d => (Math.round((d.t - zNoon(now)) / 86400000) <= 6 ? zDate(d.t, { weekday: 'long' }) : zDate(d.t, { month: 'short', day: 'numeric' }));
     const days = outlook(f.days, zDay(now), name, wetSoon);
-    // "Dry for the next 12 hours" says nothing that "No rain expected through ..." does not
     // the radar knows better than the model's hour whether it is raining now
     const radarSays = nc && (f.cond.key === 'rain' || f.cond.key === 'snow');
     const cond = radarSays ? (nc.rain ? '' : sky(f.nowRow?.cloud ?? 0, f.night)) : f.cond.label;
-    const parts = [cond, days.startsWith('No rain') ? '' : soon, days].filter(Boolean);
-    return parts.length ? `${parts.join('. ')}.` : '';
+    const pick = oddsPick(f.raw.odds);
+    const odds = pick && pick.by > now ? oddsText(pick) : '';
+    // "Snow likely Wednesday (100%)", "Chance of rain Sunday, 40%": the day leads, its chance follows
+    const wet = days.match(/^(.*?)(?: \((\d+)%\)|, (\d+)%)$/);
+    const dayLead = wet ? wet[1] : days;
+    const chance = wet && !odds ? `${popText(Number(wet[2] ?? wet[3]))} chance` : '';
+    // "Dry for the next 12 hours" says nothing that "No rain expected through ..." does not
+    const near = days.startsWith('No rain') ? '' : soon;
+    const parts = wetSoon ? [soon, cond, wet ? `${dayLead}${chance ? `, ${chance.toLowerCase()}` : ''}` : dayLead, odds]
+        : dayLead ? [dayLead, cond, near, chance, odds] : [cond, near, odds];
+    const [lead, ...rest] = parts.filter(Boolean);
+    return { lead: lead || '', rest: rest.length ? `${rest.join('. ')}.` : '' };
+}
+
+// "Wednesday's snow is up to 5.6" from 3.4", since you looked at 8 PM yesterday.", or ''
+function changeText(place, f) {
+    if (place === shared || f.raw.building || !f.days.length) return '';
+    const now = Date.now(), seen = readJson(SEEN_KEY + place.id, []);
+    // (a GPS place that moved has another place's forecasts behind it)
+    const same = seen.filter(s => Math.abs(s.lat - place.lat) <= 0.05 && Math.abs(s.lon - place.lon) <= 0.05);
+    const c = whatChanged(same, f.days, zDay(now), now);
+    // (the saved copy is only on screen until the fresh one is in)
+    if (!f.saved) store.set(SEEN_KEY + place.id, JSON.stringify(rememberDays(same, f.days, now).map(s => ({ lat: place.lat, lon: place.lon, ...s }))));
+    if (!c) return '';
+    const day = f.days.find(d => d.key === c.key), snow = c.what === 'snow';
+    const say = v => (c.what === 'hi' || c.what === 'lo' ? deg(v) : rain(v, snow));
+    const name = zDate(day.t, (day.t - now) / 86400000 <= 6 ? { weekday: 'long' } : { month: 'long', day: 'numeric' });
+    const what = { snow: 'snow', rain: 'rain', hi: 'high', lo: 'low' }[c.what];
+    const back = Math.round((zNoon(now) - zNoon(c.since)) / 86400000);
+    const when = `${hourText(c.since)}${back === 1 ? ' yesterday' : back > 1 ? ` ${zDate(c.since, { weekday: 'long' })}` : ''}`;
+    return `${name}\u2019s ${what} is ${c.to > c.from ? 'up' : 'down'} to ${say(c.to)} from ${say(c.from)} when you looked at ${when}.`;
+}
+
+// "70% chance of at least 1" by Thursday night"
+const percent = (p, short) => (p > 0.99 ? (short ? '>99%' : 'Over 99%') : p < 0.01 ? (short ? '<1%' : 'Under 1%') : `${Math.round(p * 100)}%`);
+// A whole-percent chance from the days: certainty is never claimed at either end
+const popText = (p, short) => (p >= 100 ? (short ? '>99%' : 'Over 99%') : p <= 0 ? (short ? '<1%' : 'Under 1%') : `${p}%`);
+const zPart = ms => dayPart(ms, t => zDate(t, { weekday: 'long' }), zHour);
+const oddsText = o => `${percent(o.chance)} chance of at least ${amountText(o.amount, o.kind === 'snow')}${o.kind === 'snow' ? ' of snow' : ''} by ${zPart(o.by)}`;
+// A round threshold in the reader's units: 1" / 25 mm, 6" / 15 cm
+function amountText(inches, snow) {
+    if (units.precip === 'mm') return snow ? `${Math.round(inches * 2.54)} cm` : `${+(inches * 25.4).toFixed(inches < 0.3 ? 1 : 0)} mm`;
+    return `${inches}"`;
 }
 
 // NWS text in its parts: "* WHAT...", "* WHERE..." paragraphs as [label, text], others unlabeled
@@ -780,21 +962,21 @@ function spiralSvg(place, f, hist, sweep = true) {
     // Center: the day behind against the day ahead
     const { C } = SPIRAL, tb = sp.table;
     const cell = (x, y, cls, text, anchor = 'middle') => { svgEl('text', { x, y, class: cls, 'text-anchor': anchor }, s).textContent = text; };
-    const orDash = (v, fmt) => (v == null ? '—' : fmt(v));
-    cell(C - 46, C - 56, 'sp-th', 'Last 24 h');
-    cell(C + 46, C - 56, 'sp-th', 'Next 24 h');
+    const orDash = (v, fmt) => (v == null ? '--' : fmt(v));
+    cell(C - 58, C - 56, 'sp-th', 'Last 24 h');
+    cell(C + 58, C - 56, 'sp-th', 'Next 24 h');
     const rows3 = [
         [future.some(r => r.snowy && r.qpf >= 0.01) ? 'snow' : 'rain', orDash(tb.pastRain, v => (v < 0.005 ? 'Dry' : rain(v))), tb.nextRain < 0.005 ? 'Dry' : rain(tb.nextRain), null],
         ['low', orDash(tb.pastLow, deg), orDash(tb.nextLow, deg), tb.nextLowAt],
         ['high', orDash(tb.pastHigh, deg), orDash(tb.nextHigh, deg), tb.nextHighAt],
     ];
     rows3.forEach(([k, a, b, at], i) => {
-        const y = C - 18 + i * 44;
-        cell(C - 46, y, 'sp-td', a);
-        const nb = svgEl('text', { x: C + 46, y, class: 'sp-td', 'text-anchor': 'middle' }, s);
+        const y = C - 14 + i * 42;
+        cell(C - 58, y, 'sp-td', a);
+        const nb = svgEl('text', { x: C + 58, y, class: 'sp-td', 'text-anchor': 'middle' }, s);
         nb.textContent = b;
         if (at) svgTitle(nb, `${cap(partOfDay(at, now))} around ${hourText(at)}`);
-        cell(C, y + 15, 'sp-tl', k);
+        cell(C, y - 6, 'sp-tl', k);
     });
 
     // The cursor on the spiral
@@ -844,6 +1026,13 @@ function tempGradient(svg, yTop, yBottom, fTop, fBottom) {
 }
 const toF = v => (units.temp === 'C' ? v * 9 / 5 + 32 : v);
 
+function sectionHead(title) {
+    const head = el('div', 'sg-head');
+    head.append(el('h2', 'sg-h2', title));
+    return head;
+}
+
+
 // ============ Readouts at the cursor ============
 
 function gauge(v, a, b, marks) {
@@ -885,7 +1074,7 @@ function windGlyph(dir, mph, gust) {
     if (gusty(mph, gust)) svgEl('line', { x1: X(gust), x2: X(gust), y1: 6, y2: 24, class: 'mini-mark' }, s);
     return s;
 }
-// The ensemble's 8-in-10 range around the forecast, its ends labeled
+// The 8-in-10 range around the forecast, its ends labeled
 function band(lo, hi, v) {
     const s = svgEl('svg', { viewBox: '0 0 140 30', class: 'mini', 'aria-hidden': 'true' });
     if (lo == null) {
@@ -913,8 +1102,12 @@ function dayBar(rise, set, t) {
 const CELL_DETAIL = { feels: 'feels', dew: 'humidity', wind: 'wind', rain: 'precip', sun: 'sun' };
 
 function readouts(place, f) {
-    const sec = el('section', 'sg-cells');
-    sec.setAttribute('aria-label', 'Conditions at the cursor time');
+    const wrap = el('section', 'sg-now');
+    wrap.setAttribute('aria-label', 'Conditions at the cursor time');
+    const head = sectionHead('Right now');
+    const title = head.firstChild;
+    const sec = el('div', 'sg-cells');
+    wrap.append(head, sec);
     // A card opens its detail in place, sliding down under the row
     const detail = el('section', 'sg-detail');
     const inner = el('div', 'sg-detail-inner');
@@ -966,8 +1159,9 @@ function readouts(place, f) {
             c.setAttribute('aria-expanded', 'false');
             c.addEventListener('click', () => toggle(CELL_DETAIL[k], c));
         }
-        const parts = { k: el('div', 'sg-cell-k'), v: el('div', 'sg-cell-v'), sub: el('div', 'sg-cell-sub'), mini: el('div', 'sg-cell-mini') };
-        c.append(parts.k, parts.v, parts.sub, parts.mini);
+        const parts = { box: c, k: el('div', 'sg-cell-k'), v: el('div', 'sg-cell-v'), sub: el('div', 'sg-cell-sub'), mini: el('div', 'sg-cell-mini') };
+        c.append(parts.k, parts.v, parts.mini, parts.sub);
+        if (CELL_DETAIL[k]) c.append(icon('chevron', 'ic-xs'));
         sec.append(c);
         return [k, parts];
     }));
@@ -975,24 +1169,26 @@ function readouts(place, f) {
         const c = cells[k];
         c.k.textContent = key;
         c.v.textContent = value;
-        c.sub.textContent = sub;
+        c.box.classList.toggle('is-empty', value === '--');
+        c.sub.textContent = value === '--' && !sub ? 'Not available' : sub;
         c.mini.replaceChildren(...(mini ? [mini] : []));
     };
-    const draw = (t, ens) => {
+    const draw = t => {
         const now = t == null;
         const tt = t ?? Date.now();
+        title.textContent = now ? 'Right now' : `${weekday(tt)} ${hourText(tt)}`;
         const r = rowAt(f, tt) || {};
         const tmp = now ? f.temp : r.tmp, dpt = now ? f.dpt : r.dpt, wind = now ? f.wind : r.wind;
         const dir = now ? f.dir ?? r.dir : r.dir, gust = now ? f.gust : r.gust;
         const feels = tmp != null && dpt != null ? feelsLike(tmp, dpt, wind ?? 0) : null;
-        const diff = feels != null ? feels - tmp : 0;
-        put('feels', 'Feels like', deg(feels), diff <= -2 ? 'The wind makes it feel colder.' : diff >= 2 ? 'Humidity makes it feel hotter.' : 'Same as the air temperature.', feels != null ? gauge(feels, 0, 110, [32, 80]) : null);
+        put('feels', 'Feels like', deg(feels), '', feels != null ? gauge(feels, 0, 110, [32, 80]) : null);
         const rh = tmp != null && dpt != null ? Math.round(humidity(tmp, dpt)) : null;
-        put('dew', 'Dew point', deg(dpt), dpt != null ? `Feels ${comfort(dpt).toLowerCase()}.${rh != null ? ` Relative humidity ${rh}%.` : ''}` : '', dpt != null ? gauge(dpt, 30, 80, [55, 65]) : null);
+        put('dew', 'Dew point', deg(dpt), rh != null ? `${rh}% humidity` : '', dpt != null ? gauge(dpt, 30, 80, [55, 65]) : null);
         const gustN = gusty(wind, gust) ? `gusts ${Math.round(U.toWind(gust, units))}` : '';
+        const windR = now ? null : rangeAt(f.ranges.wind, r.t);   // now is measured, not forecast
         if (Math.round(U.toWind(wind ?? 0, units)) === 0) put('wind', 'Wind', 'Calm', gustN ? `${gustN} ${U.windUnit(units)}` : '', null);
         else put('wind', dir != null ? `Wind, from ${compass(dir)}` : 'Wind', String(Math.round(U.toWind(wind, units))),
-            `${U.windUnit(units)}${gustN ? `, ${gustN}` : ''}`, dir != null ? windGlyph(dir, wind, gust) : null);
+            `${U.windUnit(units)}${gustN ? `, ${gustN}` : ''}${windR ? `, ${U.span(String(Math.round(U.toWind(windR.lo, units))), String(Math.round(U.toWind(windR.hi, units))))}` : ''}`, dir != null ? windGlyph(dir, wind, gust) : null);
         const cloud = now ? f.nowRow?.cloud : r.cloud;
         const dark = now ? f.night : sunAltitude(tt, place.lat, place.lon) < -0.8;
         put('sky', 'Sky', cloud == null ? '--' : `${Math.round(cloud)}%`, cloud == null ? '' : sky(cloud, dark), cloud != null ? coverBar(cloud) : null);
@@ -1002,21 +1198,19 @@ function readouts(place, f) {
             // the day's hours still ahead of the cursor, where the hourly forecast reaches
             const left = f.rows.filter(x => zDay(x.t) === day.key && x.t + HOUR > tt);
             const wet = left.filter(x => x.qpf >= 0.01);
-            const snowy = day.snow >= 0.1;
+            const snowy = day.snowy;
             const sub = wet.length
-                ? `About ${snowy ? rain(wet.reduce((a, x) => a + x.snow, 0), true) : rain(wet.reduce((a, x) => a + x.qpf, 0))}.`
-                : day.pop === 0 ? `No ${snowy ? 'snow' : 'rain'} expected.`
-                    : day.qpf >= 0.01 ? `About ${snowy ? rain(day.snow, true) : rain(day.qpf)}.`
-                        : left.length && day.pop < 20 ? 'Dry the rest of the day.' : '';
+                ? (snowy ? rain(wet.reduce((a, x) => a + x.snow, 0), true) : rain(wet.reduce((a, x) => a + x.qpf, 0)))
+                : day.pop > 0 && day.qpf >= 0.01 ? (snowy ? rain(day.snow, true) : rain(day.qpf)) : '';
             put('rain', `Chance of ${snowy ? 'snow' : 'rain'} ${zDay(tt) === zDay(Date.now()) ? 'today' : zDate(tt, { weekday: 'short' })}`,
-                `${day.pop}%`, sub, squares(Math.round(day.pop / 5)));
+                popText(day.pop, true), sub, squares(Math.round(day.pop / 5)));
         } else put('rain', 'Rain this hour', precipText(r.qpf, r.snow, r.snowy), '', null);
         const ahead = (h, key) => {
-            const at = tt + h * HOUR, rr = rowAt(f, at), rg = rangeAt(ens, at);
+            const at = tt + h * HOUR, rr = rowAt(f, at), rg = rr && rangeAt(f.ranges.tmp, rr.t);
             const title = now ? `In ${h} hours` : `${h} hours later`;
             if (!rr || rr.t + HOUR < at) { put(key, title, '--', '', null); return; }
             const when = `${zDay(at) === zDay(Date.now()) ? '' : `${zDate(at, { weekday: 'short' })} `}${hourText(at)}`;
-            put(key, title, deg(rr.tmp), rg ? `${when} · ensemble ${U.span(deg(rg.lo), deg(rg.hi))}` : when, band(rg?.lo, rg?.hi, rr.tmp));
+            put(key, title, deg(rr.tmp), rg ? `${when} · ${U.span(deg(rg.lo), deg(rg.hi))}` : when, band(rg?.lo, rg?.hi, rr.tmp));
         };
         ahead(3, 'later3');
         ahead(12, 'later12');
@@ -1025,7 +1219,7 @@ function readouts(place, f) {
         if (events.length) {
             const [when, name] = events[0];
             const len = st.rise && st.set ? Math.round((st.set - st.rise) / 60000) : null;
-            put('sun', name, timeOf(when), len != null ? `${Math.floor(len / 60)} h ${len % 60} m of daylight.` : '', dayBar(st.rise, st.set, tt));
+            put('sun', name, timeOf(when), len != null ? `${Math.floor(len / 60)} h ${len % 60} m daylight` : '', dayBar(st.rise, st.set, tt));
         }
         // air is the latest hour measured, whatever the cursor; pollen follows the cursor's day
         const aq = air?.air;
@@ -1043,22 +1237,23 @@ function readouts(place, f) {
                 pollenBar(worst));
         } else put('pollen', 'Pollen', '--', '', null);
     };
-    let shownT = null, shownEns = null, air = null;
-    const update = (t, ens) => { shownT = t; shownEns = ens; draw(t, ens); };
-    airFor(place).then(a => { if (a && sec.isConnected) { air = a; lock(); } });
-    // Scrubbing must not move the page: every card holds the height of the tallest reading over
+    let shownT = null, air = null;
+    const update = t => { shownT = t; draw(t); };
+    airFor(place).then(a => { if (a && (a.air || a.pollen) && sec.isConnected) { air = a; lock(); } });
+    // Scrubbing must not move the page: every card holds the height of its own tallest reading over
     // the hours the cursor reaches, measured once in place and again when the width changes
     const lock = () => {
         if (!sec.isConnected) return;
-        sec.style.removeProperty('--cell-h');
-        const cards = [...sec.querySelectorAll('.sg-cell')];
-        let tall = 0;
+        const cards = [...sec.querySelectorAll('.sg-cell')], tall = cards.map(() => 0);
+        for (const c of cards) c.style.minHeight = '';
+        sec.classList.add('measuring');   // no stretching to the row while each is measured
         for (const t of [null, ...f.upcoming.slice(0, HOURS_SHOWN + 1).map(x => x.t)]) {
-            draw(t, shownEns);
-            for (const c of cards) tall = Math.max(tall, c.offsetHeight);
+            draw(t);
+            cards.forEach((c, i) => { tall[i] = Math.max(tall[i], c.offsetHeight); });
         }
-        draw(shownT, shownEns);
-        sec.style.setProperty('--cell-h', `${tall}px`);
+        draw(shownT);
+        sec.classList.remove('measuring');
+        cards.forEach((c, i) => { c.style.minHeight = `${tall[i]}px`; });
     };
     // measured again once the width settles (a window drag would redraw every hour each frame)
     let lockedW = 0, settle = 0;
@@ -1072,32 +1267,34 @@ function readouts(place, f) {
     }).observe(sec);
     // the display font wraps lines differently than the fallback
     if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(lock);
-    update(null, null);
+    update(null);
     sec.append(detail);
-    return { sec, update, lock };
+    return { sec: wrap, head, update, lock };
 }
 
 // ============ 48 hours ============
 
-function hoursSection(place, f, ens0) {
+function hoursSection(place, f) {
     const rows = f.upcoming.slice(0, HOURS_SHOWN);
     if (rows.length < 2) return null;
     const sec = el('section', 'sg-hours');
     sec.setAttribute('aria-label', 'Next 48 hours');
+    // the warmest and coldest hours ahead, named on the line
+    const ends = [rows.reduce((a, r) => (r.tmp > a.tmp ? r : a)), rows.reduce((a, r) => (r.tmp < a.tmp ? r : a))];
+    sec.append(sectionHead('Next 48 hours'));
     const wrap = el('div', 'sg-chart');
-    wrap.title = 'Line: the NBM blend for the first 36 hours, then the RRFS forecast. Band: where 8 in 10 REFS ensemble runs fall, the middle half darker. Columns: cloud cover. Arrows point the way the wind blows; longer is stronger.';
     const card = el('div', 'sg-card');
     card.hidden = true;
     wrap.append(card);
     sec.append(wrap);
-    let ens = ens0;
+    const ens = f.ranges.tmp;
     let redraw = () => {};
 
     const draw = () => {
         const W = Math.max(300, wrap.clientWidth);
         const narrow = W < 700;
-        const L = 40, Rm = narrow ? 30 : 64, HT = narrow ? 220 : 340, STRIP = 22, CLOUD = narrow ? 36 : 44, WIND = narrow ? 72 : 96, HRS = 26;
-        const C0 = HT + STRIP + 26, W0 = C0 + CLOUD + 26;   // tops of the cloud and wind lanes
+        const L = 40, Rm = narrow ? 14 : 24, HT = narrow ? 220 : 240, WET = narrow ? 40 : 46, CLOUD = narrow ? 26 : 28, WIND = narrow ? 66 : 72, HRS = 26;
+        const P0 = HT + 28, C0 = P0 + WET + 28, W0 = C0 + CLOUD + 26;   // tops of the rain, cloud and wind lanes
         const H = W0 + WIND + HRS;
         const x0 = rows[0].t, x1 = rows[rows.length - 1].t;
         const X = t => L + (t - x0) / (x1 - x0) * (W - L - Rm);
@@ -1111,6 +1308,11 @@ function hoursSection(place, f, ens0) {
         const s = svgEl('svg', { width: W, height: H, class: 'sg-svg', role: 'img', 'aria-label': 'Temperature and wind for the next 48 hours' });
         paint = tempGradient(s, 26, HT - 8, toF(hi), toF(lo));
 
+        // night
+        for (const [a, b] of nightsAround(place, Date.now()).concat(nightsAround(place, Date.now() + 86400000).slice(-1))) {
+            const xa = Math.max(L, X(a)), xb = Math.min(W - Rm, X(b));
+            if (xb > xa) svgTitle(svgEl('rect', { x: xa, y: 26, width: xb - xa, height: H - HRS - 26, class: 'g-night' }, s), `Night: ${timeOf(a)} to ${timeOf(b)}`);
+        }
         // grid
         const step = (hi - lo) > 24 ? 10 : (hi - lo) > 12 ? 5 : 2;
         for (let v = Math.ceil(lo / step) * step; v < hi; v += step) {
@@ -1120,16 +1322,11 @@ function hoursSection(place, f, ens0) {
         }
         // days
         for (const t of zMidnights(x0, x1)) {
-            svgEl('line', { x1: X(t), x2: X(t), y1: 0, y2: H - HRS, class: 'g-day' }, s);
+            svgEl('line', { x1: X(t), x2: X(t), y1: 4, y2: H - HRS, class: 'g-day' }, s);
             svgEl('text', { x: X(t) + 8, y: 16, class: 'g-dayname' }, s).textContent = zDate(t, { weekday: 'long' });
         }
-        // the hours as color
         const bw = (W - L - Rm) / (rows.length - 1);
-        for (const r of rows) {
-            const rect = svgEl('rect', { x: X(r.t) - bw / 2, y: HT, width: bw + 0.5, height: STRIP, fill: rampColor(r.tmp) }, s);
-            svgTitle(rect, `${weekday(r.t)} ${hourText(r.t)} · ${deg(r.tmp)}`);
-        }
-        // the ensemble's spread as a band: 8 in 10 runs, and the middle half darker
+        // the range as a band, the middle half darker
         if (ensIn.length > 1) {
             const clipId = `hc${Math.random().toString(36).slice(2, 8)}`;
             svgEl('rect', { x: L, y: 0, width: W - L - Rm, height: HT }, svgEl('clipPath', { id: clipId }, svgEl('defs', {}, s)));
@@ -1143,25 +1340,25 @@ function hoursSection(place, f, ens0) {
             area('p25', 'p75', 'g-band g-band-mid');
             g.querySelectorAll('.g-band').forEach(b => { b.style.fill = paint; });
         }
-        // rain and snow, hourly
-        for (const r of rows) {
-            if (!(r.qpf >= 0.01)) continue;
-            const h = Math.min(40, 6 + r.qpf * 160);
-            const b = svgEl('rect', { x: X(r.t) - Math.max(2, bw * 0.3), y: HT - h, width: Math.max(4, bw * 0.6), height: h, class: r.snowy ? 'g-rain g-snow' : 'g-rain' }, s);
-            svgTitle(b, `${weekday(r.t)} ${hourText(r.t)} · ${precipText(r.qpf, r.snow, r.snowy)}`);
-        }
         // the forecast
         svgEl('path', { d: monotonePath(rows.map(r => [X(r.t), Y(r.tmp)])), class: 'g-line' }, s).style.stroke = paint;
-        if (!narrow) {
-            const lastR = rows[rows.length - 1];
-            svgEl('text', { x: X(lastR.t) + 8, y: Y(lastR.tmp) + 4, class: 'g-end' }, s).textContent = 'forecast';
-            if (ensIn.length > 1) {
-                const lm = ensIn[ensIn.length - 1];
-                if (lm.x <= x1 + 3 * HOUR) svgEl('text', { x: Math.min(X(lm.x), W - Rm) + 8, y: Y(lm.p10) + 16, class: 'g-end g-end-soft' }, s).textContent = '8 in 10';
-            }
+        // its high and low, named where they happen
+        for (const r of ends) {
+            const x = Math.min(W - Rm - 4, Math.max(L + 4, X(r.t))), up = r === ends[0];
+            svgEl('circle', { cx: X(r.t), cy: Y(r.tmp), r: 4.5, class: 'g-end' }, s);
+            svgEl('text', { x, y: Y(r.tmp) + (up ? -14 : 28), class: 'g-peak', 'text-anchor': x > W - Rm - 24 ? 'end' : x < L + 24 ? 'start' : 'middle' }, s).textContent = deg(r.tmp);
+        }
+        // rain and snow lane: a column an hour, the tallest a quarter inch (of water) and up
+        const wetHours = rows.filter(r => r.qpf >= 0.01);
+        svgEl('text', { x: 0, y: P0 - 6, class: 'g-lane' }, s).textContent = !wetHours.length ? 'Rain and snow: dry' : wetHours.every(r => r.snowy) ? 'Snow' : wetHours.some(r => r.snowy) ? 'Rain and snow' : 'Rain';
+        svgEl('rect', { x: L, y: P0, width: W - L - Rm, height: WET, class: 'g-lane-bg' }, s);
+        for (const r of wetHours) {
+            const h = Math.max(4, Math.sqrt(Math.min(1, r.qpf / 0.25)) * (WET - 2)), w = Math.max(4, bw * 0.72);
+            svgTitle(svgEl('rect', { x: X(r.t) - w / 2, y: P0 + WET - h, width: w, height: h, rx: 1.5, class: r.snowy ? 'g-rain g-snow' : 'g-rain' }, s),
+                `${weekday(r.t)} ${hourText(r.t)} · ${precipText(r.qpf, r.snow, r.snowy)}`);
         }
         // cloud cover lane: a column per hour, as tall as the sky is covered
-        svgEl('text', { x: 0, y: C0 - 4, class: 'g-lane' }, s).textContent = 'Cloud cover';
+        svgEl('text', { x: 0, y: C0 - 6, class: 'g-lane' }, s).textContent = 'Cloud cover';
         svgEl('rect', { x: L, y: C0, width: W - L - Rm, height: CLOUD, class: 'g-lane-bg' }, s);
         for (const r of rows) {
             if (r.cloud == null) continue;
@@ -1175,7 +1372,7 @@ function hoursSection(place, f, ens0) {
         const every = narrow ? 3 : bw < 12 ? 2 : 1;
         rows.forEach((r, i) => {
             if (i % every) return;
-            const len = 4 + Math.min(r.wind, 30) * (narrow ? 1.1 : 1.6);
+            const len = 4 + Math.min(r.wind, 30) * (narrow ? 1 : 1.4);
             const w = windArrow(X(r.t), wy, r.dir, len, narrow ? 4 : 6);
             const g = svgEl('g', { class: 'g-wind' }, s);
             svgEl('line', { x1: X(r.t), y1: wy, x2: w.x2, y2: w.y2 }, g);
@@ -1190,7 +1387,9 @@ function hoursSection(place, f, ens0) {
         });
         // now, and the cursor
         const now = Date.now();
-        if (now >= x0 && now <= x1) svgEl('line', { x1: X(now), x2: X(now), y1: 22, y2: H - HRS, class: 'g-now' }, s);
+        if (now >= x0 && now <= x1) svgEl('line', { x1: X(now), x2: X(now), y1: 22, y2: W0 + WIND - 18, class: 'g-now' }, s);
+        if (now >= x0 && now <= x1) svgEl('text', { x: X(now), y: 16, class: 'g-dayname' }, s).textContent = 'Now';
+        s.append(...s.querySelectorAll('.g-lane'));   // the lanes' names over everything
         const cur = svgEl('line', { y1: 22, y2: H - HRS, class: 'g-cursor', visibility: 'hidden' }, s);
         const dot = svgEl('circle', { r: 7, class: 'g-dot', visibility: 'hidden' }, s);
         const old = wrap.querySelector('svg'), hadFocus = old && old === document.activeElement;
@@ -1208,7 +1407,7 @@ function hoursSection(place, f, ens0) {
             const w = windText(r.dir, r.wind, r.gust);
             card.replaceChildren(el('div', 'sg-card-k', `${weekday(r.t)} ${hourText(r.t)}`),
                 el('div', 'sg-card-v', deg(r.tmp)),
-                el('div', 'sg-card-sub', [rg ? `${U.span(deg(rg.lo), deg(rg.hi))}, 8 in 10 runs.` : null,
+                el('div', 'sg-card-sub', [rg ? `${U.span(deg(rg.lo), deg(rg.hi))}.` : null, r.qpf >= 0.01 ? `${precipText(r.qpf, r.snow, r.snowy)}.` : null,
                     `${condition(r, sunAltitude(r.t, place.lat, place.lon) < -0.8).label}, ${w.startsWith('Calm') ? w.toLowerCase() : `wind ${w}`}.`].filter(Boolean).join(' ')));
             const cw = Math.min(260, W * 0.45);
             card.style.width = `${cw}px`;
@@ -1230,7 +1429,139 @@ function hoursSection(place, f, ens0) {
         const w = Math.round(e.contentRect.width);
         if (w && w !== lastW) { const first = !lastW; lastW = w; clearTimeout(timer); timer = setTimeout(draw, first ? 0 : 120); }
     }).observe(wrap);
-    return { sec, setEnsemble: e => { ens = e; if (wrap.isConnected && wrap.clientWidth) draw(); } };
+    return sec;
+}
+
+// ============ Odds ============
+// How much rain or snow by the end of the ensemble: the best estimate in its 8-in-10 range, then
+// the chance of each amount, each drawn as it builds from now to then
+function oddsSection(f) {
+    const odds = f.raw.odds;
+    const end = odds?.times?.[odds.times.length - 1] * 1000;
+    if (!(end > Date.now() + 6 * HOUR)) return null;   // a saved forecast from long ago
+    const start = odds.from * 1000 || odds.times[0] * 1000 - 3 * HOUR;
+    const X = t => (t - start) / (end - start) * 100;
+    const snowing = (odds.snow?.chance[1]?.at(-1) ?? 0) >= 0.1;
+    const blocks = [['snow', 1], ['rain', 0.1]].map(([kind, least]) => {
+        const chance = odds[kind]?.chance || {};
+        const last = a => a[a.length - 1];
+        if (!(last(chance[least] || [0]) >= 0.1)) return null;
+        const snow = kind === 'snow';
+        const box = el('div', `sg-odds-block${snow ? ' is-snow' : ''}`);
+        box.name = snow ? 'Snow' : snowing ? 'Rain and melted snow' : 'Rain';
+        box.append(el('h3', 'sg-h3', box.name));
+        const [lo, mid, hi] = odds[kind].range;
+        const say = v => rain(v, snow);
+        const tiny = snow ? 0.1 : 0.01;
+        const amount = el('div', 'sg-amount');
+        const big = el('p', 'sg-amount-v');
+        big.append(el('b', null, mid < tiny ? 'None' : say(mid)));
+        const range = el('div', 'sg-amount-r');
+        // the track runs from none to a little past the high end
+        const top = hi * 1.15 || 1, pos = v => `${(v / top * 100).toFixed(1)}%`;
+        const mark = el('div', `rng${(hi - lo) / top < 0.45 ? ' tight' : ''}`);
+        mark.setAttribute('aria-hidden', 'true');
+        for (const [k, v] of [['--lo', lo], ['--mid', mid], ['--hi', hi]]) mark.style.setProperty(k, pos(v));
+        mark.append(el('i', 'rng-band'), el('i', 'rng-mid'), el('span', 'rng-lo', lo < tiny ? 'None' : say(lo)), el('span', 'rng-hi', say(hi)));
+        range.append(mark);
+        amount.append(big, range);
+        box.append(amount);
+        const table = el('div', 'sg-odds-rows');
+        const mids = zMidnights(start, end).filter(t => X(t) > 4 && X(t) < 92);
+        for (const [a, by] of Object.entries(chance).sort((x, y) => x[0] - y[0])) {
+            const p = last(by);
+            if (p < 0.03 && Number(a) > least) break;
+            const row = el('div', 'sg-odds-row');
+            const build = svgEl('svg', { viewBox: '0 0 100 36', preserveAspectRatio: 'none', class: 'sg-build', 'aria-hidden': 'true' });
+            for (const t of mids) svgEl('line', { x1: X(t), x2: X(t), y1: 0, y2: 36, class: 'b-day' }, build);
+            const pts = [[0, 0], ...by.map((c, i) => [X(odds.times[i] * 1000), c])].map(([x, c]) => [x, 35 - c * 34]);
+            svgEl('path', { d: `${monotonePath(pts)}L100,36L0,36Z`, class: 'b-fill' }, build);
+            svgEl('path', { d: monotonePath(pts), class: 'b-line' }, build);
+            const when = p >= 0.1 ? `by ${zDate(odds.times[settled(by)] * 1000, { weekday: 'short' })} ${hourText(odds.times[settled(by)] * 1000)}` : '';
+            const pct = el('span', 'sg-odds-p');
+            pct.append(el('b', null, percent(p, true)), el('small', null, when));
+            row.append(el('span', 'sg-odds-a', `${amountText(Number(a), snow)} or more`), build, pct);
+            table.append(row);
+        }
+        const axis = el('div', 'sg-odds-axis');
+        axis.setAttribute('aria-hidden', 'true');
+        axis.append(el('span', null, 'Now'), ...mids.map(t => { const d = el('span', null, zDate(t, { weekday: 'short' })); d.style.left = `${X(t)}%`; return d; }));
+        const foot = el('div', 'sg-odds-row');
+        foot.append(el('span'), axis, el('span'));
+        table.append(foot);
+        box.append(table);
+        return box;
+    }).filter(Boolean);
+    if (!blocks.length) return null;
+    const sec = el('section', 'sg-odds');
+    sec.setAttribute('aria-label', 'Odds of rain and snow amounts');
+    const head = sectionHead(blocks.length > 1 ? `How much by ${zPart(end)}` : `${blocks[0].name} by ${zPart(end)}`);
+    if (blocks.length > 1) {   // narrow screens show one at a time
+        const seg = el('div', 'seg');
+        seg.setAttribute('role', 'group');
+        seg.setAttribute('aria-label', 'Snow or water');
+        const pick = i => {
+            blocks.forEach((b, k) => b.classList.toggle('is-other', k !== i));
+            [...seg.children].forEach((b, k) => b.setAttribute('aria-pressed', String(k === i)));
+        };
+        blocks.forEach((b, i) => {
+            const t = el('button', 'seg-btn', b.name);
+            t.type = 'button';
+            t.addEventListener('click', () => pick(i));
+            seg.append(t);
+        });
+        pick(0);
+        head.append(seg);
+    } else sec.classList.add('is-single');
+    sec.append(head, ...blocks);
+    if (pushSupport().reason !== 'unsupported') {
+        const alert = el('button', 'text-link', 'Alert me');
+        alert.type = 'button';
+        alert.addEventListener('click', () => { document.getElementById('settingsBtn').click(); alertsBox.previousElementSibling.scrollIntoView(); });
+        const foot = el('p', 'sg-odds-foot');
+        foot.append(alert);
+        sec.append(foot);
+    }
+    return sec;
+}
+
+// Freezes, gusts, ice and rain turning to snow
+function likelySection(f) {
+    const things = likely(f.days, f.raw.everyday, Date.now());
+    if (!things.length) return null;
+    const day = ms => zDate(ms, { weekday: 'short' });
+    const at = ms => `${day(ms)} ${hourText(ms)}`;
+    const span = (a, b) => `${at(a)} to ${day(a) === day(b) ? hourText(b) : at(b)}`;
+    const night = key => {
+        const morning = f.days.find(d => d.key === key).t - 7 * HOUR;       // 5 AM of the low's date
+        return morning < Date.now() ? 'This morning' : morning - Date.now() < 24 * HOUR ? 'Tonight' : dayPart(morning - 4 * HOUR, t => zDate(t, { weekday: 'long' }), zHour);
+    };
+    // good to a part of the day either side
+    const about = ms => {
+        const [a, b] = [Math.max(Date.now(), ms - 3 * HOUR), ms + 3 * HOUR].map(zPart), [d1] = a.split(' '), [d2, p2] = b.split(' ');
+        return a === b ? a : `${a} to ${d1 === d2 ? p2 : b}`;
+    };
+    const show = {
+        freeze: () => ['Freeze', r => [percent(r.chance), night(r.key)]],
+        gust: t => [`Gusts over ${windStr(t.mph)}`, r => [percent(r.chance), r.start <= Date.now() ? `by ${at(r.end)}` : span(r.start, r.end)]],
+        ice: () => ['Ice (NOAA)', r => [r.possible ? 'Possible' : 'Slight chance', span(Math.max(r.start, Date.now()), r.end)]],
+        to_snow: () => ['Rain to snow', r => ['Possible', about(r.at)]],
+    };
+    const sec = el('section', 'sg-likely');
+    sec.setAttribute('aria-label', 'Freeze, wind and ice');
+    for (const t of things) {
+        const [name, say] = show[t.key](t);
+        const box = el('div', `sg-like is-${t.key}`);
+        box.append(el('h3', 'sg-h3', name));
+        for (const r of t.rows) {
+            const [value, when] = say(r);
+            const p = el('p');
+            p.append(el('b', null, value), el('span', null, when));
+            box.append(p);
+        }
+        sec.append(box);
+    }
+    return sec;
 }
 
 // ============ Days ============
@@ -1241,7 +1572,7 @@ function daysSection(f) {
     const sec = el('section', 'sg-days');
     sec.setAttribute('aria-label', `${days.length} days`);
     const lowOf = d => d.lo ?? (d.key === zDay(Date.now()) ? f.temp : null) ?? d.hi;
-    const his = days.map(d => d.hi).filter(v => v != null), los = days.map(lowOf).filter(v => v != null);
+    const his = days.flatMap(d => [d.hi, d.hiRange?.[1]]).filter(v => v != null), los = days.flatMap(d => [lowOf(d), d.loRange?.[0]]).filter(v => v != null);
     const lo = Math.min(...los) - 2, hi = Math.max(...his) + 2;
     const pos = v => `${((v - lo) / (hi - lo) * 100).toFixed(2)}%`;
     const table = el('div', 'sg-daylist');
@@ -1249,41 +1580,56 @@ function daysSection(f) {
     const scale = el('div', 'sg-day-bar');
     const step = hi - lo > 40 ? 10 : 5;
     for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+        if (parseFloat(pos(v)) < 4) continue;   // it would run into "Low"
         const tick = el('span', 'sg-tick', U.deg(v, units));
         tick.style.left = pos(v);
         scale.append(tick);
     }
-    const anySnow = days.some(d => d.snow >= 0.1);
-    axis.append(el('span'), el('span', 'sg-day-date'), el('span'), scale, el('span', 'sg-day-colh', anySnow ? 'Chance of rain or snow' : 'Chance of rain'), el('span', 'sg-day-colh sg-right', 'Amount'));
+    const anySnow = days.some(d => d.snowy);
+    axis.append(el('span'), el('span'), el('span', 'sg-colh sg-right', 'Low'), scale, el('span', 'sg-colh', 'High'), el('span', 'sg-colh sg-col-wet', 'Chance'), el('span'));
+    axis.setAttribute('aria-hidden', 'true');
+    sec.append(sectionHead(`Next ${days.length} days`));
     table.append(axis);
     for (const d of days) {
         const row = el('div', 'sg-day');
         const low = d.lo ?? (d.key === zDay(Date.now()) ? f.temp : null) ?? null;
         const name = el('span', 'sg-day-name', weekday(d.t));
-        const date = el('span', 'sg-day-date', zDate(d.t, { month: 'short', day: 'numeric' }));
+        name.append(el('small', null, zDate(d.t, { month: 'short', day: 'numeric' })));
         const look = el('span', 'sg-day-ic');   // the day at a glance
         look.append(icon(d.cond.key));
         look.title = d.cond.label;
         const barBox = el('div', 'sg-day-bar');
         if (d.hi != null) {
             const l = low ?? d.hi;
-            const bar = el('div', 'sg-day-fill');
-            bar.style.left = pos(l);
-            bar.style.width = `${((d.hi - l) / (hi - lo) * 100).toFixed(2)}%`;
-            bar.style.background = `linear-gradient(90deg, ${rampColor(l)}, ${rampColor(d.hi)})`;
-            const lt = el('span', 'sg-day-lo', low == null ? '' : deg(low));
-            lt.style.left = pos(l);
-            const ht = el('span', 'sg-day-hi', deg(d.hi));
-            ht.style.left = pos(d.hi);
-            barBox.append(bar, lt, ht);
+            const place_ = (e, a, b) => { e.style.left = pos(a); e.style.width = `${((b - a) / (hi - lo) * 100).toFixed(2)}%`; return e; };
+            const paint = (a, b) => `linear-gradient(90deg, ${rampColor(a)}, ${rampColor(b)})`;
+            // the ranges of the low and the high, pale behind the best estimate
+            const out = [Math.min(l, low == null ? l : d.loRange?.[0] ?? l), Math.max(d.hi, d.hiRange?.[1] ?? d.hi)];
+            if (d.hiRange || d.loRange) {
+                const pale = place_(el('div', 'sg-day-pale'), ...out);
+                pale.style.background = paint(...out);
+                barBox.append(pale);
+            }
+            const bar = place_(el('div', 'sg-day-fill'), l, d.hi);
+            bar.style.background = paint(l, d.hi);
+            barBox.append(bar);
+            if (d.key === zDay(Date.now()) && f.temp != null) {
+                const dot = el('i', 'sg-day-now');
+                dot.style.left = pos(f.temp);
+                dot.title = `Now ${deg(f.temp)}`;
+                barBox.append(dot);
+            }
+            barBox.title = [['Low', low, d.loRange], ['High', d.hi, d.hiRange]].filter(([, v, r]) => v != null && r).map(([k, , r]) => `${k} ${U.span(deg(r[0]), deg(r[1]))}`).join('. ');
         }
+        const lt = el('span', 'sg-day-lo', low == null ? '' : deg(low)), ht = el('span', 'sg-day-hi', deg(d.hi));
         const n = d.pop != null ? Math.round(d.pop / 5) : 0;
-        const sq = el('div', 'sg-squares');
-        sq.title = d.pop != null ? `${d.pop}% chance of ${anySnow ? 'rain or snow' : 'rain'}` : 'No chance given';
+        const wet = el('span', `sg-day-wet${d.snowy ? ' is-snow' : ''}${(d.pop ?? 0) < 20 ? ' is-low' : ''}`);
+        wet.title = d.pop != null ? `${popText(d.pop)} chance of ${anySnow ? 'rain or snow' : 'rain'}` : 'No chance given';
+        const amount = (d.pop ?? 0) >= 30 && (d.snowy || d.qpf >= 0.01) ? `${amountRange(d) || rain(d.snowy ? d.snow : d.qpf, d.snowy)}${d.snowy ? ' snow' : ''}` : '';
+        const sq = el('span', 'sg-squares');
         for (let i = 0; i < 20; i++) sq.append(el('i', i < n ? 'on' : ''));
-        const snow = d.snow >= 0.1;
-        const amt = el('span', 'sg-day-amt sg-right', (d.pop ?? 0) >= 30 && (snow || d.qpf >= 0.01) ? `${rain(snow ? d.snow : d.qpf, snow)}${snow ? ' snow' : ''}` : '');
-        row.append(name, date, look, barBox, sq, amt, dayMore(d, f));
+        wet.append(sq, el('b', null, d.pop != null ? popText(d.pop, true) : '--'), el('small', null, amount));
+        row.append(name, look, lt, barBox, ht, wet, icon('chevron', 'ic-xs sg-day-chev'), dayMore(d, f));
         row.tabIndex = 0;
         row.setAttribute('role', 'button');
         row.setAttribute('aria-expanded', 'false');
@@ -1296,6 +1642,30 @@ function daysSection(f) {
     return sec;
 }
 
+// Black or white, whichever reads better on a color
+const inkFor = new Map();
+let swatch;
+function inkOn(color) {
+    if (!inkFor.has(color)) {
+        swatch ??= Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+        swatch.fillStyle = color;
+        swatch.fillRect(0, 0, 1, 1);
+        const [r, g, b] = [...swatch.getImageData(0, 0, 1, 1).data].map(v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+        inkFor.set(color, 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#000' : '#fff');
+    }
+    return inkFor.get(color);
+}
+
+// The day's rain or snow as its 8-in-10 range, "4\u20139\"" (whole inches of snow once it is 3 or more);
+// '' until the forecast carries one
+function amountRange(d, full = false, snowy = d.snowy) {
+    const r = snowy ? d.snowRange : d.qpfRange;
+    if (!r || r[0] == null || !(r[1] >= (snowy ? 0.1 : 0.05))) return '';
+    const whole = snowy && units.precip !== 'mm' && r[1] >= 3 && !full;
+    const say = v => (whole ? `${Math.round(v)}"` : rain(v, snowy));
+    return r[0] < (snowy ? 0.1 : 0.01) ? `up to ${say(r[1])}` : U.span(say(r[0]), say(r[1]));
+}
+
 // The day opened: hour by hour where the hourly forecast reaches (temperature, cloud cover, rain),
 // else the NBM day's cloud cover, wind and rain
 function dayMore(d, f) {
@@ -1304,7 +1674,9 @@ function dayMore(d, f) {
     // today: the hours still ahead
     const today = d.key === zDay(Date.now());
     const hrs = f.rows.filter(r => zDay(r.t) === d.key && (!today || r.t + HOUR > Date.now()));
-    const snow = d.snow >= 0.1;
+    const snow = d.snowy;
+    let wetRange = amountRange(d, true);
+    const wetSay = wetRange.startsWith('up to') ? cap(wetRange) : rain((snow ? d.snow : d.qpf) ?? 0, snow);
     // hour by hour only where the hourly forecast reaches the day's end and (but today) starts at its start;
     // otherwise the day's overview
     if (hrs.length && (today || zDay(hrs[0].t - HOUR) !== d.key) && zDay(hrs[hrs.length - 1].t + HOUR) !== d.key) {
@@ -1317,6 +1689,7 @@ function dayMore(d, f) {
         lane('Temperature', (r, i) => {
             const c = el('div', 'sg-rb-t', i % 3 === 0 ? deg(r.tmp) : '');
             c.style.background = rampColor(r.tmp);
+            c.style.color = inkOn(rampColor(r.tmp));
             c.title = `${hourText(r.t)} · ${deg(r.tmp)}`;
             return c;
         });
@@ -1331,7 +1704,7 @@ function dayMore(d, f) {
         lane(snow ? 'Snow' : 'Rain', r => {
             const c = el('div', 'sg-rb-r');
             if (r.qpf >= 0.01) {
-                const i = el('i');
+                const i = el('i', r.snowy ? 'is-snow' : null);
                 i.style.height = `${Math.min(100, 20 + r.qpf * 400)}%`;
                 c.append(i);
             }
@@ -1351,10 +1724,15 @@ function dayMore(d, f) {
         if (d.cloud != null) stat('Cloud cover', `${Math.round(d.cloud)}%`, d.cloud);
         if (d.wind != null) stat('Wind', windText(null, d.wind));
         if (gusty(d.wind, d.gust)) stat('Gusts', windStr(d.gust));
-        if (d.pop != null) stat(`Chance of ${snow ? 'snow' : 'rain'}`, `${d.pop}%`, d.pop);
-        if (d.qpf >= 0.01 || snow) stat(snow ? 'Snow' : 'Rain', rain(snow ? d.snow : d.qpf, snow));
+        if (d.pop != null) stat(`Chance of ${snow ? 'snow' : 'rain'}`, popText(d.pop), d.pop);
+        if (d.qpf >= 0.01 || snow || wetRange) stat(snow ? 'Snow' : 'Rain', wetSay);
         else if ((d.pop ?? 0) < 20) stat('Rain', 'Dry');
+        if (wetRange.startsWith('up to')) wetRange = '';   // said in full
         inner.append(stats);
+    }
+    if (d.hiRange || d.loRange || wetRange || (!snow && d.snow >= 0.1)) {
+        const say = (k, v, r) => (v == null || !r ? '' : `${k} ${deg(v)} (${U.span(deg(r[0]), deg(r[1]))}). `);
+        inner.append(el('p', 'sg-day-odds', `${say('High', d.hi, d.hiRange)}${say('Low', d.lo, d.loRange)}${wetRange ? `${snow ? 'Snow' : 'Rain'} ${wetRange.startsWith('up to') ? wetRange : `${wetSay} (${wetRange})`}. ` : ''}${!snow && d.snow >= 0.1 ? `Snow ${amountRange(d, true, true) || rain(d.snow, true)}.` : ''}`));
     }
     box.append(inner);
     return box;
@@ -1376,9 +1754,8 @@ const PLUMES = [
 ];
 const HALF_HOUR = 1800000;
 
-function plumePanel(f) {
-    const st = f.raw.station;
-    if (!st || st.km > ENSEMBLE_MAX_KM) return null;
+function plumePanel(place, f) {
+    if (!f.raw.hourly?.range_run) return null;   // the ensemble does not reach here, or is not in yet
     const sec = el('section', 'plume-panel');
     sec.setAttribute('aria-label', 'Ensemble plumes');
     const head = el('div', 'panel-head');
@@ -1389,40 +1766,35 @@ function plumePanel(f) {
     const chart = el('div', 'plume-chart');
     const legend = el('div', 'plume-legend');
     const foot = el('div', 'panel-foot');
-    const more = el('a', 'text-link', `Full plumes for ${st.id}`);
-    more.href = `/plumes?station=${encodeURIComponent(st.id)}&model=refs${zone ? `&tz=${encodeURIComponent(zone)}` : ''}`;
-    foot.append(el('span', null, `REFS ensemble at ${st.id}, ${st.km} km away`), more);
-    sec.append(head, trend, readout, chart, legend, foot);
+    const more = el('a', 'text-link', 'Full plumes');
+    const dp = place.here ? 2 : 3;   // the link is made to be shared: your own position only to about a kilometer
+    more.href = `/plumes?${new URLSearchParams({ at: `${place.lat.toFixed(dp)},${place.lon.toFixed(dp)}`, ...(place.name === 'My location' ? {} : { name: place.name }), ...(zone ? { tz: zone } : {}) })}`;
+    foot.append(more);
+    sec.append(sectionHead('Plumes'), head, trend, readout, chart, legend, foot);
 
-    const latest = getLatestRunWithDate('refs');
-    const cycles = [latest, previousCycle('refs', latest.date, latest.run, 1), previousCycle('refs', latest.date, latest.run, 2)];
+    const latest = ensembleRun(f);
+    const cycles = [latest, previousCycle(latest.date, latest.run, 1), previousCycle(latest.date, latest.run, 2)];
     let active = -1;
     const show = async i => {
         active = i;
         [...tabs.children].forEach((b, k) => b.setAttribute('aria-pressed', String(k === i)));
-        const [d, ...prev] = await Promise.all(cycles.map(c => refsSeries(st, PLUMES[i].param, c)));
+        const [d, ...prev] = await Promise.all(cycles.map(c => refsSeries(place, PLUMES[i].param, c)));
         if (active !== i || !sec.isConnected) return;
         chart.replaceChildren();
         trend.textContent = '';
         if (!d) { readout.textContent = 'Ensemble not available right now'; legend.replaceChildren(); return; }
-        // A total counts from each run's own start: older runs rebased to this run's first point, to compare
-        const since = p => {
-            if (!PLUMES[i].total) return p.Mean;
-            const at = interp(p.Mean, d.Mean[0].x);
-            return at == null ? null : p.Mean.map(m => ({ ...m, y: m.y - at + d.Mean[0].y }));
-        };
-        const prevs = prev.map((p, k) => { const mean = p && since(p); return mean && { label: `${cycles[k + 1].run}Z`, mean }; }).filter(Boolean);
+        // A total counts from each run's own start: older runs counted from this run's, to compare
+        const prevs = prev.map((p, k) => { const mean = p && (PLUMES[i].total ? rebase(p.Mean, d.Mean) : p.Mean); return mean && { label: `${cycles[k + 1].run}Z`, mean }; }).filter(Boolean);
         drawPlume(chart, readout, d, PLUMES[i], prevs);
-        legend.replaceChildren(...[['mean', `${latest.run}Z mean`], ['det', 'RRFS'], ...prevs.map((p, k) => [`prev prev${k}`, p.label])]
+        legend.replaceChildren(...[['mean', `${latest.run}Z best estimate`], ['mem', 'Members'], ['det', 'RRFS'], ...prevs.map((p, k) => [`prev prev${k}`, p.label])]
             .map(([cls, text]) => { const e = el('span', `key key-${cls.split(' ')[0]} ${cls}`); e.append(el('i'), el('span', null, text)); return e; }));
         // Trend: the mean against the previous run over the hours both cover
         if (prevs[0]) {
             const spec = PLUMES[i];
             const ts = d.Mean.map(m => m.x).filter(t => t >= Date.now() && interp(prevs[0].mean, t) != null);
             if (ts.length) {
-                const diff = spec.total
-                    ? d.Mean.find(m => m.x === ts[ts.length - 1]).y - interp(prevs[0].mean, ts[ts.length - 1])
-                    : ts.reduce((a, t) => a + interp(d.Mean, t) - interp(prevs[0].mean, t), 0) / ts.length;
+                const by = t => interp(d.Mean, t) - interp(prevs[0].mean, t);
+                const diff = spec.total ? by(ts.at(-1)) : ts.reduce((a, t) => a + by(t), 0) / ts.length;
                 trend.textContent = Math.abs(diff) < spec.flat ? `Little change from the ${prevs[0].label} run`
                     : `${spec.trend[diff > 0 ? 0 : 1]} than the ${prevs[0].label} run by ${spec.delta(diff)}`;
             }
@@ -1445,7 +1817,7 @@ function plumePanel(f) {
         if (lastW && w !== lastW && active >= 0) { clearTimeout(timer); timer = setTimeout(() => show(active), 150); }
         lastW = w;
     }).observe(chart);
-    refsSeries(st, 'Total-SNO').then(d => {
+    refsSeries(place, 'Total-SNO', latest).then(d => {
         if (!d || !sec.isConnected) return;
         const most = Math.max(...d.Mean.map(m => m.p90), ...d.RRFS.map(p => p.y ?? 0));
         if (most >= 0.1) snowBtn.hidden = false;
@@ -1463,7 +1835,8 @@ function drawPlume(box, readout, d, spec, prevs) {
     const x0 = mean[0].x, x1 = mean[mean.length - 1].x;
     const det = d.RRFS.filter(p => p.x >= x0 - HOUR && p.x <= x1 + HOUR && p.y != null);
     const c = v => spec.conv(v);
-    const vals = [...mean.flatMap(m => [c(m.p10), c(m.p90)]), ...det.map(p => c(p.y)),
+    const mem = d.members.map(m => m.filter(p => p.x >= x0 && p.x <= x1));
+    const vals = [...mean.flatMap(m => [c(m.p10), c(m.p90)]), ...det.map(p => c(p.y)), ...mem.flat().map(p => c(p.y)),
         ...prevs.flatMap(p => p.mean.filter(m => m.x >= x0 && m.x <= x1).map(m => c(m.y)))];
     let lo = Math.min(...vals), hi = Math.max(...vals);
     const pad = (hi - lo) * 0.12 || 1;
@@ -1491,6 +1864,11 @@ function drawPlume(box, readout, d, spec, prevs) {
     area('p10', 'p90', 'plume-outer');
     area('p25', 'p75', 'plume-inner');
     if (paint) s.querySelectorAll('.plume-outer, .plume-inner').forEach(b => { b.style.fill = paint; });
+    for (const m of mem) {
+        if (m.length < 2) continue;
+        const line = svgEl('path', { d: monotonePath(m.map(p => [X(p.x), Y(c(p.y))])), class: 'plume-mem' }, s);
+        if (paint) line.style.stroke = paint;
+    }
     const clipT = p => p.x >= x0 && p.x <= x1;
     prevs.slice().reverse().forEach((p, k) => {
         const pts = p.mean.filter(clipT).map(m => [X(m.x), Y(c(m.y))]);
@@ -1515,8 +1893,8 @@ function drawPlume(box, readout, d, spec, prevs) {
         dot.setAttribute('cy', Y(c(m)));
         const r = interp(det, t);
         const when = `${zDate(t, { weekday: 'short' })} ${timeOf(t)}`;
-        readout.replaceChildren(el('b', null, when), el('span', null, `Mean ${spec.fmt(c(m))}`),
-            el('span', null, `8 in 10: ${U.span(spec.fmt(c(interp(mean, t, 'p10'))), spec.fmt(c(interp(mean, t, 'p90'))))}`),
+        readout.replaceChildren(el('b', null, when), el('span', null, `Best estimate ${spec.fmt(c(m))}`),
+            el('span', null, `Range ${U.span(spec.fmt(c(interp(mean, t, 'p10'))), spec.fmt(c(interp(mean, t, 'p90'))))}`),
             ...(r != null ? [el('span', 'det', `RRFS ${spec.fmt(c(r))}`)] : []),
             ...prevs.map(p => { const v = interp(p.mean, t); return v == null ? null : el('span', 'prev', `${p.label} ${spec.fmt(c(v))}`); }).filter(Boolean));
     };
@@ -1542,6 +1920,7 @@ window.addEventListener('message', e => {
 function radarPanel(place) {
     const sec = el('section', 'radar-panel');
     sec.setAttribute('aria-label', 'Map');
+    sec.append(sectionHead('Radar'));
     const frame = el('div', 'radar-frame');
     const open = el('button', 'wx-icon-btn radar-expand');
     open.setAttribute('aria-label', 'Open the radar full screen');
@@ -1585,13 +1964,14 @@ function placeFooter(place, f) {
     const foot = el('footer', 'sg-foot');
     const src = [];
     if (f.obs) src.push(`Observed ${timeOf(f.obs.time * 1000)}, NOAA RTMA`);
-    if (f.raw.hourly) src.push(`Hours: ${f.raw.hourly.blend_run ? `NBM ${f.raw.hourly.blend_run.slice(8)}Z, then ` : ''}RRFS ${f.raw.hourly.run.slice(8)}Z`);
-    if (f.raw.station) src.push(`Ensemble: REFS at ${f.raw.station.id}`);
+    if (f.raw.hourly) src.push(`Hours: ${f.raw.hourly.blend_run ? `NBM ${f.raw.hourly.blend_run.slice(8)}Z, ` : ''}RRFS ${f.raw.hourly.run.slice(8)}Z`);
+    if (f.raw.hourly?.range_run) src.push(`Ranges and odds: REFS ${f.raw.hourly.range_run.slice(8)}Z`);
     if (f.raw.daily_run) src.push(`Days: NBM ${f.raw.daily_run.slice(8)}Z`);
     foot.append(el('span', null, src.join(' · ')));
     const links = el('span', 'sg-foot-links');
     const a = el('a', null, 'Radar map');
-    a.href = `/radar?layer=radar#8.5/${place.lat.toFixed(4)}/${place.lon.toFixed(4)}`;
+    const dp = place.here ? 2 : 4;   // the map's address is made to be shared, as in plumePanel
+    a.href = `/radar?layer=radar#8.5/${place.lat.toFixed(dp)}/${place.lon.toFixed(dp)}`;
     links.append(a);
     foot.append(links);
     return foot;
@@ -1698,8 +2078,8 @@ function renderDetail(body, key, place, f) {
             ? seriesChart(hrs, [], { fmt: v => rain(v), bars: { get: r => r.qpf, snow: r => r.snowy, text: r => precipText(r.qpf, r.snow, r.snowy) }, zero: true })
             : el('p', 'series-readout', 'Dry for the next 48 hours.'),
         rowsList(f.days.slice(0, 11).map(d => {
-            const amt = d.snow >= 0.1 ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : 'dry';
-            return [weekday(d.t), d.pop != null ? `${d.pop}% · ${amt}` : cap(amt)];
+            const amt = d.snowy ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : amountRange(d) || 'dry';
+            return [weekday(d.t), d.pop != null ? `${popText(d.pop)} · ${amt}` : cap(amt)];
         }))],
     }[key];
     body.replaceChildren(...content());
@@ -1780,6 +2160,8 @@ function locate(prompted) {
         here = { lat, lon, name };
         store.set(HERE_KEY, JSON.stringify(here));
         store.set(GPS_KEY, '1');
+        // the address moves with it: route() would read the old one as someone else's place
+        if (shownId === 'here') history.replaceState(history.state, '', `${location.pathname}?at=${lat.toFixed(2)},${lon.toFixed(2)}${location.hash}`);
         if (moved) { forecasts.delete('here'); histories.delete('here'); airs.delete('here'); }
         if (prompted && dialog.open) dialog.close();
         if (prompted) navigate('#p=here');
@@ -1886,7 +2268,7 @@ function renderSettings() {
         li.append(el('span', 'setting-place-name', p.name),
             btn('↑', 'Move up', () => move(-1), i === 0), btn('↓', 'Move down', () => move(1), i === places.length - 1),
             btn('Rename', 'Rename', () => { const n = prompt('Name this place', p.name)?.trim(); if (n) p.name = n.slice(0, 60); }),
-            btn('Remove', 'Remove', () => { places = places.filter(x => x.id !== p.id); try { localStorage.removeItem(SAVED_KEY + p.id); } catch { /* none kept */ } }));
+            btn('Remove', 'Remove', () => { places = places.filter(x => x.id !== p.id); try { for (const k of [SAVED_KEY, SEEN_KEY]) localStorage.removeItem(k + p.id); } catch { /* none kept */ } }));
         list.append(li);
     });
     const gps = el('div', 'setting');
@@ -1897,9 +2279,102 @@ function renderSettings() {
         if (store.get(GPS_KEY) === '1') { store.set(GPS_KEY, '0'); renderSettings(); route(true); } else { settingsDialog.close(); locate(true); }
     });
     gps.append(el('span', 'setting-label', 'My location'), gb);
-    body.replaceChildren(...unitRows, el('h3', 'setting-h', 'Places'), gps, list);
+    body.replaceChildren(...unitRows, el('h3', 'setting-h', 'Places'), gps, list, el('h3', 'setting-h', 'Alerts'), alertsBox);
+    settleAlerts();
 }
-document.getElementById('settingsBtn').addEventListener('click', () => { renderSettings(); settingsDialog.showModal(); });
+
+// ---- Alerts: notifications on this device for the saved places (push.js) ----
+const alertsBox = el('div', 'setting-alerts');
+alertsBox.id = 'alerts';
+let mine = null;          // {alerts, quiet, precip, clock} as the server has them; null until asked for
+let alertsBusy = false, alertsStale = false;   // stale: places or units changed during a save
+const ALERT_CHANCE = 60;
+
+// By the places and units as stored: another tab may have changed them
+const fitMine = a => fitAlerts(a, readJson(PLACES_KEY, places), U.parseUnits(store.get(UNITS_KEY) ?? JSON.stringify(units)));
+
+/** Change what the server has now: another tab may have saved since. From a click: the first alert asks for permission. */
+async function keepAlerts(change = a => a) {
+    alertsBusy = true;
+    renderAlerts();
+    let note = '';
+    try {
+        mine = await getAlerts();
+        do {
+            alertsStale = false;
+            const next = fitMine(change(mine));
+            change = a => a;
+            if (next !== mine) mine = await saveAlerts(next);
+        } while (alertsStale);
+    } catch (err) { note = err.message; }
+    alertsBusy = false;
+    renderAlerts(note);
+}
+
+/** After any change to the places or units: the server hears of it only when it has alerts that no longer fit */
+function settleAlerts() {
+    if (alertsBusy) alertsStale = true;
+    else if (pushSupport().ok && (!mine || fitMine(mine) !== mine)) return keepAlerts();
+    renderAlerts();
+}
+
+function renderAlerts(note = !alertsBusy ? '' : mine ? 'Saving\u2026' : 'Loading\u2026') {
+    const say = text => { const p = el('p', 'setting-note', text); p.setAttribute('role', 'status'); return p; };
+    const support = pushSupport();
+    if (!support.ok) return alertsBox.replaceChildren(say(support.message));
+    if (!mine || !places.length) return alertsBox.replaceChildren(say(note || 'No saved places'));
+    const choice = (label, options, picked, pick) => {
+        const row = el('div', 'setting'), seg = el('div', 'seg');
+        seg.setAttribute('role', 'group');
+        seg.setAttribute('aria-label', label);
+        for (const [value, text] of options) {
+            const b = el('button', 'seg-btn', text);
+            b.type = 'button';
+            b.disabled = alertsBusy;
+            b.setAttribute('aria-pressed', String(value === picked));
+            b.addEventListener('click', () => { if (value !== picked) pick(value); });
+            seg.append(b);
+        }
+        row.append(el('span', 'setting-label', label), seg);
+        return row;
+    };
+    const parts = [];
+    for (const p of places) {
+        const at = isAt(p), have = mine.alerts.filter(at);
+        const set = (is, alert) => keepAlerts(now => ({ ...now, alerts: [...now.alerts.filter(a => !(at(a) && is(a))), ...(alert ? [{ lat: near2(p.lat), lon: near2(p.lon), name: p.name, ...alert }] : [])] }));
+        const odds = (kind, label, amounts) => {
+            const is = a => a.type === 'odds' && a.kind === kind;
+            return choice(label, [[0, 'Off'], ...amounts.map(a => [a, amountText(a, kind === 'snow')])], have.find(is)?.amount ?? 0,
+                amount => set(is, amount && { type: 'odds', kind, amount, chance: ALERT_CHANCE }));
+        };
+        const soon = a => a.type === 'soon';
+        const box = el('fieldset', 'setting-alert');
+        box.append(el('legend', null, p.name),
+            choice('Rain or snow about to start', [[false, 'Off'], [true, 'On']], have.some(soon), on => set(soon, on && { type: 'soon', within: 20 })),
+            odds('rain', `Rain, ${ALERT_CHANCE}% chance of`, [0.25, 0.5, 1, 2]), odds('snow', `Snow, ${ALERT_CHANCE}% chance of`, [1, 3, 6, 12]));
+        parts.push(box);
+    }
+    if (mine.alerts.length) {
+        parts.push(choice(units.clock === '24' ? 'Quiet from 22:00 to 07:00' : 'Quiet from 10 PM to 7 AM', [[false, 'Off'], [true, 'On']], mine.quiet, quiet => keepAlerts(now => ({ ...now, quiet }))));
+        const test = el('button', 'seg-btn sg-test', 'Send a test');
+        test.type = 'button';
+        test.disabled = alertsBusy;
+        test.addEventListener('click', () => sendTest().then(() => renderAlerts('Sent. It should arrive in a few seconds.'), err => renderAlerts(err.message)));
+        parts.push(test);
+    }
+    parts.push(say(note));
+    // a redraw keeps the keyboard where it was
+    const all = () => [...alertsBox.querySelectorAll('button')], focused = all().indexOf(document.activeElement);
+    alertsBox.replaceChildren(...parts);
+    all()[focused]?.focus();
+}
+document.getElementById('settingsBtn').addEventListener('click', () => {
+    // afresh: other tabs may have changed the places or alerts, or a removal may not have reached the server
+    places = readJson(PLACES_KEY, places);
+    mine = null;
+    renderSettings();
+    settingsDialog.showModal();
+});
 settingsDialog.querySelector('.settings-done').addEventListener('click', () => settingsDialog.close());
 settingsDialog.addEventListener('click', e => { if (e.target === settingsDialog) settingsDialog.close(); });
 document.getElementById('searchCancel').addEventListener('click', () => dialog.close());
@@ -1963,7 +2438,9 @@ function atOf(search) {
 let shared = null;
 function sharedPlace(at) {
     if (shared?.lat === at.lat && shared.lon === at.lon) return shared;
-    const p = shared = { id: `at:${at.lat},${at.lon}`, lat: at.lat, lon: at.lon, name: `${at.lat.toFixed(2)}, ${at.lon.toFixed(2)}` };
+    // (the page tabs' links carry the name)
+    const given = (new URLSearchParams(location.search).get('name') || '').trim().slice(0, 60);
+    const p = shared = { id: `at:${at.lat},${at.lon}`, lat: at.lat, lon: at.lon, name: given || `${at.lat.toFixed(2)}, ${at.lon.toFixed(2)}` };
     fetch(`/api/geocode?lat=${at.lat.toFixed(4)}&lon=${at.lon.toFixed(4)}`).then(r => r.json()).then(r => {
         if (!r?.name || shared !== p) return;
         p.name = r.name;
@@ -1981,10 +2458,13 @@ function route(keepScroll = false, restoreY = null, quiet = false) {
     const ps = allPlaces();
     // A shared link's ?at= names the place; a #p= that disagrees with it is someone else's list
     const at = atOf(location.search);
-    // (the GPS place's link is rounded to 2 decimals, the others' to 3)
-    const near = p => { const tol = p.here && at.dp <= 2 ? 0.006 : 0.002; return at && Math.abs(p.lat - at.lat) <= tol && Math.abs(p.lon - at.lon) <= tol; };
+    // (the links of the GPS place and of alerts are rounded to 2 decimals, the others' to 3)
+    const within = (p, tol) => at && Math.abs(p.lat - at.lat) <= tol && Math.abs(p.lon - at.lon) <= tol;
+    const near = p => within(p, at?.dp <= 2 ? 0.006 : 0.002);
     let place = m && ps.find(p => p.id === decodeURIComponent(m[1]));
-    if (at && !(place && near(place))) place = ps.find(near) || sharedPlace(at);
+    // (nav.js drops trailing zeros, so a 3-decimal address can look rounded: an exact match goes first.
+    // The GPS place drifts up to 0.01° under links already made to it: locate())
+    if (at && !(place && near(place))) place = ps.find(p => within(p, 0.00051)) || ps.find(near) || ps.find(p => p.here && at.dp <= 2 && within(p, 0.0151)) || sharedPlace(at);
     place ||= ps[0];
     if (m && place && place.id !== decodeURIComponent(m[1])) history.replaceState(null, '', location.pathname + location.search);
     // the address bar names the shown place, so any page is a link to it
@@ -2005,8 +2485,9 @@ function route(keepScroll = false, restoreY = null, quiet = false) {
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) { hiddenAt = Date.now(); return; }
-    if (Date.now() - hiddenAt > 10 * 60000) { forecasts.clear(); histories.clear(); airs.clear(); refsCache.clear(); route(true); }
+    if (Date.now() - hiddenAt > 10 * 60000) { forecasts.clear(); histories.clear(); airs.clear(); runCache.clear(); route(true); }
 });
 applySiteSettings();
 route();
+refreshAlerts();
 if (store.get(GPS_KEY) === '1') locate(false);

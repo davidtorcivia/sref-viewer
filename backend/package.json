@@ -1,16 +1,17 @@
 {
-  "name": "sref-proxy",
+  "name": "wx-plumes-backend",
   "version": "1.0.0",
-  "description": "Caching proxy for NOAA SREF ensemble data",
+  "description": "Caching API for WX-Plumes: forecasts, ensemble plumes and odds, radar, alerts",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node test.js"
+    "test": "node test.js && node push.test.js"
   },
   "dependencies": {
     "@resvg/resvg-js": "^2.6.2",
-    "express": "^4.18.2"
+    "express": "^4.18.2",
+    "web-push": "^4.0.0"
   },
   "engines": {
     "node": ">=20.0.0"

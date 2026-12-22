@@ -15,8 +15,7 @@ const chartInstances = {};
 function getResponsiveOptions() {
     const mobile = isMobile();
     return {
-        tickFontSize: mobile ? 10 : 11,
-        stepSize: mobile ? 12 : 6,
+        tickFontSize: 12,
         meanLineWidth: 4,
         memberLineWidth: mobile ? 1.3 : 1.1,
     };
@@ -33,6 +32,7 @@ function getThemeColors() {
     const token = name => css.getPropertyValue(name).trim();
     return {
         gridColor: token('--chart-grid'),
+        dayColor: token('--chart-day'),
         tickColor: token('--chart-tick'),
         meanLineColor: token('--chart-mean'),
         runs: [1, 2, 3].map(i => token(`--run-${i}`)),
@@ -94,10 +94,11 @@ function seriesPaint(type, theme) {
  * @param {string} param - Parameter name
  * @param {Object} data - Ensemble data
  * @param {Array} overlayData - Array of { label, data, color } for overlays
- * @param {string} viewMode - 'spaghetti' (default) or 'bands' for confidence bands
+ * @param {string} viewMode - 'spaghetti' (every run), 'bands' (the range) or 'both'
+ * @param {Array} hide - kinds drawn hidden: 'Mean', 'Band', 'MEM', 'RRFS'
  * @returns {Chart} Chart instance
  */
-export function createChart(param, data, overlayData = [], viewMode = 'spaghetti') {
+export function createChart(param, data, overlayData = [], viewMode = 'spaghetti', hide = []) {
     const info = CONFIG.params[param];
     const responsive = getResponsiveOptions();
     const theme = getThemeColors();
@@ -149,12 +150,6 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
         }
     }
 
-    // Which member families are present? SREF has ARW (AR*) + NMB (MB*)
-    // cores; REFS members (M01..) form a single group.
-    const memberLabels = Object.keys(data).filter(l => l !== 'Mean');
-    const hasARW = memberLabels.some(l => l.startsWith('AR'));
-    const hasNMB = memberLabels.some(l => l.startsWith('MB'));
-
     // 3. Add main datasets based on view mode
     // Add confidence bands (for 'bands' or 'both' mode)
     if (viewMode === 'bands' || viewMode === 'both') {
@@ -163,19 +158,8 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             ? points.map(p => ({ x: p.x, y: convertWind(p.y) }))
             : points;
 
-        const bandGroups = [];
-        // Both SREF cores in the same ink: where they agree the bands stack darker
-        if (hasARW) bandGroups.push({ name: 'ARW', core: 'ARW', filter: 'ARW' });
-        if (hasNMB) bandGroups.push({ name: 'NMB', core: 'NMB', filter: 'NMB' });
-        if (!hasARW && !hasNMB) {
-            // Single-family ensemble (REFS): one band set over all members
-            bandGroups.push({ name: 'ENS', core: 'Mean', filter: null });
-        }
-
-        for (const group of bandGroups) {
-            const bands = getPercentileBands(data, group.filter);
-            if (!bands) continue;
-
+        const bands = getPercentileBands(data);
+        if (bands) {
             // Outer band: P90 filling down to a hidden P10 boundary
             // Inner band: P75 filling down to a hidden P25 boundary (darker)
             const layers = [
@@ -184,7 +168,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             ];
             for (const layer of layers) {
                 datasets.push({
-                    label: `${group.name} ${layer.loName}`,
+                    label: layer.loName,
                     data: convertPoints(layer.lo),
                     borderColor: 'transparent',
                     borderWidth: 0,
@@ -195,10 +179,10 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
                     fill: false,
                     order: layer.order,
                     _band: true,
-                    _core: group.core
+                    _core: 'Mean'
                 });
                 datasets.push({
-                    label: `${group.name} ${layer.hiName}`,
+                    label: layer.hiName,
                     data: convertPoints(layer.hi),
                     borderColor: 'transparent',
                     borderWidth: 0,
@@ -211,7 +195,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
                     fill: { target: datasets.length - 1 },
                     order: layer.order,
                     _band: true,
-                    _core: group.core
+                    _core: 'Mean'
                 });
             }
         }
@@ -248,35 +232,33 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             if (points.length === 0) continue;
 
             const isMean = label === 'Mean';
-            const core = isMean ? 'Mean'
-                : label.startsWith('AR') ? 'ARW'
-                    : label.startsWith('MB') ? 'NMB'
-                        : 'MEM';  // REFS members (M01..M05)
+            const isRRFS = label === 'RRFS';
 
             const chartPoints = isWind
                 ? points.map(p => ({ x: p.x, y: convertWind(p.y) }))
                 : points;
 
-            // Ink throughout: mean heavy, RRFS (deterministic) dashed,
-            // members faint (NMB dashed so the two SREF cores stay apart)
-            const isRRFS = label === 'RRFS';
+            // Ink throughout: the best estimate heavy, RRFS (deterministic) dashed,
+            // members faint
             datasets.push({
                 label,
                 data: chartPoints,
                 borderColor: paint.stroke(isMean || isRRFS ? 1 : ALPHA.member),
                 _colorAt: y => paint.at(y),
                 borderWidth: isMean ? responsive.meanLineWidth : isRRFS ? 1.75 : responsive.memberLineWidth,
-                borderDash: isRRFS ? [6, 4] : core === 'NMB' ? [4, 3] : [],
+                borderDash: isRRFS ? [6, 4] : [],
                 pointRadius: 0,
                 pointHitRadius: 20,
                 pointHoverRadius: 0,
                 tension: 0.3,
                 fill: false,
                 order: isMean ? 0 : 1,
-                _core: core
+                _core: isMean ? 'Mean' : isRRFS ? 'RRFS' : 'MEM'
             });
         }
     }
+
+    for (const ds of datasets) if (hide.includes(kindOf(ds))) ds.hidden = true;
 
     // Destroy existing chart if present
     if (chartInstances[param]) {
@@ -290,14 +272,18 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
     }
 
     const touch = isTouchDevice();
+    // The now line only within the run: outside it, it would stretch the axis to today
+    const [runStart, runEnd] = dataRange({ data: { datasets } });
+    const inRun = Date.now() >= runStart && Date.now() <= runEnd;
     const chart = chartInstances[param] = new Chart(canvas.getContext('2d'), {
         type: 'line',
         data: { datasets },
-        plugins: [crosshairPlugin],
+        plugins: [crosshairPlugin, runLabelPlugin],
         options: {
             responsive: true,
             maintainAspectRatio: false,
-            animation: { duration: 300 },
+            animation: { duration: matchMedia_('(prefers-reduced-motion: reduce)') ? 0 : 300 },
+            layout: { padding: { right: 8 } },
             // Nearest in time, not by array index: REFS mixes hourly RRFS
             // with 3-hourly ensemble series
             interaction: { mode: 'nearest', axis: 'x', intersect: false },
@@ -307,7 +293,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             plugins: {
                 legend: { display: false },
                 annotation: {
-                    annotations: {
+                    annotations: !inRun ? {} : {
                         nowLine: {
                             type: 'line',
                             xMin: Date.now(),
@@ -336,23 +322,24 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             scales: {
                 x: {
                     type: 'time',
-                    time: {
-                        unit: 'hour',
-                        stepSize: responsive.stepSize,
-                        displayFormats: { hour: 'EEE ha' }
-                    },
-                    grid: { display: false },
+                    time: { unit: 'hour' },
+                    // Round hours in the place's zone; a midnight is the new day's name, on a line
+                    afterBuildTicks: axis => { axis.ticks = zoneTicks(axis); },
+                    grid: { color: c => (c.tick?.midnight ? theme.dayColor : 'transparent'), drawTicks: false },
                     border: { display: false },
                     ticks: {
                         color: theme.tickColor,
                         padding: 8,
                         maxRotation: 0,
-                        font: { size: responsive.tickFontSize },
-                        callback: value => fmtTime(value)
+                        autoSkip: false,
+                        font: c => ({ size: responsive.tickFontSize, weight: c.tick?.midnight ? '800' : '500' }),
+                        callback: (value, i, ticks) => (ticks[i]?.midnight ? dayOf(value) : hourOf(value))
                     }
                 },
                 y: {
                     beginAtZero: info.type !== 'temp',
+                    // a trace should look like one
+                    suggestedMax: { precip: 0.1, snow: 1 }[info.type],
                     grid: { color: theme.gridColor, drawTicks: false },
                     border: { display: false },
                     ticks: {
@@ -376,15 +363,22 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
     chart.$theme = theme;
     chart.$paint = paint;
 
-    // A mouse that went from the chart into the readout (for its map link)
-    // resets it on leaving, unless it heads back to the chart
-    const readout = document.getElementById(`readout-${param}`);
-    if (readout) readout.onmouseleave = (e) => {
-        if (e.relatedTarget === canvas || chart.$scrubX == null) return;
-        chart.$scrubX = null;
-        renderReadout(chart);
-        chart.draw();
+    canvas.onkeydown = e => {
+        const by = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+        if (e.key === 'Escape') return scrubAll(null);
+        if (!by) return;
+        e.preventDefault();
+        scrubAll(clampTo((chart.$scrubX ?? restX(chart)) + by * 2 * STEP, dataRange(chart)));
     };
+    // The readout keeps the hour while the mouse or the keyboard is on its way to its map link
+    canvas.onblur = e => { if (!e.relatedTarget?.closest?.('.chart-readout')) scrubAll(null); };
+    const readout = document.getElementById(`readout-${param}`), card = document.getElementById(`card-${param}`);
+    if (readout) {
+        // a press leaves the focus on the canvas: its blur would rebuild the link under the pointer, losing the click
+        readout.onmousedown = e => e.preventDefault();
+        readout.addEventListener('focusout', leaveReadout);   // (no onfocusout in browsers; the same function is added once)
+    }
+    if (card) card.onmouseleave = () => scrubAll(null);
 
     // Lifting the finger returns the readout to "now" after a short hold
     canvas.ontouchstart = () => clearTimeout(chart.$hold);
@@ -392,9 +386,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
         clearTimeout(chart.$hold);
         chart.$hold = setTimeout(() => {
             if (!chart.canvas) return;   // destroyed meanwhile (station/model switch)
-            chart.$scrubX = null;
-            renderReadout(chart);
-            chart.draw();
+            scrubAll(null);
         }, HOLD_MS);
     };
     chart.draw();
@@ -402,27 +394,30 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
 }
 
 // ============ Scrub readout ============
-// Times read in the station's zone: the overview's place zone (?tz=) for the station it came with,
-// Hawaii for Hawaii's PH stations, else Eastern
-const URL_TZ = (() => {
-    const q = typeof location === 'undefined' ? null : new URLSearchParams(location.search);
-    const z = q?.get('tz');
-    try {
-        return z && /^[A-Za-z_]+\/[A-Za-z_\/+-]{1,40}$/.test(z)
-            ? (new Intl.DateTimeFormat('en-US', { timeZone: z }), { zone: z, station: (q.get('station') || '').toUpperCase() }) : null;
-    } catch { return null; }
-})();
+// Times read in the place's zone, set once it is known (app.js)
 export let zone = 'America/New_York';
-export function setStationZone(station) {
-    zone = URL_TZ && URL_TZ.station === (station || '').toUpperCase() ? URL_TZ.zone
-        : /^PH/i.test(station || '') ? 'Pacific/Honolulu' : 'America/New_York';
-    return zone;
+export function setZone(tz) {
+    try {
+        new Intl.DateTimeFormat('en-US', { timeZone: tz });
+        zone = tz;
+    } catch { /* keep the last one */ }
 }
-// The URL's zone, for share links of the station it came with
-export const urlZone = station => (URL_TZ && URL_TZ.station === (station || '').toUpperCase() ? URL_TZ.zone : null);
-const fmtTime = x => new Date(x).toLocaleString('en-US', {
-    weekday: 'short', hour: 'numeric', timeZone: zone
-});
+const dayOf = x => new Date(x).toLocaleDateString('en-US', { weekday: 'short', timeZone: zone });
+const hourOf = x => new Date(x).toLocaleTimeString('en-US', { hour: 'numeric', timeZone: zone }).replace(' ', '');
+const hour24 = x => Number(new Date(x).toLocaleTimeString('en-US', { hour: '2-digit', hourCycle: 'h23', timeZone: zone }));
+
+/** Ticks on the zone's round hours, as many as the axis has room for */
+function zoneTicks(axis) {
+    const H = 3600000, hours = (axis.max - axis.min) / H;
+    const step = [3, 6, 12, 24].find(s => hours / s * 46 < axis.width) ?? 24;
+    const out = [];
+    for (let t = Math.ceil(axis.min / H) * H; t <= axis.max; t += H) {
+        const h = hour24(t);
+        if (h % step === 0) out.push({ value: t, midnight: h === 0 });
+    }
+    return out;
+}
+const matchMedia_ = q => window.matchMedia(q).matches;
 
 const STEP = 30 * 60000;  // scrub resolution
 const snap = x => Math.round(x / STEP) * STEP;
@@ -443,7 +438,7 @@ function valuesAt(chart, x) {
     const members = [], band = [];
     chart.data.datasets.forEach((ds, i) => {
         if (!chart.isDatasetVisible(i)) return;
-        if (ds._band && !/P(10|90)$/.test(ds.label)) return;
+        if (ds._band && !/^P(10|90)$/.test(ds.label)) return;
         const p = valueAt(chart, i, x);
         if (!p) return;
         if (ds._overlay) out.overlays.push({ label: ds.label.replace(' Mean', ''), color: ds._colorAt(p.y), p });
@@ -452,9 +447,9 @@ function valuesAt(chart, x) {
         else if (ds._band) band.push(p.y);
         else members.push(p.y);
     });
-    // Member min/max when lines are shown, else the outer P10-P90 band
-    const range = members.length ? members : band;
-    if (range.length) Object.assign(out, { lo: Math.min(...range), hi: Math.max(...range), bands: !members.length });
+    // The learned range when it is drawn, else what the runs span
+    const range = band.length ? band : members;
+    if (range.length) Object.assign(out, { lo: Math.min(...range), hi: Math.max(...range), bands: band.length > 0 });
     return out;
 }
 
@@ -474,6 +469,10 @@ const MAP_LAYER = { 'Total-SNO': 'snow', '3hrly-SNO': 'snow', 'Total-QPF': 'prec
     '3hrly-TMP': 'temp', '3h-10mWND': 'wind' };
 const HOLD_MS = 3000;   // readout stays on the scrubbed time after a touch, so its map link can be tapped
 
+// The place on the map, once known (app.js)
+let mapAt = '';
+export function setMapPlace(lat, lon) { mapAt = Number.isFinite(lat) && Number.isFinite(lon) ? `#7.5/${lat.toFixed(4)}/${lon.toFixed(4)}` : ''; }
+
 const fmtReadoutTime = x => new Date(x).toLocaleString('en-US', {
     weekday: 'short', hour: 'numeric', minute: '2-digit', timeZone: zone
 });
@@ -486,23 +485,67 @@ function renderReadout(chart) {
     const v = valuesAt(chart, x);
     const f = y => formatValue(chart.$type, y);
     const hours = Math.round((x - Date.now()) / STEP) / 2;
-    const when = !live ? 'Now' : hours === 0 ? 'now' : hours > 0 ? `+${hours}h` : `\u2212${-hours}h`;
+    const [from, to] = dataRange(chart);
+    const when = !live ? (Date.now() > to ? 'End of run' : Date.now() < from ? 'Start of run' : 'Now') : hours === 0 ? 'now' : hours > 0 ? `+${hours}h` : `\u2212${-hours}h`;
 
     const item = (label, value, color) => `<div class="ro-item">
         <span class="ro-label">${color ? `<i style="background:${color}"></i>` : ''}${label}</span>
         <span class="ro-value">${value}</span></div>`;
     const items = [];
-    if (v.mean) items.push(item('Mean', f(v.mean.y)));
-    if (v.lo !== null) items.push(item(v.bands ? 'P10\u2013P90' : 'Range', `${f(v.lo)}\u2013${f(v.hi)}`));
+    if (v.mean) items.push(item(chart.$param === '3hrly-SNO' ? 'Average' : 'Best estimate', f(v.mean.y)));
+    if (v.lo !== null) items.push(item(v.bands ? 'Range' : 'Members', `${f(v.lo)}\u2013${f(v.hi)}`));
     if (v.rrfs) items.push(item('RRFS', f(v.rrfs.y)));
     for (const o of v.overlays) items.push(item(o.label, f(o.p.y), o.color));
 
     el.classList.toggle('live', live);
     const layer = MAP_LAYER[chart.$param] || 'radar';
-    el.innerHTML = `<div class="ro-time"><span class="ro-when">${when}</span><span class="ro-at">${fmtReadoutTime(x)}</span></div>
+    const html = `<div class="ro-time"><span class="ro-when">${when}</span><span class="ro-at">${fmtReadoutTime(x)}</span></div>
         <div class="ro-items">${items.join('')}</div>
-        <a class="ro-map" href="/radar?layer=${layer}&t=${Math.round(x / 1000)}" title="Open the map at this time">Map<span class="caret" data-dir="right"></span></a>`;
+        <a class="ro-map" href="/radar?layer=${layer}&t=${Math.round(x / 1000)}${zone ? `&tz=${encodeURIComponent(zone)}` : ''}${mapAt}" title="Open the map at this time">Map<span class="caret" data-dir="right"></span></a>`;
+    // drawn on every frame of an animation: the same link stays, or a click on it would be lost
+    if (html !== chart.$readout) el.innerHTML = chart.$readout = html;
 }
+
+/** Every chart follows the one being scrubbed: the same hour on all of them; null is back to now */
+function scrubAll(x) {
+    for (const chart of Object.values(chartInstances)) {
+        if (chart.$scrubX === x || !chart.canvas) continue;
+        chart.$scrubX = x == null ? null : clampTo(x, dataRange(chart));
+        renderReadout(chart);
+        chart.draw();
+    }
+}
+
+/** Focus left a map link: back to now, unless it went to a chart (read once settled: the link keeps it when only the window lost it) */
+const leaveReadout = () => setTimeout(() => { if (!document.activeElement?.closest('.chart-readout, canvas')) scrubAll(null); });
+
+/** Each previous run named where its line ends */
+const runLabelPlugin = {
+    id: 'runLabels',
+    afterDatasetsDraw(chart) {
+        const { ctx, chartArea: area } = chart, taken = [];
+        chart.data.datasets.forEach((ds, i) => {
+            if (!ds._overlay || !chart.isDatasetVisible(i)) return;
+            const p = chart.getDatasetMeta(i).data.at(-1);
+            if (!p) return;
+            const text = ds.label.replace(' Mean', '');
+            ctx.save();
+            ctx.font = `700 12px ${Chart.defaults.font.family}`;
+            const x = Math.min(p.x + 6, area.right - 26);
+            let y = Math.min(area.bottom - 8, Math.max(area.top + 8, p.y));
+            while (taken.some(q => Math.abs(q.x - x) < 28 && Math.abs(q.y - y) < 13)) y -= 13;
+            taken.push({ x, y });
+            ctx.textBaseline = 'middle';
+            ctx.lineWidth = 4;
+            ctx.lineJoin = 'round';
+            ctx.strokeStyle = chart.$theme?.surface ?? 'transparent';
+            ctx.strokeText(text, x, y);
+            ctx.fillStyle = chart.$theme?.meanLineColor;
+            ctx.fillText(text, x, y);
+            ctx.restore();
+        });
+    },
+};
 
 /** Pointer-driven scrub on a 30-min grid, with a vertical crosshair and a
  *  ring on each tracked line */
@@ -512,14 +555,13 @@ const crosshairPlugin = {
         const e = args.event;
         let x = chart.$scrubX;
         // Chart.js reports touchstart/touchmove as mousedown/mousemove
-        // Leaving for the readout (to click its map link) keeps the scrubbed time
-        if (e.type === 'mouseout') x = e.native?.relatedTarget?.closest?.('.chart-readout') ? x : null;
+        // Leaving for the readout (to click its map link), over the gap between, keeps the scrubbed time
+        if (e.type === 'mouseout') x = e.native?.relatedTarget?.closest?.('.chart-card') ? x : null;
         else if (e.type === 'mousemove' || e.type === 'mousedown') {
             x = clampTo(snap(chart.scales.x.getValueForPixel(e.x)), dataRange(chart));
         } else return;
         if (x === chart.$scrubX) return;
-        chart.$scrubX = x;
-        renderReadout(chart);
+        scrubAll(x);
         args.changed = true;
     },
     afterDatasetsDraw(chart) {
@@ -556,17 +598,20 @@ const crosshairPlugin = {
     }
 };
 
+/** What a dataset is: 'Mean', its range ('Band'), 'MEM', 'RRFS'; undefined for previous runs */
+const kindOf = ds => (ds._band ? 'Band' : ds._core);
+
 /**
- * Toggle visibility of ensemble core (ARW, NMB, or Mean)
+ * Toggle visibility of a kind of line
  * @param {string} param - Parameter name
- * @param {string} core - Core to toggle ('ARW', 'NMB', or 'Mean')
+ * @param {string} core - 'MEM', 'RRFS', 'Mean' or 'Band' (its range)
  */
 export function toggleCore(param, core) {
     const chart = chartInstances[param];
     if (!chart) return;
 
     chart.data.datasets.forEach((ds, i) => {
-        if (ds._core === core) {
+        if (kindOf(ds) === core) {
             const isVisible = chart.isDatasetVisible(i);
             chart.setDatasetVisibility(i, !isVisible);
         }

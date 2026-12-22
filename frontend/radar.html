@@ -31,6 +31,7 @@
     <link rel="stylesheet" href="/vendor/maplibre-gl.css">
     <script defer src="/vendor/maplibre-gl.js"></script>
 
+    <link rel="stylesheet" href="/css/shared.css?v=__V__">
     <link rel="stylesheet" href="/css/radar.css?v=__V__">
 
     <link rel="preload" href="/fonts/anybody-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -60,12 +61,17 @@
     <div id="map"></div>
 
     <header class="radar-header">
-        <a href="/" class="nav-link back-link"><span class="caret" data-dir="left"></span>Weather</a>
-        <a href="/plumes" class="nav-link plumes-link">Plumes</a>
-        <div class="radar-title">Radar</div>
+        <nav class="wx-tabs" aria-label="Pages">
+            <a href="/" data-page="weather"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.4"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.5 1.5M17.1 17.1l1.5 1.5M5.4 18.6l1.5-1.5M17.1 6.9l1.5-1.5"/></svg>Weather</a>
+            <a href="/plumes" data-page="plumes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15c6 0 8-1.5 18-10M3 15c7 0 10-1 18-3.5M3 15c7 0 10 .5 18 3.5"/></svg>Plumes</a>
+            <a href="/radar" data-page="radar" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 12l6.3-6.3M12 7.2a4.8 4.8 0 1 0 4.8 4.8"/></svg>Radar</a>
+        </nav>
+        <h1 class="radar-title">Radar</h1>
         <div class="radar-updated" id="radarUpdated"></div>
         <button id="themeBtn" class="nav-link theme-btn" aria-label="Switch theme"></button>
     </header>
+
+    <p class="map-note" id="mapNote" role="status" hidden></p>
 
     <!-- Colors mirror the TWC table (extractor RAIN_HEX/SNOW_HEX, which paints MRMS and the model
          radar; LibreWXR fallback TILE_STYLE 4/1_1): 5 dBZ bands, 5-80, rain clear below 10.
@@ -98,7 +104,7 @@
                     <span style="left: 6.67%">.03</span><span style="left: 20%">.1</span><span style="left: 33.33%">.3</span><span style="left: 46.67%">1</span>
                 </div>
             </div>
-            <div class="legend-caption legend-precip">Inches per hour (approx.)</div>
+            <div class="legend-caption legend-precip">in/hr</div>
             <!-- Filled from the extractor's palette (radar.js renderFieldLegend) -->
             <div class="legend-grid legend-field">
                 <span id="fieldUnit"></span><i class="legend-bar" id="fieldBar"></i>
@@ -106,8 +112,7 @@
                 <div class="legend-axis" id="fieldAxis"></div>
             </div>
             <div class="legend-caption legend-field" id="fieldCaption"></div>
-            <div class="legend-caption legend-sat">Satellite: brighter = thicker, colder cloud tops</div>
-            <div class="legend-caption legend-model">Simulated by the RRFS 3 km model</div>
+            <div class="legend-caption legend-model">RRFS model</div>
         </div>
     </details>
 

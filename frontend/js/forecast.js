@@ -3,8 +3,8 @@
  * (frontend/forecast.test.cjs): hourly rows from the /api/forecast series,
  * sky conditions, daily summaries and the next-precipitation sentence.
  *
- * The series is one deterministic model run (RRFS), so wording states what
- * the model shows rather than a probability.
+ * The hourly series is one line (the best estimate), so its wording states what
+ * it shows; chances come from the days (NBM) and the odds (the whole ensemble).
  */
 
 import * as Z from './zone.js?v=__V__';
@@ -158,12 +158,126 @@ export function outlook(days, todayKey, name, wetSoon = false) {
     const ahead = days.filter(d => d.key !== todayKey);
     if (!ahead.length) return '';
     const top = ahead.reduce((a, d) => ((d.pop ?? 0) > (a.pop ?? 0) ? d : a));
-    const pop = top.pop ?? 0, kind = top.snow >= 0.1 ? 'snow' : 'rain';
+    const pop = top.pop ?? 0, kind = (top.snowy ?? top.snow >= 0.1) ? 'snow' : 'rain';
     if (pop >= 60) return `${kind === 'snow' ? 'Snow' : 'Rain'} likely ${name(top)} (${pop}%)`;
     if (pop >= 30) return `Chance of ${kind} ${name(top)}, ${pop}%`;
     if (pop >= 20) return `Slight chance of ${kind} ${name(top)}, ${pop}%`;
     if (ahead.length < 3) return '';
     return `${wetSoon ? 'Dry after that' : 'No rain expected'} through ${name(ahead[ahead.length - 1])}`;
+}
+
+/** Linear value of a series' key ([{x, y, ...}]) at time t; null outside it */
+export function interp(series, t, key = 'y') {
+    const k = series.findIndex(p => p.x >= t);
+    if (k < 0 || series[k][key] == null) return null;
+    if (series[k].x === t || k === 0) return series[k].x === t ? series[k][key] : null;
+    const a = series[k - 1], b = series[k];
+    if (a[key] == null) return null;
+    return a[key] + (b[key] - a[key]) * (t - a.x) / (b.x - a.x);
+}
+
+/** An older run's total counted from `run`'s cycle, as that run's own is; null when it does not reach it */
+export function rebase(older, run) {
+    // (the first point is 3 hours in, and already holds what fell in them)
+    const [first] = run, at = first && interp(older, first.x - 3 * 3600000);
+    return at == null ? null : older.filter(p => p.x >= first.x).map(p => ({ ...p, y: p.y - at }));
+}
+
+/** How far `run` is from an older one at the last time both have, still ahead of `now`: {diff, x} or null */
+export function totalChange(run, older, now) {
+    const like = older && rebase(older, run);
+    const last = like && run.filter(p => p.x >= now && interp(like, p.x) != null).at(-1);
+    return last ? { diff: last.y - interp(like, last.x), x: last.x } : null;
+}
+
+/** Index of the first hour a rising chance reads what it ends at, in whole percent: "60% by then" is true then */
+export const settled = by => by.findIndex(c => Math.round(c * 100) >= Math.round(by[by.length - 1] * 100));
+
+/**
+ * The amount worth naming from the odds: {kind, amount (in), chance (0-1), by (ms)}, or null when
+ * nothing much is likely. The largest amount with an even chance or better, else the smallest with
+ * one in five; snow before rain, and rain only from a quarter inch.
+ */
+export function oddsPick(odds) {
+    for (const [kind, least] of [['snow', 1], ['rain', 0.25]]) {
+        const rows = Object.entries(odds?.[kind]?.chance || {}).map(([a, by]) => ({ amount: Number(a), by, chance: by[by.length - 1] }))
+            .filter(r => r.amount >= least).sort((a, b) => a.amount - b.amount);
+        const even = rows.filter(r => r.chance >= 0.5);
+        const top = even.length ? even[even.length - 1] : rows.find(r => r.chance >= 0.2);
+        if (top) return { kind, amount: top.amount, chance: top.chance, by: odds.times[settled(top.by)] * 1000 };
+    }
+    return null;
+}
+
+const SEEN_EVERY = 3 * 3600000, SEEN_MAX = 48 * 3600000;
+
+/** The forecasts seen at a place, with today's added: [{at, days: {date: {hi, lo, qpf, snow, snowy}}}], one per 3 hours, 2 days back */
+export function rememberDays(seen, days, now) {
+    const kept = seen.filter(s => s.at <= now && now - s.at < SEEN_MAX);
+    if (kept.some(s => now - s.at < SEEN_EVERY)) return kept;
+    return [...kept, { at: now, days: Object.fromEntries(days.map(({ key, hi, lo, qpf, snow, snowy }) => [key, { hi, lo, qpf, snow, snowy }])) }];
+}
+
+/**
+ * What matters most of what changed since the forecast last seen (3 hours ago or more), in the days after
+ * today: {what: 'snow' | 'rain' | 'hi' | 'lo', key, from, to, since (ms)}, or null when nothing much did
+ */
+export function whatChanged(seen, days, todayKey, now) {
+    const old = seen.filter(s => now - s.at >= SEEN_EVERY && now - s.at < SEEN_MAX).at(-1);
+    if (!old) return null;
+    let top = null;
+    // each change over what counts as one: an inch of snow, a quarter inch of rain, 6 degrees; amounts by a third too
+    const weigh = (what, d, from, to, least, share = 0) => {
+        if (from == null || to == null) return;
+        const by = Math.abs(to - from);
+        if (by < least || by < share * Math.max(from, to)) return;
+        if (by / least > (top?.weight ?? 0)) top = { what, key: d.key, from, to, since: old.at, weight: by / least };
+    };
+    for (const d of days) {
+        const was = old.days[d.key];
+        if (!was || d.key <= todayKey) continue;
+        weigh('snow', d, was.snow, d.snow, 1, 1 / 3);
+        if (!d.snowy && !was.snowy) weigh('rain', d, was.qpf, d.qpf, 0.25, 1 / 3);
+        weigh('hi', d, was.hi, d.hi, 6);
+        weigh('lo', d, was.lo, d.lo, 6);
+    }
+    if (top) delete top.weight;
+    return top;
+}
+
+/** "Thursday night": the part of the day holding ms, small hours counted with the evening before */
+export function dayPart(ms, weekday, hour) {
+    const h = hour(ms);
+    if (h < 5) return `${weekday(ms - 6 * 3600000)} night`;
+    return `${weekday(ms)} ${h < 12 ? 'morning' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night'}`;
+}
+
+/**
+ * Freezes, strong gusts, ice and rain turning to snow, those worth a mention: [{key, mph?, rows}]. days: nbmDays()
+ * with their keys and `before`, the high of the day before; every: the forecast's `everyday`. A freeze counts
+ * where the days around it thaw.
+ */
+export function likely(days, every, now) {
+    const out = [];
+    const nights = days.map(d => ({ key: d.key, chance: d.freeze / 100, warm: Math.max(d.hi ?? -99, d.before ?? -99) }))
+        .filter(n => n.chance >= 0.05 && n.warm >= 40).slice(0, 2);
+    if (nights.length) out.push({ key: 'freeze', rows: nights.map(({ key, chance }) => ({ key, chance })) });
+    for (const mph of [40, 50]) {
+        const rows = (every?.gusts || []).map(g => ({ start: g.start * 1000, end: (g.start + 86400) * 1000, chance: g.chance[mph] })).filter(g => g.chance >= 0.05 && g.end > now);
+        if (rows.length) out.push({ key: 'gust', mph, rows });
+    }
+    // NOAA's 6 h windows, neighbours joined; the likelier ones when there are any
+    const ice = (every?.ice || []).filter(w => w.end * 1000 > now), possible = ice.some(w => w.pct >= 20);
+    const spells = [];
+    for (const w of ice) {
+        if (possible && w.pct < 20) continue;
+        const last = spells[spells.length - 1];
+        if (last && last.end === w.start * 1000) last.end = w.end * 1000;
+        else spells.push({ start: w.start * 1000, end: w.end * 1000, possible });
+    }
+    if (spells.length) out.push({ key: 'ice', rows: spells.slice(0, 2) });
+    if (every?.to_snow * 1000 > now) out.push({ key: 'to_snow', rows: [{ at: every.to_snow * 1000 }] });
+    return out;
 }
 
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
@@ -214,7 +328,7 @@ export function monotonePath(pts) {
     return d;
 }
 
-// ============ Sun, moon, comfort, holidays ============
+// ============ Sun, moon, humidity, holidays ============
 
 const RAD = Math.PI / 180;
 
@@ -298,16 +412,6 @@ export function feelsLike(tf, dpf, mph) {
     return tf;
 }
 
-/** How the air feels from its dew point (°F) */
-export function comfort(dpf) {
-    if (dpf < 40) return 'Dry';
-    if (dpf < 55) return 'Comfortable';
-    if (dpf < 61) return 'A little humid';
-    if (dpf < 66) return 'Humid';
-    if (dpf < 71) return 'Muggy';
-    return 'Oppressive';
-}
-
 // Holidays with the hours people are out in the weather. Dates are local.
 const nthWeekday = (y, m, weekday, n) => {
     const d = new Date(y, m, 1);
@@ -384,9 +488,11 @@ export function moonPath(cx, cy, r, phase) {
 /**
  * Daily rows from the NBM `daily` list ({date 'YYYY-MM-DD', hi, lo,
  * pop_day, qpf, snow, ptype, cloud, ...}), shaped like dailyRows' output:
- * {key, t (local noon), hi, lo, pop, qpf, snow, gust, cond}. The condition
+ * {key, t (local noon), hi, lo, hiRange, loRange, pop, qpf, snow, snowy (the day's amount is mostly
+ * snow: a trace on a rainy day does not make it one), gust, cond}. The condition
  * shows precipitation only when it is both likely (30% or more) and
- * measurable; otherwise the day's mean cloud cover.
+ * measurable; otherwise the day's mean cloud cover. An amount not given stays
+ * null: it is not a dry day (whatChanged()).
  */
 export function nbmDays(daily) {
     return daily.map(d => {
@@ -396,7 +502,10 @@ export function nbmDays(daily) {
         const c = d.cloud ?? 50;
         const cond = wet ? (d.ptype === 'snow' ? { key: 'snow', label: 'Snow' } : { key: 'rain', label: d.ptype === 'ice' ? 'Freezing rain' : 'Rain' })
             : c < 25 ? { key: 'clear', label: 'Sunny' } : c < 60 ? { key: 'partly', label: 'Partly cloudy' } : { key: 'cloudy', label: 'Cloudy' };
-        return { key: dayKey(t), t, hi: d.hi, lo: d.lo, pop: d.pop_day, qpf: d.qpf ?? 0, snow: d.snow ?? 0, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
+        const snowy = (d.snow ?? 0) >= 0.1 && (d.ptype == null || d.ptype === 'snow');
+        return { key: dayKey(t), t, hi: d.hi, lo: d.lo, hiRange: d.hi_range ?? null, loRange: d.lo_range ?? null,
+            qpfRange: d.qpf_range ?? null, snowRange: d.snow_range ?? null,   // [low, high] inches, 8 in 10
+            pop: d.pop_day, qpf: d.qpf ?? null, snow: d.snow ?? null, snowy, freeze: d.freeze ?? null, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
     });
 }
 

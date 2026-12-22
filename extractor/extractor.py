@@ -1,24 +1,17 @@
 #!/usr/bin/env python3
 """
-RRFS/REFS point extractor service.
+Weather data service: ensemble plumes, forecasts, map fields and radar from NOAA's public buckets.
 
-NOAA publishes no per-member REFS files, so a station "plume" is built from
-two public products in the noaa-rrfs-ops-pds bucket:
+The ensemble (every REFS member at any address, its ranges and odds) is members.py; what turns
+members into ranges that hold as often as they say is calibrate.py.
 
-  1. Deterministic RRFS station soundings: one ~117MB tarball per cycle
-     (rrfs.tCCz.bufrsnd.tar.gz) holding a BUFR file per station. It is
-     streamed, never stored: the wanted station files are picked out of
-     the stream and decoded with NCEPLIBS-bufr's debufr into an hourly
-     surface series.
-  2. REFS ensemble products (ensprod/refs.tCCz.{mean,sprd}.fHH.{conus,hi}.grib2):
-     the needed fields are fetched by byte range using the .idx sidecars,
-     every 3 hours to 60h. Each field is decoded in memory with ecCodes at
-     the grid point nearest every known station, and only those point
-     values are kept (a few MB per cycle).
-
-    GET /plume?sid=744860&date=20260903&cycle=00
+    GET /plume?lat=&lon=&date=20260903&cycle=00   -> members, best line and ranges at a point
+        202 {"building": true} while that run is being fetched
+    GET /odds?lat=&lon=              -> chances of rain and snow amounts from now on
+    GET /track                       -> how often the 80% ranges held
     GET /status?date=20260903&cycle=00   -> what a build in progress is doing
-    GET /stations
+    GET /stations                    -> airport list ({id: {lat, lon}})
+    GET /forecast?lat=&lon=&tz=      -> observed now, hourly with ranges, daily, odds
     GET /health
     GET /mrms                        -> {"frames": [scan epochs]}, MRMS radar in RAM
     GET /mrms/<epoch>/<z>/<x>/<y>.png
@@ -26,26 +19,9 @@ two public products in the noaa-rrfs-ops-pds bucket:
     GET /mrms/<epoch>/flow.png?w=&s=&e=&n=[&step=][&mean=1]   -> motion (RGB), same bounds
     GET /mrms/palette.png
 
-Response:
-{
-  "sid": "744860", "rpid": "KJFK", "lat": 40.64, "lon": -73.78,
-  "date": "20260903", "cycle": "00", "complete": true,
-  "members": {
-    "rrfs": { "ftimes": [0, 3600, ...],       # seconds from cycle time
-              "t2ms": [...], "u10m": [...], "v10m": [...],
-              "tp01": [...], "snfl": [...], "snra": [...],
-              "wxts": [...], "wxtr": [...], "wxtz": [...], "wxtp": [...] }
-  },
-  "ens": { "hours": [3, 6, ...],              # forecast hour (3h steps)
-           "mean": { "tmp": [K], "wnd": [m/s],
-                     "qpf": [mm in the 3h bucket], "sno": [m in the 3h bucket] },
-           "sprd": { same keys } }            # or null if unavailable
-
 Environment:
-  RRFS_TAR_URL   tarball URL template  ({date}, {cycle})
-  REFS_GRIB_URL  ensprod URL template  ({date}, {cycle}, {prod}, {hh}, {dom})
-  REFS_HOT_SIDS  stations decoded together on any tarball pass (defaults)
-  CACHE_DIR      decoded per-station and per-cycle JSON (14 days)
+  CACHE_DIR             everything that can be fetched again
+  CALIBRATION_FILE      what the ranges have learned (keep it)
 """
 
 import bz2
@@ -59,10 +35,7 @@ import re
 import shutil
 import signal
 import struct
-import subprocess
 import sys
-import tarfile
-import tempfile
 import threading
 import time
 import urllib.request
@@ -70,7 +43,7 @@ import urllib.error
 import warnings
 import zlib
 from collections import namedtuple
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -80,56 +53,21 @@ import cv2
 import eccodes as ec
 import numpy as np
 
+import members
+from grib import (earth_winds, fetch_idx_fields, grid_ij, grid_params, grid_values, http_exists,
+                  http_get, sample)
+
 cv2.setNumThreads(1)                        # radar motion runs beside request threads; one core is ~0.3s a scan
 
 PORT = int(os.environ.get('PORT', '3002'))
-TAR_URL = os.environ.get(
-    'RRFS_TAR_URL',
-    'https://noaa-rrfs-ops-pds.s3.amazonaws.com/rrfs.{date}/{cycle}/rrfs.t{cycle}z.bufrsnd.tar.gz')
-GRIB_URL = os.environ.get(
-    'REFS_GRIB_URL',
-    'https://noaa-rrfs-ops-pds.s3.amazonaws.com/refs.{date}/{cycle}/ensprod/refs.t{cycle}z.{prod}.f{hh}.{dom}.grib2')
-# REFS ensprod domains: Hawaii stations read the .hi files, every other station the CONUS ones
-ENS_DOMS = ('conus', 'hi')
-# Stations pulled out of the tarball together, so the default airports cost
-# one stream per cycle instead of one each
-HOT_SIDS = [s for s in os.environ.get('REFS_HOT_SIDS', '744860,725030,725020').split(',') if s]
 CACHE_DIR = os.environ.get('CACHE_DIR', '/data/refs-cache')
-CACHE_MAX_AGE_DAYS = 14
-ENS_STORE_MAX_AGE_DAYS = 3    # all-station point stores (~7MB each); plumes outlive them
-PARTIAL_MAX_AGE_S = 600       # re-pull an incomplete cycle at most this often
-FETCH_TIMEOUT = 60
-USER_AGENT = 'SREF-Viewer-REFS/2.0 (Personal Weather Tool)'
-
-ENS_HOURS = list(range(3, 61, 3))
-ENS_PRODS = ('mean', 'sprd')
-# .idx (name, level) -> series key; accumulations take the 3h bucket ending at h
-ENS_FIELDS = {
-    ('TMP', '2 m above ground'): 'tmp',
-    ('WIND', '10 m above ground'): 'wnd',
-    ('APCP', 'surface'): 'qpf',
-    ('ASNOW', 'surface'): 'sno',
-}
-# GRIB2 (discipline, category, number) -> series key, for decoding
-ENS_PARAMS = {(0, 0, 0): 'tmp', (0, 2, 1): 'wnd', (0, 1, 8): 'qpf', (0, 1, 29): 'sno'}
-
-SURFACE_KEYS = ('t2ms', 'u10m', 'v10m', 'tp01', 'snfl', 'snra',
-                'wxts', 'wxtr', 'wxtz', 'wxtp')
-LINE_RE = re.compile(
-    r'^\d{6}\s+(FTIM|T2MS|U10M|V10M|TP01|SNFL|SNRA|WXTS|WXTR|WXTZ|WXTP|RPID|CLAT|CLON)\s+(\S+)',
-    re.M)
-
-# Bump when the extracted field set changes so stale disk cache is ignored
-CACHE_VERSION = 'v6'
-
-STATIONS_FILE = os.environ.get('STATIONS_FILE', '/data/refs-stations.json')
-GRID_INDEX_FILE = os.environ.get('GRID_INDEX_FILE', '/data/refs-grid-index.json')
-STATIONS_MAX_AGE_DAYS = 30
-
 os.makedirs(CACHE_DIR, exist_ok=True)
-# Raw tarball/grib retention from the first version: nothing prunes these now
-for _old in ('tar', 'grib'):
-    shutil.rmtree(os.path.join(CACHE_DIR, _old), ignore_errors=True)
+# What earlier versions kept here: tarballs, GRIB files, per-station JSON. Nothing reads them now
+for _old in os.listdir(CACHE_DIR):
+    if _old in ('tar', 'grib'):
+        shutil.rmtree(os.path.join(CACHE_DIR, _old), ignore_errors=True)
+    elif re.fullmatch(r'\d{8}_\d\d_(\d{6}|ens)_v\d+(_partial)?\.json', _old):
+        os.remove(os.path.join(CACHE_DIR, _old))
 
 # One writer at a time per cache file; concurrent requests for the same
 # cycle wait for the first instead of downloading twice
@@ -140,16 +78,6 @@ _locks = {}
 def file_lock(path):
     with _locks_guard:
         return _locks.setdefault(path, threading.Lock())
-
-
-# Per-cycle build progress for the UI: {'YYYYMMDDCC': {'soundings': str, 'ensemble': str, 'since': epoch}}
-progress = {}
-
-
-def set_progress(date, cycle, **parts):
-    key = f'{date}{cycle}'
-    entry = progress.setdefault(key, {'since': time.time()})
-    entry.update(parts)
 
 
 def write_json(path, obj):
@@ -169,457 +97,18 @@ def read_json(path, max_age=None):
         return None
 
 
-def http_get(url, headers=None, timeout=FETCH_TIMEOUT):
-    req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT, **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
-
-
-def http_exists(url):
-    """True/False from the server; None when it could not say (timeout, 5xx, network)."""
-    req = urllib.request.Request(url, method='HEAD', headers={'User-Agent': USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT):
-            return True
-    except urllib.error.HTTPError as err:
-        return False if err.code in (403, 404) else None
-    except (urllib.error.URLError, OSError):
-        return None
-
-
-# ============ Deterministic RRFS (BUFR soundings) ============
-
-def stream_tarball(date, cycle):
-    """Yield (sid, tar member stream) for every station file in the cycle tarball."""
-    req = urllib.request.Request(TAR_URL.format(date=date, cycle=cycle),
-                                 headers={'User-Agent': USER_AGENT})
-    with urllib.request.urlopen(req, timeout=600) as resp, \
-            tarfile.open(fileobj=resp, mode='r|gz') as tf:
-        for m in tf:
-            mm = re.fullmatch(r'bufr\.(\d{6})\.\d{10}', os.path.basename(m.name))
-            if m.isfile() and mm:
-                yield mm.group(1), tf.extractfile(m)
-
-
-def stream_station_bufrs(date, cycle, sids):
-    """Raw BUFR bytes for the wanted stations from one pass over the tarball."""
-    wanted = set(sids)
-    found = {}
-    for sid, stream in stream_tarball(date, cycle):
-        if sid in wanted:
-            found[sid] = stream.read()
-            if len(found) == len(wanted):
-                break
-    return found
-
-
-def decode_bufr(raw, header_only=False):
-    """Run debufr on raw BUFR bytes, return (header dict, series dict)."""
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'in.bufr')
-        out = os.path.join(tmp, 'out.txt')
-        with open(src, 'wb') as f:
-            f.write(raw)
-        # Truncated input (header_only) makes debufr exit non-zero after the
-        # messages it could read - the output written first is what we need
-        subprocess.run(['debufr', '-o', out, src], check=not header_only,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=120)
-        with open(out, 'r', errors='replace') as f:
-            text = f.read(65536) if header_only else f.read()
-
-    header = {}
-    ftimes = []
-    series = {k: [] for k in SURFACE_KEYS}
-    current = None  # values for the open FTIM block
-
-    def close_block():
-        if current is None:
-            return
-        for k in SURFACE_KEYS:
-            series[k].append(current.get(k))
-
-    for m in LINE_RE.finditer(text):
-        key, val = m.group(1).lower(), m.group(2)
-        if key in ('rpid', 'clat', 'clon'):
-            if key not in header:
-                header[key] = val if key == 'rpid' else float(val)
-            continue
-        if key == 'ftim':
-            close_block()
-            current = {}
-            ftimes.append(int(val))
-            continue
-        if current is not None and key in SURFACE_KEYS:
-            # Keep the first occurrence in each block (surface section
-            # mnemonics appear once per forecast time)
-            if key not in current:
-                current[key] = None if val == 'MISSING' else float(val)
-    close_block()
-
-    return header, {'ftimes': ftimes, **series}
-
-
-# ============ REFS ensemble (grib byte ranges, decoded in memory) ============
-
-def fetch_grib_fields(date, cycle, prod, h, dom='conus'):
-    """Wanted fields of one ensprod file as {key: message bytes}. None if not published."""
-    url = GRIB_URL.format(date=date, cycle=cycle, prod=prod, hh=f'{h:02d}', dom=dom)
-    try:
-        rows = [l.split(':') for l in http_get(url + '.idx').decode().splitlines()]
-    except urllib.error.HTTPError as err:
-        if err.code in (403, 404):
-            return None
-        raise
-    fields = {}
-    for i, r in enumerate(rows):
-        key = ENS_FIELDS.get((r[3], r[4]))
-        if not key:
-            continue
-        step = f'{h - 3}-{h} hour acc fcst' if key in ('qpf', 'sno') else f'{h} hour fcst'
-        if r[5] != step:
-            continue
-        start = int(r[1])
-        end = str(int(rows[i + 1][1]) - 1) if i + 1 < len(rows) else ''
-        fields[key] = http_get(url, headers={'Range': f'bytes={start}-{end}'}, timeout=120)
-    if len(fields) != len(ENS_FIELDS):
-        raise RuntimeError(f'{prod} f{h:02d}: found {len(fields)}/{len(ENS_FIELDS)} fields in index')
-    return fields
-
-
-def station_points():
-    """{sid: (lat, lon)} for every indexed station."""
-    idx = read_json(STATIONS_FILE) or {}
-    return {v['sid']: (v['lat'], v['lon']) for v in idx.get('stations', {}).values()
-            if v.get('lat') is not None and v.get('lon') is not None}
-
-
-OUTSIDE = -1  # station outside the grid domain
-
-
-def ens_dom(lat, lon):
-    w, s, e, n = HI_BBOX
-    return 'hi' if s <= lat <= n and w <= lon <= e else 'conus'
-
-
-def grid_index_file(dom):
-    return GRID_INDEX_FILE if dom == 'conus' else GRID_INDEX_FILE.replace('.json', f'-{dom}.json')
-
-
-def grid_indices(g, points, known):
-    """Nearest grid-point index for each station not already in `known`."""
-    missing = {s: ll for s, ll in points.items() if s not in known}
-    if not missing:
-        return known
-    lats = ec.codes_get_array(g, 'latitudes')
-    lons = ec.codes_get_array(g, 'longitudes')
-    lons = np.where(lons > 180, lons - 360, lons)
-    nx, ny = ec.codes_get(g, 'Nx'), ec.codes_get(g, 'Ny')
-    out = dict(known)
-    for sid, (lat, lon) in missing.items():
-        d = (lats - lat) ** 2 + ((lons - lon) * math.cos(math.radians(lat))) ** 2
-        i = int(d.argmin())
-        # A point off the domain snaps to the grid edge: reject it
-        edge = i % nx in (0, nx - 1) or i // nx in (0, ny - 1)
-        out[sid] = OUTSIDE if edge else i
-    return out
-
-
-def load_grid_index(g, dom='conus'):
-    """Cached station -> grid index map, discarded if the grid changed."""
-    cached = read_json(grid_index_file(dom)) or {}
-    if cached.get('points') == ec.codes_get(g, 'numberOfPoints'):
-        return cached.get('index', {})
-    return {}
-
-
-def ens_store_path(date, cycle):
-    return os.path.join(CACHE_DIR, f'{date}_{cycle}_ens_{CACHE_VERSION}.json')
-
-
-def update_ens_store(date, cycle, points):
-    """
-    Ensure the per-cycle point store holds every published (hour, product)
-    for every station in `points` (plus the whole station index). Returns
-    the store: { "HH:prod": { key: { sid: value } } }.
-    """
-    path = ens_store_path(date, cycle)
-    with file_lock(path):
-        store = read_json(path) or {}
-        allpoints = {**station_points(), **points}
-        doms = {s: ens_dom(*ll) for s, ll in allpoints.items()}
-        indexes = {d: (read_json(grid_index_file(d)) or {}).get('index', {}) for d in ENS_DOMS}
-        outside = {s for s, d in doms.items() if indexes[d].get(s) == OUTSIDE}
-        need = [(h, p, d) for h in ENS_HOURS for p in ENS_PRODS for d in ENS_DOMS
-                if any(s not in store.get(f'{h:02d}:{p}', {}).get('tmp', {})
-                       for s in points if s not in outside and doms[s] == d)]
-        if not need:
-            return store
-
-        gidxs, points_ns = {}, {}   # per domain
-
-        def decode(h, prod, dom, fields):
-            mine = {s: ll for s, ll in allpoints.items() if doms[s] == dom}
-            entry = {}
-            for key, raw in fields.items():
-                g = ec.codes_new_from_message(raw)
-                try:
-                    triplet = (ec.codes_get(g, 'discipline'), ec.codes_get(g, 'parameterCategory'),
-                               ec.codes_get(g, 'parameterNumber'))
-                    if ENS_PARAMS.get(triplet) != key:
-                        raise RuntimeError(f'{prod} f{h:02d} {key}: unexpected parameter {triplet}')
-                    if dom not in gidxs:
-                        gidxs[dom] = load_grid_index(g, dom)
-                        points_ns[dom] = ec.codes_get(g, 'numberOfPoints')
-                    gidx = gidxs[dom]
-                    if any(s not in gidx for s in mine):
-                        set_progress(date, cycle, ensemble='locating stations on the grid')
-                        gidx = gidxs[dom] = grid_indices(g, mine, gidx)
-                        write_json(grid_index_file(dom), {'generated': int(time.time()),
-                                                          'points': points_ns[dom], 'index': gidx})
-                    values = ec.codes_get_values(g)
-                    # 4 decimals keeps the per-cycle store small (K, m/s, mm, m)
-                    entry[key] = {s: round(float(values[gidx[s]]), 4)
-                                  for s in mine if gidx[s] != OUTSIDE}
-                finally:
-                    ec.codes_release(g)
-            return entry
-
-        # Decode each file as soon as it lands so decoding overlaps the
-        # downloads. One failed fetch must not discard the others: a
-        # failure is a hole that the next pass fills, like an unpublished hour
-        done = 0
-        set_progress(date, cycle, ensemble=f'fetching 0/{len(need)}')
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(fetch_grib_fields, date, cycle, p, h, d): (h, p, d) for h, p, d in need}
-            for fut in as_completed(futures):
-                h, prod, dom = futures[fut]
-                done += 1
-                set_progress(date, cycle, ensemble=f'fetching {done}/{len(need)}')
-                if fut.exception():
-                    print(f'[ENS] {date}{cycle} {prod} f{h:02d} {dom}: {fut.exception()}', flush=True)
-                    continue
-                fields = fut.result()
-                if fields is not None:
-                    # Domains share an entry: each fills in its own stations
-                    entry = store.setdefault(f'{h:02d}:{prod}', {})
-                    for key, vals in decode(h, prod, dom, fields).items():
-                        entry.setdefault(key, {}).update(vals)
-        set_progress(date, cycle, ensemble='done')
-        write_json(path, store)
-        return store
-
-
-def ens_from_store(store, sid):
-    """Series for one station up to the first unpublished hour. (ens, complete)"""
-    ens = {'hours': [], 'mean': {k: [] for k in ENS_PARAMS.values()},
-           'sprd': {k: [] for k in ENS_PARAMS.values()}}
-    for h in ENS_HOURS:
-        entries = [store.get(f'{h:02d}:{p}') for p in ENS_PRODS]
-        if any(e is None or sid not in e.get('tmp', {}) for e in entries):
-            break
-        ens['hours'].append(h)
-        for prod, e in zip(ENS_PRODS, entries):
-            for key in ENS_PARAMS.values():
-                ens[prod][key].append(e[key][sid])
-    return ens, len(ens['hours']) == len(ENS_HOURS)
-
-
-# ============ Plume assembly + cache ============
-
-def cache_path(sid, date, cycle, partial=False):
-    tag = f'{CACHE_VERSION}_partial' if partial else CACHE_VERSION
-    return os.path.join(CACHE_DIR, f'{date}_{cycle}_{sid}_{tag}.json')
-
-
-def prune_cache():
-    now = time.time()
-    try:
-        for name in os.listdir(CACHE_DIR):
-            p = os.path.join(CACHE_DIR, name)
-            days = ENS_STORE_MAX_AGE_DAYS if '_ens_' in name else CACHE_MAX_AGE_DAYS
-            if os.path.isfile(p) and now - os.path.getmtime(p) > days * 86400:
-                os.remove(p)
-    except OSError:
-        pass
-
-
-def cached_plume(sid, date, cycle):
-    return (read_json(cache_path(sid, date, cycle))
-            or read_json(cache_path(sid, date, cycle, partial=True), PARTIAL_MAX_AGE_S))
-
-
-def stale_plume(sid, date, cycle):
-    """An expired partial result: its sounding is still valid, only the ensemble ages."""
-    return read_json(cache_path(sid, date, cycle, partial=True))
-
-
-def build_plume(sid, date, cycle):
-    cached = cached_plume(sid, date, cycle)
-    if cached:
-        return cached, True
-
-    # The ensemble fetch only needs station coordinates, which the index
-    # already has for known stations: run it while the tarball streams
-    known = station_points()
-    prepoints = {s: known[s] for s in [sid] + HOT_SIDS if s in known}
-
-    def ens_early():
-        try:
-            update_ens_store(date, cycle, prepoints)
-        except Exception as err:  # noqa: BLE001 - retried below with exact coordinates
-            print(f'[ENS] {date}{cycle} early: {err}', flush=True)
-    ens_thread = threading.Thread(target=ens_early, daemon=True)
-    ens_thread.start()
-    try:
-        return _build_plume(sid, date, cycle, ens_thread)
-    finally:
-        # Join before clearing progress: a still-running ensemble thread
-        # would otherwise recreate the entry and leave the UI "busy" forever
-        ens_thread.join()
-        progress.pop(f'{date}{cycle}', None)
-
-
-def _build_plume(sid, date, cycle, ens_thread):
-    # Serialize the tarball pass per cycle so a warmer/user race streams it
-    # once (the ensemble store has its own lock). ponytail: two concurrent requests for different non-hot stations
-    # still stream it twice; merge wanted sets under the lock if that matters.
-    with file_lock(f'tar:{date}{cycle}'):
-        cached = cached_plume(sid, date, cycle)
-        if cached:
-            return cached, True
-
-        # One pass over the tarball serves the requested station and any hot
-        # station not yet decoded for this cycle. The sounding never changes
-        # once published, so an expired partial result is reused as-is.
-        decoded = {}
-        need = []
-        for s in [sid] + [x for x in HOT_SIDS if x != sid]:
-            if s != sid and cached_plume(s, date, cycle):
-                continue
-            stale = stale_plume(s, date, cycle)
-            if stale and stale['members'].get('rrfs'):
-                decoded[s] = ({'rpid': stale['rpid'], 'clat': stale['lat'], 'clon': stale['lon']},
-                              stale['members']['rrfs'])
-            else:
-                need.append(s)
-        if need:
-            set_progress(date, cycle, soundings='streaming')
-        raws = stream_station_bufrs(date, cycle, need) if need else {}
-        if sid not in raws and sid not in decoded:
-            raise FileNotFoundError(f'station {sid} not in {date}/{cycle}Z tarball')
-        set_progress(date, cycle, soundings='decoding')
-        for s, raw in raws.items():
-            decoded[s] = decode_bufr(raw)
-        set_progress(date, cycle, soundings='done')
-
-    points = {s: (h['clat'], h['clon']) for s, (h, _) in decoded.items()
-              if h.get('clat') is not None and h.get('clon') is not None}
-    ens_thread.join()
-    store = None
-    try:
-        store = update_ens_store(date, cycle, points)
-    except Exception as err:  # noqa: BLE001 - deterministic data is still useful
-        print(f'[ENS] {date}{cycle}: {err}', flush=True)
-
-    # A cycle whose ensemble products never appear stops being retried
-    # once it is old enough that they clearly are not coming
-    cycle_age_h = (time.time() - calendar.timegm(time.strptime(f'{date}{cycle}', '%Y%m%d%H'))) / 3600
-
-    results = {}
-    for s, (header, series) in decoded.items():
-        result = {'sid': s, 'rpid': header.get('rpid'), 'lat': header.get('clat'),
-                  'lon': header.get('clon'), 'date': date, 'cycle': cycle,
-                  'complete': False, 'members': {}, 'ens': None}
-        if series['ftimes']:
-            result['members']['rrfs'] = series
-        det_complete = len(series['ftimes']) >= 49
-        ens_complete = False
-        if store is not None and s in points:
-            result['ens'], ens_complete = ens_from_store(store, s)
-        # A transient ensemble failure (ens None) must still retry
-        result['complete'] = det_complete and (
-            ens_complete or (cycle_age_h > 12 and result['ens'] is not None))
-        write_json(cache_path(s, date, cycle, partial=not result['complete']), result)
-        results[s] = result
-    prune_cache()
-    return results[sid], False
-
-
-# ============ Station index ============
-# Maps report IDs (KJFK) to BUFR station numbers (plus lat/lon) by decoding
-# the header of every station file in the most recent tarball.
-
-stations_state = {'status': 'idle', 'attempted': 0}
-INDEX_RETRY_S = 3600  # a failed build re-streams the whole tarball: not more than hourly
-
-
-def find_available_cycle():
-    for day_offset in (0, 1):
-        date = time.strftime('%Y%m%d', time.gmtime(time.time() - day_offset * 86400))
-        for cycle in ('12', '06', '00', '18'):
-            if http_exists(TAR_URL.format(date=date, cycle=cycle)):
-                return date, cycle
-    return None, None
-
-
-def build_station_index():
-    try:
-        date, cycle = find_available_cycle()
-        if not date:
-            raise RuntimeError('No cycle available to index')
-        print(f'[STATIONS] Indexing from {date}/{cycle}Z', flush=True)
-
-        def one(item):
-            sid, raw = item
-            try:
-                header, _ = decode_bufr(raw, header_only=True)
-            except (subprocess.SubprocessError, OSError):
-                return None
-            if 'rpid' not in header:
-                return None
-            return {'sid': sid, 'rpid': header['rpid'],
-                    'lat': header.get('clat'), 'lon': header.get('clon')}
-
-        # Only the first 20KB of each file is needed for RPID/CLAT/CLON
-        heads = ((sid, stream.read(20480)) for sid, stream in stream_tarball(date, cycle))
-
-        index = {}
-        done = 0
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for info in pool.map(one, heads):
-                done += 1
-                if info:
-                    index[info['rpid'].upper()] = {
-                        'sid': info['sid'], 'lat': info['lat'], 'lon': info['lon']}
-                if done % 250 == 0:
-                    print(f'[STATIONS] {done} decoded', flush=True)
-
-        write_json(STATIONS_FILE, {'generated': int(time.time()), 'source': f'{date}/{cycle}Z',
-                                   'count': len(index), 'stations': index})
-        stations_state['status'] = 'ready'
-        print(f'[STATIONS] Index complete: {len(index)} stations', flush=True)
-    except Exception as err:  # noqa: BLE001
-        stations_state['status'] = f'error: {err}'
-        print(f'[STATIONS] Index build failed: {err}', flush=True)
-
-
-def maybe_start_index_build():
-    """Rebuild the index when missing or older than STATIONS_MAX_AGE_DAYS.
-    Called on every /health hit (the container healthcheck), so a long-running
-    container keeps it fresh."""
-    try:
-        age = time.time() - os.path.getmtime(STATIONS_FILE)
-        if age < STATIONS_MAX_AGE_DAYS * 86400:
-            stations_state['status'] = 'ready'
-            return
-    except OSError:
-        pass
-    with _locks_guard:
-        if stations_state['status'] == 'building' or time.time() - stations_state['attempted'] < INDEX_RETRY_S:
-            return
-        stations_state.update(status='building', attempted=time.time())
-    threading.Thread(target=build_station_index, daemon=True).start()
+# ============ Airports ============
+# Names for places: the plume page's station codes and link previews. stations.json ships with the
+# service (the RRFS station list of Dec 2026, those the grids reach); the copy in the data volume is
+# for the backend, which shares it.
+STATIONS_FILE = os.environ.get('STATIONS_FILE', '/data/refs-stations.json')
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stations.json')) as _f:
+    STATIONS = json.load(_f)
+
+
+def publish_stations():
+    if (read_json(STATIONS_FILE) or {}).get('stations') != STATIONS:
+        write_json(STATIONS_FILE, {'count': len(STATIONS), 'stations': STATIONS})
 
 
 # ============ Map fields (RRFS / RTMA 2D grids -> Web Mercator tiles) ============
@@ -645,6 +134,7 @@ RTMA_URL = os.environ.get(
 NBM_URL = os.environ.get(
     'NBM_URL',
     'https://noaa-nbm-grib2-pds.s3.amazonaws.com/blend.{date}/{cycle}/core/blend.t{cycle}z.core.f{fh}.co.grib2')
+NBM_QMD_URL = os.environ.get('NBM_QMD_URL', NBM_URL.replace('core', 'qmd'))
 # Hawaii: the same RRFS and NBM runs on their own 2.5 km Mercator grids, and the
 # hourly RTMA (no rapid update there). The map paints them where the CONUS grids end (hi_frame).
 FIELD_URL_HI = os.environ.get(
@@ -690,13 +180,24 @@ def nbm_step(msg, fh):
     descriptor that follows the step), 6 h amounts, the rest instantaneous."""
     if msg in ('TMAX', 'TMIN'):
         return f'{fh - 12}-{fh} hour {msg[1:].lower()} fcst'
+    if msg in ('TMAXSD', 'TMINSD'):
+        return f'{fh - 12}-{fh} hour {msg[1:4].lower()} fcst:ens std dev'
     if msg == 'POP12':
         return f'{fh - 12}-{fh} hour acc fcst:prob >0.254'
-    if msg == 'POP06':
+    if msg in ('POP06', 'ICE'):
         return f'{fh - 6}-{fh} hour acc fcst:prob >0.254'
     if msg in ('APCP', 'ASNOW', 'FICEAC'):
         return f'{fh - 6}-{fh} hour acc fcst'
     return f'{fh} hour fcst'
+
+
+def quantile_step(msg, fh):
+    """The .idx step of NBM's 24 h rain percentiles, P10 to P90: whole days are written in days."""
+    if msg == 'APCP':
+        return nbm_step(msg, fh)
+    return (f'{fh // 24 - 1}-{fh // 24} day' if fh % 24 == 0 else f'{fh - 24}-{fh} hour') + f' acc fcst:{msg[1:]}% level'
+
+
 # source -> URL template, GRIB level per message name, idx step for a message
 # and hour, and the .idx name where a message is not named after it
 SOURCES = {
@@ -713,9 +214,14 @@ SOURCES = {
     'nbm': {'url': NBM_URL,
             'levels': {'TMAX': '2 m above ground', 'TMIN': '2 m above ground', 'POP12': 'surface',
                        'APCP': 'surface', 'ASNOW': 'surface', 'FICEAC': 'surface', 'TCDC': 'surface',
-                       'WIND': '10 m above ground', 'GUST': '10 m above ground'},
-            'names': {'POP12': 'APCP'},
+                       'WIND': '10 m above ground', 'GUST': '10 m above ground',
+                       'TMAXSD': '2 m above ground', 'TMINSD': '2 m above ground', 'ICE': 'surface'},
+            'names': {'POP12': 'APCP', 'TMAXSD': 'TMAX', 'TMINSD': 'TMIN', 'ICE': 'FICEAC'},
             'step': nbm_step},
+    # NBM's rain percentiles, out 6 h after the rest of a run, with that run's own 6-hourly amounts
+    'nbmq': {'url': NBM_URL, 'urls': dict.fromkeys(('P10', 'P50', 'P90'), NBM_QMD_URL),
+             'levels': dict.fromkeys(('APCP', 'P10', 'P50', 'P90'), 'surface'),
+             'names': dict.fromkeys(('P10', 'P50', 'P90'), 'APCP'), 'step': quantile_step},
     # The same NBM runs' hourly guidance for the first hours of the hourly forecast
     'nbmh': {'url': NBM_URL,
              'levels': {'TMP': '2 m above ground', 'DPT': '2 m above ground', 'TCDC': 'surface',
@@ -724,7 +230,7 @@ SOURCES = {
 }
 # Hawaii sources: no underscore in the name, since purge_fields reads a cache dir's source as its leading letters
 SOURCES.update({'rrfshi': {**SOURCES['rrfs'], 'url': FIELD_URL_HI},
-                'nbmhi': {**SOURCES['nbm'], 'url': NBM_URL_HI, 'names': {'POP12': 'APCP', 'POP06': 'APCP'},
+                'nbmhi': {**SOURCES['nbm'], 'url': NBM_URL_HI, 'names': {**SOURCES['nbm']['names'], 'POP06': 'APCP'},
                           'levels': {**SOURCES['nbm']['levels'], 'TMP': '2 m above ground', 'POP06': 'surface'}},
                 'nbmhhi': {**SOURCES['nbmh'], 'url': NBM_URL_HI}, 'rtmahi': {**SOURCES['rtma'], 'url': RTMA_URL_HI}})
 K_TO_F = lambda k: (k - 273.15) * 9 / 5 + 32
@@ -819,87 +325,6 @@ def field_palette(spec):
     vs = band_axis(spec, np.array([v for v, _ in spec['stops']], float))
     bands = np.arange(vs[0], vs[-1], spec['band']) + spec['band'] / 2
     return np.stack([np.interp(bands, vs, [c[k] for _, c in spec['stops']]) for k in range(4)], 1).astype(np.uint8)
-
-
-def fetch_idx_fields(url, wanted, step):
-    """GRIB messages for [(name, level)] by .idx byte range; None if the file
-    is not published. The step matches the .idx step plus any descriptor after
-    it ('prob >0.254', 'ens std dev'), so '6 hour fcst' is the plain value."""
-    try:
-        rows = [l.split(':') for l in http_get(url + '.idx').decode().splitlines()]
-    except urllib.error.HTTPError as err:
-        if err.code in (403, 404):
-            return None
-        raise
-    out = []
-    for name, level in wanted:
-        i = next((i for i, r in enumerate(rows) if r[3] == name and r[4] == level
-                  and ':'.join(r[5:7]).rstrip(':') == step), None)
-        if i is None:
-            raise RuntimeError(f'{name}:{level}:{step} not in {url}.idx')
-        end = str(int(rows[i + 1][1]) - 1) if i + 1 < len(rows) else ''
-        out.append(http_get(url, headers={'Range': f'bytes={rows[i][1]}-{end}'}, timeout=120))
-    return out
-
-
-_GRID_COMMON = ('Nx', 'Ny', 'LaDInDegrees', 'latitudeOfFirstGridPointInDegrees',
-                'longitudeOfFirstGridPointInDegrees', 'DxInMetres', 'DyInMetres', 'radius')
-GRID_KEYS = {'lambert': _GRID_COMMON + ('LoVInDegrees',), 'mercator': _GRID_COMMON}
-
-
-def grid_params(g):
-    """Projection keys of a tangent Lambert conformal grid (RRFS and NBM CONUS) or a
-    Mercator grid (their Hawaii grids) on a sphere."""
-    kind = ec.codes_get(g, 'gridType')
-    if kind not in GRID_KEYS or ec.codes_get(g, 'iScansNegatively') or not ec.codes_get(g, 'jScansPositively') \
-            or kind == 'lambert' and ec.codes_get(g, 'Latin1InDegrees') != ec.codes_get(g, 'Latin2InDegrees'):
-        raise RuntimeError('Unsupported grid for map rendering')
-    return {'gridType': kind, **{k: ec.codes_get(g, k) for k in GRID_KEYS[kind]}}
-
-
-def grid_ij(p, lat, lon):
-    """Fractional grid column/row of each lat/lon. Grids cached before Mercator
-    support carry no gridType: they are all Lambert."""
-    if p.get('gridType', 'lambert') == 'mercator':
-        k = p['radius'] * math.cos(math.radians(p['LaDInDegrees']))
-        y = lambda lat: k * np.log(np.tan(np.pi / 4 + np.radians(lat) / 2))
-        # the first point's longitude is 0-360 (198.5 for Hawaii), the caller's -180-180
-        dlon = (np.asarray(lon) - p['longitudeOfFirstGridPointInDegrees'] + 180) % 360 - 180
-        return (k * np.radians(dlon) / p['DxInMetres'],
-                (y(lat) - y(p['latitudeOfFirstGridPointInDegrees'])) / p['DyInMetres'])
-    phi0, lam0, r = math.radians(p['LaDInDegrees']), math.radians(p['LoVInDegrees']), p['radius']
-    n = math.sin(phi0)
-    F = math.cos(phi0) * math.tan(math.pi / 4 + phi0 / 2) ** n / n
-
-    def project(lat, lon):
-        rho = r * F / np.tan(np.pi / 4 + np.radians(lat) / 2) ** n
-        theta = n * (((np.radians(lon) - lam0 + np.pi) % (2 * np.pi)) - np.pi)
-        return rho * np.sin(theta), -rho * np.cos(theta)
-
-    x, y = project(lat, lon)
-    x1, y1 = project(p['latitudeOfFirstGridPointInDegrees'], p['longitudeOfFirstGridPointInDegrees'])
-    return (x - x1) / p['DxInMetres'], (y - y1) / p['DyInMetres']
-
-
-def earth_winds(p, u, v, lon):
-    """Grid-relative Lambert winds (uvRelativeToGrid=1 in RRFS) turned earth-relative.
-    A Mercator grid's axes already point east and north."""
-    if p.get('gridType', 'lambert') == 'mercator':
-        return u, v
-    t = math.sin(math.radians(p['LaDInDegrees'])) * np.radians((lon - p['LoVInDegrees'] + 180) % 360 - 180)
-    return u * np.cos(t) + v * np.sin(t), -u * np.sin(t) + v * np.cos(t)
-
-
-def sample(arrays, p, lat, lon):
-    """Bilinear samples of each (ny, nx) array at lat/lon, and the on-grid mask."""
-    fi, fj = grid_ij(p, lat, lon)
-    ny, nx = arrays[0].shape
-    inside = (fi >= 0) & (fi <= nx - 1) & (fj >= 0) & (fj <= ny - 1)
-    i0 = np.clip(np.floor(fi).astype(np.int64), 0, nx - 2)
-    j0 = np.clip(np.floor(fj).astype(np.int64), 0, ny - 2)
-    wi, wj = np.clip(fi - i0, 0, 1), np.clip(fj - j0, 0, 1)
-    return [(a[j0, i0] * (1 - wi) + a[j0, i0 + 1] * wi) * (1 - wj)
-            + (a[j0 + 1, i0] * (1 - wi) + a[j0 + 1, i0 + 1] * wi) * wj for a in arrays], inside
 
 
 def paint(spec, arrays, p, lat, lon):
@@ -1101,7 +526,7 @@ def fetch_msg(src, date, cycle, fh, msg):
     with file_lock(path):
         if not os.path.exists(path):
             s = SOURCES[src]
-            raws = fetch_idx_fields(s['url'].format(date=date, cycle=cycle, fh=f'{fh:03d}'),
+            raws = fetch_idx_fields(s.get('urls', {}).get(msg, s['url']).format(date=date, cycle=cycle, fh=f'{fh:03d}'),
                                     [(s.get('names', {}).get(msg, msg), s['levels'][msg])], s['step'](msg, fh))
             if raws is None:
                 return None
@@ -1133,15 +558,6 @@ def ccsds(msg):
         return msg
     finally:
         ec.codes_release(g)
-
-
-def grid_values(g, p):
-    """(ny, nx) values, each row west to east. NBM scans every other row
-    east to west (alternativeRowScanning), and ecCodes returns them as stored."""
-    a = ec.codes_get_values(g).reshape(p['Ny'], p['Nx'])
-    if ec.codes_get(g, 'alternativeRowScanning'):
-        a[1::2] = a[1::2, ::-1]
-    return a
 
 
 @functools.lru_cache(maxsize=24)   # 7.6MB (RRFS) to 15MB (RTMA, NBM) each
@@ -1371,8 +787,9 @@ _tiles_lock = threading.Lock()
 
 
 # NBM messages for the daily forecast, every 6 hours to the last. 12 h
-# windows (TMAX, TMIN, POP12) end at 00z and 12z only; amounts are 6 h.
-DAILY_MSGS = ('TCDC', 'WIND', 'GUST', 'APCP', 'ASNOW', 'FICEAC', 'TMAX', 'TMIN', 'POP12')
+# windows (TMAX, TMIN and their spreads, POP12) end at 00z and 12z only; amounts are 6 h.
+# New messages go last: crops cut before them still read right.
+DAILY_MSGS = ('TCDC', 'WIND', 'GUST', 'APCP', 'ASNOW', 'FICEAC', 'TMAX', 'TMIN', 'POP12', 'TMAXSD', 'TMINSD', 'ICE')
 DAILY_LAST = 264
 # NBM hourly guidance (calibrated to observations) leads the hourly forecast; RRFS carries on past it
 # and keeps precipitation, snow and radar throughout.
@@ -1385,15 +802,21 @@ BLEND_TAPER = 6                             # hours over which RRFS takes over a
 def nbm_has(cycle, msg, fh):
     """Whether an NBM run publishes this message at this hour."""
     end = (int(cycle) + fh) % 24
-    if msg in ('TMAX', 'TMIN', 'POP12'):
-        return fh >= 12 and end in {'TMAX': (0,), 'TMIN': (12,), 'POP12': (0, 12)}[msg]
-    return True
+    ends = {'TMAX': (0,), 'TMAXSD': (0,), 'TMIN': (12,), 'TMINSD': (12,), 'POP12': (0, 12)}.get(msg)
+    if ends:
+        return fh >= 12 and end in ends
+    return msg != 'ICE' or fh <= 54
 
 
+# Where the 24 h rain percentiles used here end, per cycle: at 06z, as the days do, while NBM has those, then at 12z
+QUANTILE_ENDS = {'00': (78, 84, 108, 132, 156, 180), '12': (66, 90, 96, 120, 144, 168)}
+QUANTILE_LAST = 180
 # source -> messages, forecast hours, whether (cycle, msg, fh) exists; the first message at the first hour gives the grid
 CROPS = {'rrfs': (FORECAST_MSGS, range(FIELD_MODES[FORECAST_MODE] + 1), lambda c, m, fh: fh > 0 or m not in ACCUMULATED),
          'nbm': (DAILY_MSGS, range(6, DAILY_LAST + 1, 6), nbm_has),
-         'nbmh': (BLEND_MSGS, range(1, BLEND_LAST + 1), lambda c, m, fh: True)}
+         'nbmh': (BLEND_MSGS, range(1, BLEND_LAST + 1), lambda c, m, fh: True),
+         'nbmq': (('APCP', 'P10', 'P50', 'P90'), range(48, QUANTILE_LAST + 1, 6),
+                  lambda c, m, fh: m == 'APCP' or fh in QUANTILE_ENDS[c])}
 
 
 def nbm_hi_has(cycle, msg, fh):
@@ -1407,10 +830,10 @@ def nbm_hi_has(cycle, msg, fh):
 # windows end at 00z and 12z, 2pm and 2am there: lows and daytime PoP come from
 # 3-hourly temperatures and 6 h PoPs instead (see daily_rows)
 CROPS.update({'rrfshi': CROPS['rrfs'], 'nbmhhi': CROPS['nbmh'],
-              'nbmhi': (('TCDC', 'WIND', 'GUST', 'APCP', 'TMAX', 'TMIN', 'TMP', 'POP06'),
+              'nbmhi': (('TCDC', 'WIND', 'GUST', 'APCP', 'TMAX', 'TMIN', 'TMP', 'POP06', 'TMAXSD', 'TMINSD'),
                         range(3, DAILY_LAST + 1, 3), nbm_hi_has)})
 # domain -> (bounding box, crop source per role); a place takes the first domain whose box holds it
-DOMAINS = {'conus': (FIELD_BBOX, {'rrfs': 'rrfs', 'nbm': 'nbm', 'nbmh': 'nbmh'}),
+DOMAINS = {'conus': (FIELD_BBOX, {'rrfs': 'rrfs', 'nbm': 'nbm', 'nbmh': 'nbmh', 'nbmq': 'nbmq'}),
            'hi': (HI_BBOX, {'rrfs': 'rrfshi', 'nbm': 'nbmhi', 'nbmh': 'nbmhhi'})}
 CROP_ROLE = {src: role for _, srcs in DOMAINS.values() for role, src in srcs.items()}
 _forecast_run = {src: {'cur': None, 'prev': None} for src in CROPS}
@@ -1423,13 +846,14 @@ def place_domain(lat, lon):
 
 def daily_cycle(src='nbm'):
     """Newest NBM 00z/12z run (of src's domain) with its last hour published."""
+    url, last = (NBM_QMD_URL, QUANTILE_LAST) if src == 'nbmq' else (SOURCES[src]['url'], DAILY_LAST)
     now = time.time()
     cands = []
     for back in range(0, 48):
         t = time.gmtime(now - back * 3600)
         if t.tm_hour % 12 == 0:
             date, cycle = time.strftime('%Y%m%d', t), f'{t.tm_hour:02d}'
-            cands.append((date, cycle, SOURCES[src]['url'].format(date=date, cycle=cycle, fh=f'{DAILY_LAST:03d}') + '.idx'))
+            cands.append((date, cycle, url.format(date=date, cycle=cycle, fh=f'{last:03d}') + '.idx'))
     return newest_published(src, cands, FIELD_CYCLE_TTL_S)
 
 
@@ -1450,7 +874,7 @@ def forecast_runs(src):
     changes, the previous one stays until preload has cut the new run's
     crops, so saved places keep a forecast through the switch."""
     role = CROP_ROLE[src]
-    cur = field_cycle(FORECAST_MODE, src) if role == 'rrfs' else daily_cycle(src) if role == 'nbm' else blend_cycle(src)
+    cur = field_cycle(FORECAST_MODE, src) if role == 'rrfs' else daily_cycle(src) if role in ('nbm', 'nbmq') else blend_cycle(src)
     with _forecast_run_lock:
         run = _forecast_run[src]
         if cur[0] and cur != run['cur']:
@@ -1611,7 +1035,7 @@ def place_zone(name):
         except (ZoneInfoNotFoundError, ValueError):
             pass
     return DAILY_TZ
-DAILY_SPAN = {'TMAX': 12, 'TMIN': 12, 'POP12': 12, 'APCP': 6, 'ASNOW': 6, 'FICEAC': 6}   # hours before fh a value covers
+DAILY_SPAN = {'TMAX': 12, 'TMAXSD': 12, 'TMIN': 12, 'TMINSD': 12, 'POP12': 12, 'APCP': 6, 'ASNOW': 6, 'FICEAC': 6}   # hours before fh a value covers
 
 
 def daily_rows(start, hours, v, tz=DAILY_TZ):
@@ -1623,6 +1047,8 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
     the morning the low happens (a midpoint of 06z is still the evening
     before west of Eastern time). So a date gets:
       hi        TMAX 12z-00z (8am-8pm EDT, 5am-5pm PDT), deg F
+      hi_range, lo_range   where 8 in 10 land: 1.28 of NBM's own standard deviation either side,
+                1.3 times that for lows (as it is, 69-73% of lows held)
       lo        TMIN 00z-12z, ending that morning (8am EDT, 5am PDT), deg F
       pop_day   12 h PoP (>0.254 mm) 12z-00z, %
       pop_night 12 h PoP 00z-12z, the same night as lo, %
@@ -1638,7 +1064,7 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
     days = {}
     for msg, vals in v.items():
         for fh, x in zip(hours, vals):
-            if np.isnan(x):
+            if np.isnan(x) or msg == 'ICE':
                 continue
             if msg in ('TMP', 'POP06'):
                 at = datetime.fromtimestamp(start + (fh - (3 if msg == 'POP06' else 0)) * 3600, tz)
@@ -1652,7 +1078,7 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
                     days.setdefault(at.strftime('%Y-%m-%d'), {}).setdefault(key, []).append(float(x))
                 continue
             key = msg if msg != 'POP12' else 'pop_day' if time.gmtime(start + fh * 3600).tm_hour == 0 else 'pop_night'
-            back = 0 if key in ('TMIN', 'pop_night') else DAILY_SPAN.get(msg, 0) / 2
+            back = 0 if key in ('TMIN', 'TMINSD', 'pop_night') else DAILY_SPAN.get(msg, 0) / 2
             days.setdefault(datetime.fromtimestamp(start + (fh - back) * 3600, tz).strftime('%Y-%m-%d'), {}).setdefault(key, []).append(float(x))
     rows = []
     for date, d in sorted(days.items()):
@@ -1663,7 +1089,10 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
             shares = {'snow': (snow or 0) * 100, 'ice': ice or 0}   # 1 m of snow ~ 100 mm of water
             shares['rain'] = qpf - sum(shares.values())
             ptype = max(shares, key=shares.get)
+        hi, lo = pick('TMAX', lambda a: K_TO_F(max(a)), 1), pick('TMIN', lambda a: K_TO_F(min(a)), 1)
+        around = lambda x, sd, wide=1: None if x is None or sd not in d else [round(x + z * wide * max(d[sd]) * 1.8) for z in (-1.2816, 1.2816)]
         rows.append({'date': date, 'hi': pick('TMAX', lambda a: K_TO_F(max(a))), 'lo': pick('TMIN', lambda a: K_TO_F(min(a))),
+                     'hi_range': around(hi, 'TMAXSD'), 'lo_range': around(lo, 'TMINSD', 1.3),
                      'pop_day': pick('pop_day', max), 'pop_night': pick('pop_night', max),
                      'qpf': None if qpf is None else round(qpf / 25.4, 2), 'snow': None if snow is None else round(snow * 39.37, 1),
                      'wind': pick('WIND', lambda a: max(a) * 2.23694), 'gust': pick('GUST', lambda a: max(a) * 2.23694),
@@ -1682,6 +1111,58 @@ def daily_series(date, cycle, lat, lon, tz=DAILY_TZ, src='nbm'):
     s = crop_series(load_crop(crop_path(src, date, cycle, forecast_tile(lat, lon))), lat, lon)
     msgs, hours, _ = CROPS[src]
     return None if s is None else daily_rows(frame_time(src, date, cycle, 0), hours, dict(zip(msgs, s)), tz)
+
+
+def ice_windows(date, cycle, lat, lon, now):
+    """NBM's own chance (%) of 0.01 in of ice in each 6 h window not over yet, where it is 5 or more. Not ours to
+    vouch for: ice came in 18% of the windows it gave 5-20 and 37% of those it gave more."""
+    s = crop_series(load_crop(crop_path('nbm', date, cycle, forecast_tile(lat, lon))), lat, lon)
+    ice = {} if s is None else dict(zip(DAILY_MSGS, s)).get('ICE', [])
+    ends = [frame_time('nbm', date, cycle, fh) for fh in CROPS['nbm'][1]]
+    return [{'start': b - 6 * 3600, 'end': b, 'pct': round(float(x))} for b, x in zip(ends, ice) if b > now and x >= 5]
+
+
+def rain_quantiles(date, cycle, lat, lon):
+    """{end of a 06z-06z day (epoch): (low, middle, high)} inches from NBM's percentiles, for days 3 to 7.
+    They come for days ending 12z only, except the first: each day takes the share of the two it overlaps that
+    their 6-hourly amounts put in it (the 0.4 in pulls that toward plain hours when hardly any is forecast).
+    Held 89% of 164 days, May-Dec 2026: 0.3 of P10 to 0.75 of P90."""
+    s = crop_series(load_crop(crop_path('nbmq', date, cycle, forecast_tile(lat, lon))), lat, lon)
+    if s is None:
+        return {}
+    hours, (c, *pct) = CROPS['nbmq'][1], np.asarray(s) / 25.4
+    at = lambda fh: hours.index(fh)
+    end, out = lambda fh: frame_time('nbmq', date, cycle, fh), {}
+    for fh in QUANTILE_ENDS[cycle]:
+        if end(fh) % 86400 == 6 * 3600:
+            out[end(fh)] = (0.5, *(p[at(fh)] for p in pct))
+    for w1, w2 in zip(QUANTILE_ENDS[cycle], QUANTILE_ENDS[cycle][1:]):
+        if w2 - w1 != 24 or end(w1) % 86400 != 12 * 3600:
+            continue
+        a, b = c[at(w1 - 18):at(w1) + 1], c[at(w2 - 18):at(w2) + 1]
+        g1, g2 = (a[3] + 0.1) / (a.sum() + 0.4), (b[:3].sum() + 0.3) / (b.sum() + 0.4)
+        out[end(w2 - 6)] = (0.3, *(g1 * p[at(w1)] + g2 * p[at(w2)] for p in pct))
+    return {t: (float(k * p10), float(p50), float(0.75 * p90)) for t, (k, p10, p50, p90) in out.items() if np.isfinite([p10, p50, p90]).all()}
+
+
+def later_amounts(daily, rain, now, tz):
+    """Ranges for the rain and snow of days 3 to 7, which the ensemble does not reach. rain: rain_quantiles().
+    Snow is 'up to' twice NBM's amount: that held 86-91% of days in four seasons, and nothing fell on one
+    in five of those with 4 in forecast. No range means no more than a trace."""
+    out = []
+    for d in daily:
+        d, end = dict(d), day_amounts(d['date'], tz)[1]
+        if 'qpf_range' not in d and d['qpf'] is not None and end in rain:
+            low, p50, high = rain[end]
+            # the percentiles are up to 12 h older: not beside a chance under 10%, which has no such P90
+            pops = [d[k] for k in ('pop_day', 'pop_night') if d.get(k) is not None]
+            if high >= 0.1 and max(pops, default=100) >= 10:
+                mid = (p50 + d['qpf']) / 2          # the newest run's amount, the latest percentiles
+                d['qpf'], d['qpf_range'] = round(mid, 2), [round(min(low, mid), 2), round(max(high, mid), 2)]
+        if 'snow_range' not in d and (d['snow'] or 0) >= 0.1 and end - now < 8 * 86400:
+            d['snow_range'] = [0, round(2 * d['snow'], 1)]
+        out.append(d)
+    return out
 
 
 def blend_hourly(hourly, date, cycle, lat, lon, src='nbmh'):
@@ -1719,10 +1200,148 @@ def blend_hourly(hourly, date, cycle, lat, lon, src='nbmh'):
     return out
 
 
+RANGE_TAPER = 12                            # hours past the ensemble over which the line returns to RRFS
+
+
+def with_ranges(hourly, pt):
+    """The hourly series moved onto the ensemble's best line (temperature, wind), with where 8 in 10
+    and the middle half land around it. pt: members.point(), 3-hourly; what the hourly models do
+    between those hours stays, only their distance from the best line is interpolated."""
+    t = hourly['start'] + 3600 * np.arange(len(hourly['tmp']), dtype=float)
+    knots = pt['start'] + 3600.0 * np.array(members.LEADS)
+    out = {**hourly, 'range': {}}
+    for key, name in (('tmp', 'tmp'), ('wind', 'wnd')):
+        base = np.array([np.nan if x is None else x for x in hourly[key]], float)
+        mid, q = pt['best'][name]['mid'], pt['best'][name]['q']
+        off = mid - np.interp(knots, t, base, left=np.nan, right=np.nan)
+        ok = np.isfinite(off) & np.isfinite(q).all(0)
+        if ok.sum() < 2:
+            continue
+        end = knots[ok][-1]
+        line = base + np.interp(t, knots[ok], off[ok]) * np.clip(1 - (t - end) / 3600 / RANGE_TAPER, 0, 1)
+        inside = (t <= end) & np.isfinite(line)
+        sides = [(p, np.where(inside, line + np.interp(t, knots[ok], (row - mid)[ok]), np.nan)) for p, row in zip(members.C.PCTS, q) if p != 0.5]
+        if key == 'tmp' and pt['lon'] > -130:      # not Hawaii
+            line, bands = members.C.bend(t, line, np.array([b for _, b in sides]), knots, pt['lon'])
+            sides = [(p, b) for (p, _), b in zip(sides, bands)]
+        r = lambda a: [None if np.isnan(x) else round(float(x), 1) for x in (np.maximum(a, 0) if key == 'wind' else a)]
+        out[key], out['range'][key] = r(line), {f'p{round(p * 100)}': r(b) for p, b in sides}
+    least = lambda a, b: [x if y is None or x is None else min(x, y) for x, y in zip(a, b)]
+    out['dpt'] = least(out['dpt'], out['tmp'])      # air holds no more than its temperature allows
+    out['gust'] = [x if y is None or x is None else max(x, y) for x, y in zip(out['gust'], out['wind'])]
+    out['range_run'] = ''.join(members.run_name(pt['start']))
+    return out
+
+
+def nearest(x):
+    """Whole degrees as the page rounds them: halves go up."""
+    return math.floor(round(float(x), 1) + 0.5)
+
+
+def day_extremes(hourly, pts, date, tz):
+    """{'hi' | 'lo': (value, p10, p90)} of a date from the ensemble, deg F unrounded, for those it can tell.
+    The hourly line has them while they are still ahead; one the line begins after comes from the newest run
+    that saw all of it."""
+    num = lambda a: np.array([np.nan if x is None else x for x in a], float)
+    t = hourly['start'] + 3600 * np.arange(len(hourly['tmp']))
+    line, rng, lon = num(hourly['tmp']), hourly['range'].get('tmp'), pts[0]['lon']
+    out = {}
+    if not rng:
+        return out
+    ends = num(rng['p10']), num(rng['p90'])
+    ok = np.isfinite(line) & np.isfinite(ends).all(0)
+    noon = datetime.strptime(date, '%Y-%m-%d')
+    if lon < -130:                                  # Hawaii's calendar, and no more than the line says
+        at = lambda h: int(noon.replace(hour=h, tzinfo=tz).timestamp())
+        spans = ((-1, at(0), at(9), 0), (1, at(8), at(18), 0))
+    else:
+        spans = [w[:4] for w in members.C.windows(calendar.timegm(noon.timetuple()), lon)]
+    for s, a, b, early in spans:
+        k = np.flatnonzero((t >= a) & (t <= b) & ok)
+        got, past = None, t[0] > a                  # past: only the rest of it is on the line
+        if len(k) > 1 and t[k[-1]] >= b - early:
+            if s > 0:                               # warmest after dark: still that day's high
+                k = np.flatnonzero((t >= a) & (t <= b + 3 * 3600) & ok)
+            i = k[np.argmax(s * line[k])]
+            got, past = (line[i], ends[0][i], ends[1][i]), past and i == k[0]
+            if s < 0:                               # still falling where the ensemble ends: on with the line
+                more = max(0, line[i] - np.nanmin(line[(t >= a) & (t <= b)]))
+                got = tuple(x - more for x in got)
+        if past:
+            seen = next((p for p in pts if p['start'] <= a and p['start'] + members.LEADS[-1] * 3600 >= b), None)
+            if not seen:
+                continue
+            bt, kt = members.bent(seen), seen['start'] + 3600 * np.array(members.LEADS)
+            w = np.flatnonzero((kt >= a) & (kt <= b))
+            m = w[np.argmax(s * bt['mid'][w])]
+            if not got or s * bt['mid'][m] > s * got[0]:
+                got = (bt['mid'][m], bt['q'][0, m], bt['q'][-1, m])
+        if got:
+            out['hi' if s > 0 else 'lo'] = tuple(float(x) for x in got)
+    return out
+
+
+def with_line(daily, hourly, pts, tz=DAILY_TZ, now=None):
+    """NBM's daily rows with the days the ensemble covers read from the same forecast as the hourly line, so the
+    page agrees with itself. pts: ensemble_points().
+      hi, lo, hi_range, lo_range   day_extremes()
+      freeze   chance (%) of 32 F or lower that night, up to 3 h before its window ends
+      qpf, snow, qpf_range, snow_range   the middle and the 8 in 10 of what the members add up to, in
+    What the ensemble cannot tell stays NBM's."""
+    now, out = now or time.time(), []
+    for nbm in daily:
+        d = dict(nbm)
+        for key, (v, p10, p90) in day_extremes(hourly, pts, d['date'], tz).items():
+            d[key], d[key + '_range'] = nearest(v), [nearest(p10), nearest(p90)]
+            if key == 'lo' and pts[0]['lon'] > -130 and now < calendar.timegm(time.strptime(d['date'], '%Y-%m-%d')) + 12 * 3600:
+                # 32.5: thermometers report whole degrees
+                z = (32.5 - v) / max((p90 - p10) / 2.563, 0.1)
+                d['freeze'] = round(100 * min(0.98, max(0.02, 0.5 * (1 + math.erf(z / 2 ** 0.5)))))
+        if None not in (d['hi'], d['lo']) and d['lo'] > d['hi']:      # one from each: NBM's pair is at least in order
+            d.update({k: nbm.get(k) for k in ('hi', 'lo', 'hi_range', 'lo_range')})
+        a, b = day_amounts(d['date'], tz)
+        run = next((p for p in pts if p['start'] <= a and p['start'] + members.LEADS[-1] * 3600 >= b), None)
+        for key, name, n in (('qpf', 'rain', 2), ('snow', 'snow', 1)):
+            q = run and members.amount(run, name, a, b)
+            if q:
+                d[key], d[key + '_range'] = round(q[1], n), [round(q[0], n), round(q[2], n)]
+        out.append(d)
+    return out
+
+
+def everyday(pts, drun, lat, lon, now):
+    """The rest of what a day may bring, lower 48 only: gusts over the next two days, NBM's ice, rain turning to snow."""
+    gusts = [{'start': int(now) + k * 86400, 'chance': g} for k in (0, 1) for g in [members.gust_chance(pts[0], now + k * 86400)] if g]
+    return {'gusts': gusts, 'ice': ice_windows(*drun, lat, lon, now) if drun else [], 'to_snow': members.turns_to_snow(pts[0], now)}
+
+
+def ensemble_points(lat, lon, dom):
+    """members.point() of the runs on disk that still have something to say, newest first: the older ones know
+    the whole of a day that has already begun."""
+    for run in members.built(dom):
+        if time.time() - members.run_time(*run) > members.KEEP_H * 3600:
+            return
+        try:
+            pt = members.point(*run, lat, lon, dom)
+        except Exception as err:  # noqa: BLE001 - a forecast without its ranges is still a forecast
+            print(f'[MEMBERS] {lat},{lon} {run}: {err}', flush=True)
+            continue
+        if pt is None:                              # off the grid, in every run
+            return
+        yield pt
+
+
+def day_amounts(date, tz):
+    """Epochs between which a local date's rain and snow add up: the 6-hourly windows whose middle is that day,
+    as in daily_rows(). 06z-06z in the lower 48."""
+    noon = datetime.strptime(date, '%Y-%m-%d').replace(tzinfo=tz)
+    return [-(-(int(x.timestamp()) - 3 * 3600) // 21600) * 21600 for x in (noon, noon + timedelta(days=1))]
+
+
 def nearest_station(lat, lon):
-    """REFS/SREF station key nearest a point, for the plume page link."""
+    """The airport nearest a point."""
     best, key = None, None
-    for k, st in ((read_json(STATIONS_FILE) or {}).get('stations') or {}).items():
+    for k, st in STATIONS.items():
         d = (st['lat'] - lat) ** 2 + ((st['lon'] - lon) * math.cos(math.radians(lat))) ** 2
         if best is None or d < best:
             best, key = d, k
@@ -1821,13 +1440,32 @@ def forecast(lat, lon, tz=DAILY_TZ):
     hourly = hrun and hourly_series(*hrun, lat, lon, src['rrfs'])
     if hourly and brun:
         hourly = blend_hourly(hourly, *brun, lat, lon, src['nbmh'])
+    pts = list(ensemble_points(lat, lon, dom)) if hourly else []
+    if pts:
+        hourly = with_ranges(hourly, pts[0])
     daily = drun and daily_series(*drun, lat, lon, tz, src['nbm'])
     if daily:
         today = datetime.now(tz).strftime('%Y-%m-%d')
         daily = [d for d in daily if d['date'] >= today]
+        if pts:
+            daily = with_line(daily, hourly, pts, tz)
+        if dom == 'conus':
+            rain = {}
+            try:
+                qrun = serving_run('nbmq', tile)[0]
+                rain = rain_quantiles(*qrun, lat, lon) if qrun else {}
+            except Exception as err:  # noqa: BLE001 - nor one without these
+                print(f'[FORECAST] rain ranges {lat},{lon}: {err}', flush=True)
+            daily = later_amounts(daily, rain, time.time(), tz)
+    more = everyday(pts, drun, lat, lon, time.time()) if pts and dom == 'conus' else None
+    if more and daily:                              # the high before the first row's night: does a freeze follow a thaw?
+        before = datetime.strptime(daily[0]['date'], '%Y-%m-%d') - timedelta(days=1)
+        hi = day_extremes(hourly, pts, before.strftime('%Y-%m-%d'), tz).get('hi')
+        more['hi_before'] = hi and nearest(hi[0])
     return {'lat': lat, 'lon': lon, 'now': now, 'hourly': hourly, 'building': building,
             'daily': daily or None, 'daily_run': ''.join(drun) if daily else None, 'daily_building': daily_building,
-            'station': nearest_station(lat, lon)}
+            'odds': members.odds(pts[0], time.time()) if pts else None,
+            'everyday': more, 'station': nearest_station(lat, lon)}
 
 
 # ============ MRMS radar (observed reflectivity, 2-minute scans) ============
@@ -3214,7 +2852,7 @@ NC_RGROWS = (0.1, 0.2, 0.35)                # growths run side by side for the s
 # weight there and pick the growth (nc_learn). Applied on the next scan; no restart.
 NC_HALF_LIFE_DAYS = 30
 NC_MIN_EVENTS = 20
-NC_SCORE_FILE = os.environ.get('NOWCAST_SCORE_FILE', '/data/nowcast-score.json')   # outside CACHE_DIR: prune_cache ages out all of it
+NC_SCORE_FILE = os.environ.get('NOWCAST_SCORE_FILE', '/data/nowcast-score.json')   # outside CACHE_DIR: that can be thrown away
 NC_SCORE_LEADS = (10, 30, 60, 90, 120)
 # Forecast and scored every scan whether or not anyone looks (saved places live in browsers)
 NC_PLACES = {'New York': (40.713, -74.006), 'Atlanta': (33.749, -84.388), 'Athens': (33.951, -83.357),
@@ -3490,7 +3128,7 @@ def hrrr_point(lat, lon, t):
     """(run, [(valid, rate, p, kind)]) of the kept HRRR run at lat/lon from the step before
     scan t to HRRR_AHEAD past it, the neighborhood widening with the lead from t like the radar's.
     Hawaii reads the RRFS run instead."""
-    dom = ens_dom(lat, lon)
+    dom = 'hi' if place_domain(lat, lon) == 'hi' else 'conus'
     return hrrr_point_run(lat, lon, t, dom, hrrr_ring(dom)[0])
 
 
@@ -3773,24 +3411,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         if url.path == '/health':
-            maybe_start_index_build()
-            return self.send_json(200, {'status': 'ok', 'stations': stations_state['status']})
+            return self.send_json(200, {'status': 'ok', 'ensemble': [''.join(r) for r in members.built()]})
         if url.path == '/status':
             q = parse_qs(url.query)
-            key = q.get('date', [''])[0] + q.get('cycle', [''])[0]
-            entry = progress.get(key)
-            # A build never takes this long; a stale entry must not read as busy
-            if not entry or time.time() - entry['since'] > 600:
+            entry = members.progress.get(q.get('date', [''])[0] + q.get('cycle', [''])[0])
+            if not entry:
                 return self.send_json(200, {'busy': False})
             return self.send_json(200, {'busy': True, 'elapsed': round(time.time() - entry['since']),
-                                        'soundings': entry.get('soundings'),
-                                        'ensemble': entry.get('ensemble')})
+                                        'done': entry['done'], 'of': entry['of']})
         if url.path == '/stations':
-            idx = read_json(STATIONS_FILE)
-            if idx:
-                return self.send_json(200, idx, cached=True)
-            return self.send_json(503, {'error': 'Station index not built yet',
-                                        'status': stations_state['status']})
+            return self.send_json(200, {'count': len(STATIONS), 'stations': STATIONS})
+        if url.path == '/track':
+            return self.send_json(200, members.track_record())
+        if url.path in ('/plume', '/odds'):
+            return self.ensemble(url.path[1:], parse_qs(url.query))
         if url.path == '/forecast':
             q = parse_qs(url.query)
             try:
@@ -3937,38 +3571,45 @@ class Handler(BaseHTTPRequestHandler):
             except NotPublished:
                 return self.send_json(404, {'error': 'Not in the radar ring'})
             return self.send_png(body)
-        if url.path != '/plume':
-            return self.send_json(404, {'error': 'Not found'})
+        return self.send_json(404, {'error': 'Not found'})
 
-        q = parse_qs(url.query)
-        sid = q.get('sid', [''])[0]
-        date = q.get('date', [''])[0]
-        cycle = q.get('cycle', [''])[0]
-        if not re.fullmatch(r'\d{6}', sid) or not re.fullmatch(r'\d{8}', date) \
-                or cycle not in ('00', '06', '12', '18'):
-            return self.send_json(400, {'error': 'Invalid sid/date/cycle'})
-
+    def ensemble(self, what, q):
         try:
-            result, cached = build_plume(sid, date, cycle)
-            if not result['members']:
-                return self.send_json(404, {'error': 'No data available'})
-            self.send_json(200, result, cached)
-        except urllib.error.HTTPError as err:
-            if err.code in (403, 404):
-                return self.send_json(404, {'error': f'Cycle {date}/{cycle}Z not published'})
-            print(f'[ERROR] {sid} {date}{cycle}: {err}', flush=True)
-            self.send_json(502, {'error': str(err)})
-        except FileNotFoundError as err:
-            self.send_json(404, {'error': str(err)})
+            lat, lon = float(q.get('lat', ['nan'])[0]), float(q.get('lon', ['nan'])[0])
+        except ValueError:
+            lat = lon = math.nan
+        dom = place_domain(lat, lon)
+        if dom is None:
+            return self.send_json(400, {'error': 'lat/lon outside the forecast area'})
+        try:
+            if what == 'odds':
+                pt = next(ensemble_points(lat, lon, dom), None)
+                got = pt and members.odds(pt, time.time())
+                return self.send_json(200, got) if got else self.send_json(503, {'error': 'The ensemble is not ready here'})
+            date, cycle = q.get('date', [''])[0], q.get('cycle', [''])[0]
+            if not re.fullmatch(r'20\d{6}', date) or cycle not in members.CYCLES:
+                return self.send_json(400, {'error': 'Invalid date/cycle'})
+            if not os.path.exists(members.store_path(date, cycle, dom)):
+                if q.get('disk'):                   # an extra line to compare with is not worth fetching a run for
+                    return self.send_json(404, {'error': f'Run {date}/{cycle}Z is not on disk'})
+                if not members.request(date, cycle, dom):
+                    return self.send_json(404, {'error': f'Run {date}/{cycle}Z is not published'})
+                return self.send_json(202, {'building': True})
+            pt = members.point(date, cycle, lat, lon, dom)
+            if pt is None:
+                return self.send_json(404, {'error': 'Outside the ensemble grid'})
+            return self.send_json(200, members.plume(pt))
+        except ValueError:
+            return self.send_json(400, {'error': 'Invalid date/cycle'})
         except Exception as err:  # noqa: BLE001 - report any failure upstream
-            print(f'[ERROR] {sid} {date}{cycle}: {err}', flush=True)
-            self.send_json(502, {'error': str(err)})
+            print(f'[ERROR] {what} {lat},{lon}: {err}', flush=True)
+            return self.send_json(502, {'error': str(err)})
 
 
 if __name__ == '__main__':
     print(f'RRFS/REFS extractor on :{PORT}', flush=True)
-    print(f'Soundings: {TAR_URL}\nEnsemble:  {GRIB_URL}', flush=True)
-    maybe_start_index_build()
+    publish_stations()
+    threading.Thread(target=members.keep_current, daemon=True).start()
     threading.Thread(target=preload_fields if FIELD_PRELOAD else purge_fields, daemon=True).start()
     for d in MRMS_GRIDS:
         threading.Thread(target=mrms_poller, args=(d,), daemon=True).start()
