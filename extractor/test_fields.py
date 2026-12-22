@@ -354,6 +354,17 @@ assert (hb['2026-09-28']['pop_day'], hb['2026-09-28']['pop_night']) == (30, 18),
 assert hb['2026-09-28']['snow'] is None and hb['2026-09-28']['ptype'] is None
 # The run starts 2pm on the 27th HST: its 5pm sample alone makes no row for the 27th
 assert min(hb) == '2026-09-28', sorted(hb)[:2]
+# Days the ensemble covers read from the hourly line and the members; the rest stay NBM's
+t0 = X.frame_time('nbm', '20260928', '06', 0)                          # 2am EDT
+wave = [60 + 15 * math.sin((h + 2 - 9) / 24 * 2 * math.pi) for h in range(61)]     # warmest at 3pm, coldest at 3am
+ln = {'start': t0, 'tmp': wave + [50.0] * 23, 'range': {'tmp': {'p10': [v - 4 for v in wave] + [None] * 23, 'p90': [v + 4 for v in wave] + [None] * 23}}}
+real_amount, X.members.amount = X.members.amount, lambda pt, name, a, b: ([0.1, 0.32, 0.9] if name == 'rain' else [0, 0, 0.04]) if b <= t0 + 60 * 3600 else None
+got = {r['date']: r for r in X.with_line(rows, ln, None)}
+X.members.amount = real_amount
+assert (got['2026-09-29']['hi'], got['2026-09-29']['hi_range']) == (75, [71, 79]) and (got['2026-09-29']['lo'], got['2026-09-29']['lo_range']) == (45, [41, 49])
+assert (got['2026-09-29']['qpf'], got['2026-09-29']['qpf_range'], got['2026-09-29']['snow_range']) == (0.32, [0.1, 0.9], [0, 0]), got['2026-09-29']
+assert got['2026-09-28']['lo'] == 45 and got['2026-10-02'] == by['2026-10-02'] and 'qpf_range' not in got['2026-10-02']
+assert by['2026-09-29']['hi'] != 75, 'the rows given are not changed'
 # Zone names: anything unusable falls back to New York
 assert str(X.place_zone('America/Denver')) == 'America/Denver'
 assert all(X.place_zone(n) is X.DAILY_TZ for n in ('', None, 'Nowhere/Land', '../etc/passwd', 'UTC', 'America/' + 'x' * 60))

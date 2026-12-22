@@ -125,14 +125,16 @@ def z_quantiles(state, var, lead, pcts=PCTS):
     return np.interp(pcts, np.concatenate([[0], np.cumsum(h) / n]) + np.arange(len(ZBINS)) * 1e-12, ZBINS)
 
 
-def learn_smooth(state, var, valid, lead, mean, s2, truth, weight=1.0):
+def learn_smooth(state, var, valid, lead, mean, s2, truth, weight=1.0, known=None):
     """Score, then learn from, one forecast field against its analysis (same shape; NaN is skipped).
-    weight: what it adds to the local error, as runs verifying at the same hour share one outcome."""
+    weight: what it adds to the local error, as runs verifying at the same hour share one outcome.
+    known: bias() from before that hour's first run was learned, or the later runs would be scored
+    with their own answer in hand."""
     v, L, vh = VARS.index(var), lead_index(lead), int(valid // 3600 % 24)
     ok = np.isfinite(mean) & np.isfinite(truth) & np.isfinite(s2)
     if not ok.any():
         return
-    c = mean - bias(state, var, vh)
+    c = mean - (bias(state, var, vh) if known is None else known)
     sd = spread(state, var, lead, s2)
     z = ((truth - c) / sd)[ok]
     lo, hi = z_quantiles(state, var, lead, (0.1, 0.9))

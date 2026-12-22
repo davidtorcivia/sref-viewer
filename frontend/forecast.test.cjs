@@ -32,8 +32,9 @@ const assert = require('node:assert/strict');
 
     // Odds: the largest even-or-better amount, else the smallest with one in five; nothing small
     const od2 = (rain, snow) => ({ times: [1, 2, 3], rain: { chance: rain }, ...(snow ? { snow: { chance: snow } } : {}) });
-    assert.equal(f.settled([0.1, 0.55, 0.6]), 1);
-    assert.deepEqual(f.oddsPick(od2({ 0.1: [0.5, 0.9, 0.95], 0.5: [0.1, 0.6, 0.62], 1: [0, 0.2, 0.4] })), { kind: 'rain', amount: 0.5, chance: 0.62, by: 2000 });
+    assert.equal(f.settled([0.1, 0.55, 0.6]), 2, 'not before the chance is what it says');
+    assert.equal(f.settled([0.1, 0.597, 0.6]), 1);
+    assert.deepEqual(f.oddsPick(od2({ 0.1: [0.5, 0.9, 0.95], 0.5: [0.1, 0.6, 0.62], 1: [0, 0.2, 0.4] })), { kind: 'rain', amount: 0.5, chance: 0.62, by: 3000 });
     assert.deepEqual(f.oddsPick(od2({ 0.1: [0, 0.4, 0.4], 0.25: [0, 0, 0.21], 1: [0, 0, 0.02] })), { kind: 'rain', amount: 0.25, chance: 0.21, by: 3000 });
     assert.equal(f.oddsPick(od2({ 0.1: [0.9, 0.9, 0.9], 0.25: [0, 0.1, 0.1] })), null, 'a tenth of an inch is not news');
     assert.equal(f.oddsPick(od2({ 0.5: [0.9, 0.9, 0.9] }, { 1: [0, 0.7, 0.8], 3: [0, 0.3, 0.55], 6: [0, 0, 0.1] })).amount, 3, 'snow goes first');

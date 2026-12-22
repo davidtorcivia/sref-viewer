@@ -86,8 +86,9 @@ extractor (debian + ecCodes, internal)
 ### Disk and bandwidth
 
 The extractor keeps every REFS member of the last 30 hours in `data/`: about 165 MB a run, 1 GB in all,
-plus up to 6 older runs visitors ask for (~150 MB each). Each run is fetched four times a day and takes
-about a minute. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
+plus up to 6 older runs visitors ask for (another 1 GB) and about 2 GB of map fields. There are four runs a
+day, each fetched once: 0.9 GB and a minute or two each, so about 3.5 GB a day before the map fields. Leave
+1 GB free for the fetching. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
 `extractor/seed.npz`.
 
 ### Admin panel

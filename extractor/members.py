@@ -59,10 +59,10 @@ SCALE = np.array([10, 10, 1000, 100], np.float32)   # int16 steps per unit
 GONE = -32768
 CHUNK = 32
 PTYPES = ('CSNOW', 'CRAIN', 'CFRZR', 'CICEP')       # one bit each, in this order
-KEEP_H = float(os.environ.get('MEMBERS_KEEP_HOURS', '30'))   # run age: the newest and the ones Compare draws
+KEEP_H = 30                                         # run age: the newest and the ones Compare draws (27 h)
 COARSE_KEEP_H = 96
 ASKED_KEPT = 6                                      # older runs kept on disk (~150 MB each)
-LATE_H = 8                                          # a member still missing this long after the run is not coming
+LATE_H = 8                                          # a file still missing this long after the run is not coming
 MIN_MEMBERS = 3
 TRUTH_LAG_S = 80 * 60                               # gauge-corrected radar posts ~60 min after its hour
 VERSION = 1
@@ -173,6 +173,8 @@ def fetch_hour(date, cycle, dom, run, fh):
     raws = fetch_messages(url, want)
     if raws is None:
         return None
+    if len(raws) < len(want):
+        raise RuntimeError(f'{url.rsplit("/", 1)[1]} lacks {", ".join(want.keys() - raws.keys())}')
     a, p = {}, None
     for name, raw in raws.items():
         a[name], p = decode(raw)
@@ -206,6 +208,19 @@ def unpack(raw, shape):
     return np.cumsum(((b[0] << 8) | b[1]).reshape(shape), axis=-3, dtype=np.uint16).astype(np.int16)
 
 
+def on_disk(fp):
+    """Before a rename: or a power cut can leave the new name on an empty file."""
+    fp.flush()
+    os.fsync(fp.fileno())
+
+
+def save_npz(path, **arrays):
+    with open(path + '.tmp', 'wb') as fp:
+        np.savez_compressed(fp, **arrays)
+        on_disk(fp)
+    os.replace(path + '.tmp', path)
+
+
 def write_store(path, vals, bits, meta):
     """vals (4, runs, leads, ny, nx) int16 and bits (runs, leads, ny, nx) uint8 as chunks of
     CHUNK cells plus one of overlap (so a point never needs two), then an index, then its length."""
@@ -227,6 +242,7 @@ def write_store(path, vals, bits, meta):
                     fp.write(body)
             index = json.dumps({**meta, 'ny': ny, 'nx': nx, 'chunks': offsets}).encode()
             fp.write(index + struct.pack('<I', len(index)))
+            on_disk(fp)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -283,70 +299,106 @@ def read_point(date, cycle, lat, lon, dom):
 
 
 def available(date, cycle, dom='conus'):
-    """Members (0-4) whose last hour is up; None when S3 could not say."""
-    urls = [MEMBER_URL.format(date=date, cycle=cycle, m=m + 1, fh=LEADS[-1], res=DOMS[dom]['res'], dom=dom) + '.idx' for m in range(MEMBERS)]
-    with ThreadPoolExecutor(max_workers=MEMBERS) as pool:
+    """(members (0-4) whose last hour is up, whether NBM's is). Raises when S3 could not say."""
+    d = DOMS[dom]
+    urls = [MEMBER_URL.format(date=date, cycle=cycle, m=m + 1, fh=LEADS[-1], res=d['res'], dom=dom) + '.idx' for m in range(MEMBERS)]
+    urls.append(NBM_URL.format(date=date, cycle=cycle, fh=LEADS[-1], nbm=d['nbm']) + '.idx')
+    with ThreadPoolExecutor(max_workers=len(urls)) as pool:
         ok = list(pool.map(http_exists, urls))
-    return None if None in ok else [m for m, x in enumerate(ok) if x]
+    if None in ok:
+        raise RuntimeError('NOAA could not be reached')
+    return [m for m, x in enumerate(ok[:MEMBERS]) if x], ok[-1]
 
 
 def ready(date, cycle, dom='conus'):
-    """The members to build a run from, [] while it is worth waiting for more."""
-    have = available(date, cycle, dom)
+    """The members to build a run from, [] while it is worth waiting for more. Raises like available()."""
+    have, nbm = available(date, cycle, dom)
     late = time.time() - run_time(date, cycle) > LATE_H * 3600
-    return have if have and (len(have) == MEMBERS or late and len(have) >= MIN_MEMBERS) else []
+    return have if len(have) == MEMBERS and nbm or late and len(have) >= MIN_MEMBERS else []
+
+
+class Holes(RuntimeError):
+    """Too much of a run could not be read."""
+
+
+RETRY_S = (10, 30, 60)                              # waits before going back for files that failed: outlasts a dropped line
+
+
+def disk_array(path, dtype, shape):
+    """A zeroed array on disk with its room taken at once: a full disk is an error here, not a
+    bus error (which would end the whole service) at some later write."""
+    a = np.lib.format.open_memmap(path, 'w+', dtype, shape)
+    with open(path, 'r+b') as fp:
+        os.posix_fallocate(fp.fileno(), 0, os.path.getsize(path))
+    return a
 
 
 def collect(date, cycle, dom, have, step, folder, tick=lambda: None):
-    """Fetch and thin every (run, lead) into disk-backed arrays: (vals, bits, grid)."""
+    """Fetch and thin every (run, lead) into disk-backed arrays: (vals, bits, grid, the members that
+    came whole). Raises Holes when fewer than MIN_MEMBERS did."""
     vals = bits = grid = None
-    guard = threading.Lock()
 
-    def job(run, k):
+    def job(run, k, stop):
         for attempt in range(3):
+            if stop.is_set():
+                return None
             try:
-                return run, k, fetch_hour(date, cycle, dom, run, LEADS[k])
-            except Exception:  # noqa: BLE001 - S3 hiccups: a hole in one member must not cost the run
+                return fetch_hour(date, cycle, dom, run, LEADS[k])
+            except Exception as err:  # noqa: BLE001 - S3 hiccups: the later passes come back for it
                 if attempt == 2:
-                    raise
-                time.sleep(1 + attempt)
-    holes = 0
+                    print(f'[MEMBERS] {date}{cycle} {dom}: {err}', flush=True)
+                    return None
+                stop.wait(1 + attempt)
     # The members set the grid; NBM (its own grid) is sampled onto it, so it goes last
     for runs in ([*have, RRFS], [NBM]):
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for fut in as_completed([pool.submit(job, r, k) for r in runs for k in range(len(LEADS))]):
-                tick()
-                try:
-                    run, k, got = fut.result()
-                except Exception as err:  # noqa: BLE001
-                    print(f'[MEMBERS] {date}{cycle} {dom}: {err}', flush=True)
-                    got = None
-                if got is None:
-                    holes += 1
-                    if holes > 24:
-                        raise RuntimeError(f'{holes} files of {date}/{cycle}Z {dom} could not be read')
-                    continue
-                out, b, p = got
-                with guard:
+        left = [(r, k) for r in runs for k in range(len(LEADS))]
+        for wait in (0, *RETRY_S):
+            if not left:
+                break
+            time.sleep(wait)
+            pool, stop, failed = ThreadPoolExecutor(max_workers=8), threading.Event(), 0
+            asked = {pool.submit(job, *f, stop): f for f in left}
+            try:
+                for fut in as_completed(asked):
+                    run, k = asked[fut]
+                    got = fut.result()
+                    if got is None:
+                        failed += 1
+                        if failed > 24:             # the line is down: wait, rather than ask for the rest
+                            break
+                        continue
+                    left.remove((run, k))
+                    tick()
+                    out, b, p = got
                     if vals is None:
                         grid = p
                         shape = (RUNS, len(LEADS), math.ceil(p['Ny'] / step), math.ceil(p['Nx'] / step))
-                        vals = np.lib.format.open_memmap(os.path.join(folder, 'v.npy'), 'w+', np.int16, (len(VALS), *shape))
+                        vals = disk_array(os.path.join(folder, 'v.npy'), np.int16, (len(VALS), *shape))
                         vals[:] = GONE
-                        bits = np.lib.format.open_memmap(os.path.join(folder, 'b.npy'), 'w+', np.uint8, shape)
+                        bits = disk_array(os.path.join(folder, 'b.npy'), np.uint8, shape)
                         jj, ii = np.mgrid[0:p['Ny']:step, 0:p['Nx']:step]
                         lat, lon = lat_lon(p, ii, jj)
-                for n, a in out.items():
-                    if run == NBM:
-                        (a,), inside = sample([a], p, lat, lon)
-                        a = np.where(inside, a, np.nan)
-                    else:
-                        a = a[::step, ::step]
-                    v = VALS.index(n)
-                    vals[v, run, k] = np.where(np.isfinite(a), np.clip(np.nan_to_num(a) * SCALE[v], -32000, 32000), GONE).round().astype(np.int16)
-                if b is not None:
-                    bits[run, k] = b[::step, ::step]
-    return vals, bits, grid
+                    for n, a in out.items():
+                        if run == NBM:
+                            (a,), inside = sample([a], p, lat, lon)
+                            a = np.where(inside, a, np.nan)
+                        else:
+                            a = a[::step, ::step]
+                        v = VALS.index(n)
+                        vals[v, run, k] = np.where(np.isfinite(a), np.clip(np.nan_to_num(a) * SCALE[v], -32000, 32000), GONE).round().astype(np.int16)
+                    if b is not None:
+                        bits[run, k] = b[::step, ::step]
+            finally:
+                stop.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+        # A member with an hour missing would leave every total and chance from there on blank: do without it
+        for run in {r for r, _ in left if r < MEMBERS}:
+            have = [m for m in have if m != run]
+            if vals is not None:
+                vals[:, run], bits[run] = GONE, 0
+        if vals is None or len(have) < MIN_MEMBERS:
+            raise Holes(f'{date}/{cycle}Z {dom}: only {len(have)} members could be read')
+    return vals, bits, grid, have
 
 
 def center(ens, nbm):
@@ -375,11 +427,22 @@ def summarize(vals, every):
     return {k: a.astype(np.float16) for k, a in out.items()}
 
 
+def whole(path):
+    """Whether a run's store is there and reads; a damaged one is removed, to be fetched again."""
+    if not os.path.exists(path):
+        return False
+    try:
+        return bool(store_index(path))
+    except Exception:  # noqa: BLE001 - cut short, or not ours
+        os.remove(path)
+        return False
+
+
 def build(date, cycle, dom, have=None):
     """Write a run's store (and the coarse copy for learning). True once it exists, False while not published."""
     path = store_path(date, cycle, dom)
     with _lock(path):
-        if os.path.exists(path):
+        if whole(path):
             return True
         have = have or ready(date, cycle, dom)
         if not have:
@@ -396,11 +459,9 @@ def build(date, cycle, dom, have=None):
         def tick():
             note['done'] += 1
         try:
-            vals, bits, grid = collect(date, cycle, dom, have, DOMS[dom]['step'], folder, tick)
+            vals, bits, grid, have = collect(date, cycle, dom, have, DOMS[dom]['step'], folder, tick)
             if dom == 'conus':
-                with open(coarse_path(date, cycle) + '.tmp', 'wb') as fp:
-                    np.savez_compressed(fp, grid=json.dumps(grid), **summarize(vals, COARSE))
-                os.replace(coarse_path(date, cycle) + '.tmp', coarse_path(date, cycle))
+                save_npz(coarse_path(date, cycle), grid=json.dumps(grid), **summarize(vals, COARSE))
             write_store(path, vals, bits, {'grid': grid, 'step': DOMS[dom]['step'], 'members': have})
             print(f'[MEMBERS] {date}{cycle} {dom}: {len(have)} members, {os.path.getsize(path) / 1e6:.0f} MB, '
                   f'{time.time() - t0:.0f} s', flush=True)
@@ -416,7 +477,8 @@ _wanted = threading.Lock()
 
 
 def request(date, cycle, dom):
-    """Start fetching an older run someone asked for, one at a time. False when it is not published."""
+    """Start fetching an older run someone asked for, one at a time. False when it is not published;
+    raises when NOAA could not be asked."""
     if not 0 < time.time() - run_time(date, cycle) < 400 * 86400 or not ready(date, cycle, dom):
         return False
 
@@ -520,13 +582,11 @@ def truth_file(t, grid, cell, root):
     try:
         with np.load(path) as z:
             return {k: z[k] for k in z.files}
-    except (OSError, ValueError):
+    except Exception:  # noqa: BLE001 - not there, or cut short: fetched again
         pass
     got = truth(t, *coarse_points(grid, cell))
     if got:
-        with open(path + '.tmp', 'wb') as fp:
-            np.savez_compressed(fp, **got)
-        os.replace(path + '.tmp', path)
+        save_npz(path, **got)
     return got
 
 
@@ -536,13 +596,14 @@ def learn_hour(s, t, runs, truths):
     if not now:
         return
     C.age(s, t)
+    known = {n: C.bias(s, n, int(t // 3600 % 24)) for n in C.VARS}
     for t0, c in sorted(runs.items()):
         lead = (t - t0) // 3600
         if lead not in LEADS:
             continue
         k = LEADS.index(lead)
         for n in C.VARS:
-            C.learn_smooth(s, n, t, lead, c[n][k].astype(np.float32), c[n + '_var'][k].astype(np.float32), now[n], weight=0.5)
+            C.learn_smooth(s, n, t, lead, c[n][k].astype(np.float32), c[n + '_var'][k].astype(np.float32), now[n], weight=0.5, known=known[n])
         C.learn_wet(s, 'step', lead, c['step_m'][k].astype(np.float32), c['step_s'][k].astype(np.float32), now['step'])
         parts = [truths.get(t0 + h * 3600) for h in LEADS[:k + 1]]
         if all(parts):
@@ -564,19 +625,26 @@ def learn(now=None, root=None, cell=None):
     start = lambda p: run_time(os.path.basename(p)[:8], os.path.basename(p)[8:10])
     if root == DIR:                                 # not an old run a visitor asked for, nor from before a long stop
         paths = [p for p in paths if now - start(p) < COARSE_KEEP_H * 3600]
-    if not paths:
+    copies = {}
+    for p in paths:
+        try:
+            copies[start(p)] = load_coarse(p)
+        except Exception as err:  # noqa: BLE001 - one damaged file must not stop the learning
+            print(f'[MEMBERS] {os.path.basename(p)} removed: {err}', flush=True)
+            os.remove(p)
+    if not copies:
         return 0
     s = {k: v.copy() for k, v in state().items()}
-    grid = load_coarse(paths[-1])[1]
+    grid = copies[max(copies)][1]
     ny, nx = math.ceil(grid['Ny'] / cell), math.ceil(grid['Nx'] / cell)
     if s['err'].shape[2:] != (ny, nx):
         blank = C.new_state(ny, nx)
         s.update({k: blank[k] for k in ('err', 'cnt')})
-    first = max(int(float(s['t'])) + 3 * 3600, start(paths[0]) + 3 * 3600)
+    first = max(int(float(s['t'])) + 3 * 3600, min(copies) + 3 * 3600)
     times = range(math.ceil(first / 10800) * 10800, int(now - TRUTH_LAG_S) + 1, 10800)
     if not times:
         return 0
-    runs, truths, done = {start(p): load_coarse(p)[0] for p in paths}, {}, 0
+    runs, truths, done = {t0: c for t0, (c, _) in copies.items()}, {}, 0
     # rain totals reach back to the runs' starts
     for t in range(min(runs) + 10800, times[0], 10800):
         truths[t] = truth_file(t, grid, cell, root)
@@ -645,6 +713,21 @@ def point(date, cycle, lat, lon, dom):
     return out
 
 
+def amount(pt, name, begin, end):
+    """[p10, p50, p90] inches of 'rain' (all of it, melted) or 'snow' between two times (epoch s), or
+    None where the run does not cover them. What fell before the run began is not in it."""
+    a, b = (round((t - pt['start']) / 3600) for t in (begin, end))
+    a = max(a, 0)
+    if b not in LEADS or a and a not in LEADS or a >= b:
+        return None
+    x = pt['vals'][VALS.index('qpf' if name == 'rain' else 'sno'), pt['members']]
+    x = (x[:, LEADS.index(b)] - (x[:, LEADS.index(a)] if a else 0)).clip(0)
+    m, s = C.looks(x)
+    # rain's table goes by how long the amounts add up, snow's by how far ahead the day ends
+    q = C.wet_quantiles(state(), 'total' if name == 'rain' else 'snow', b - a if name == 'rain' else b, m, s, (0.1, 0.5, 0.9)) if np.isfinite(m) else None
+    return q and [round(v, 2) for v in q]
+
+
 def plume(pt):
     """point() as JSON: {'start', 'leads', 'runs': {'M01': {'tmp': [...]}, 'RRFS', 'NBM'}, 'best':
     {'tmp' | 'wnd' | 'total' | 'step' | 'snow': {'mid', 'p10', 'p25', 'p75', 'p90'}}, 'ptype':
@@ -673,24 +756,28 @@ def odds(pt, now):
     if len(ahead) < 2:
         return None
     out = {'from': int(t[k0]) if k0 >= 0 else pt['start'], 'times': [int(t[k]) for k in ahead]}
-    for name, kind, levels in (('rain', 'total', RAIN_IN), ('snow', 'snow', SNOW_IN)):
+    for name, levels in (('rain', RAIN_IN), ('snow', SNOW_IN)):
         x = pt['vals'][VALS.index('qpf' if name == 'rain' else 'sno'), pt['members']]
         x = (x - (x[:, [k0]] if k0 >= 0 else 0)).clip(0)
         m, s = C.looks(x)
         if not np.isfinite(m[ahead[0]:]).all():
             continue
+        # Rain errors go by how long the amounts add up; the first 3 hours have a table of their own.
+        # Snow's was learned on whole days
+        since = LEADS[k0] if k0 >= 0 else 0
+        table = lambda k: (('step', LEADS[k]) if k == ahead[0] else ('total', LEADS[k] - since)) if name == 'rain' else ('snow', LEADS[k])
         rows = {}
-        for amount in levels:
-            p = [C.wet_chance(st, kind, LEADS[k], m[k], s[k], amount) for k in ahead]
+        for inches in levels:
+            p = [C.wet_chance(st, *table(k), m[k], s[k], inches) for k in ahead]
             if None in p:
                 break
-            rows[f'{amount:g}'] = [round(float(y), 3) for y in np.maximum.accumulate(p)]
-        q = quantiles(kind, m, s, st)
-        if len(rows) == len(levels) and q is not None:
+            rows[f'{inches:g}'] = [round(float(y), 3) for y in np.maximum.accumulate(p)]
+        q = amount(pt, name, out['from'], int(t[-1]))
+        if len(rows) == len(levels) and q:
             # more rain is never likelier than less
             for a, b in zip(list(rows), list(rows)[1:]):
                 rows[b] = [min(x, y) for x, y in zip(rows[a], rows[b])]
-            out[name] = {'chance': rows, 'range': [round(float(q[C.PCTS.index(p), -1]), 2) for p in (0.1, 0.5, 0.9)]}
+            out[name] = {'chance': rows, 'range': q}
     return out if 'rain' in out else None
 
 
@@ -712,6 +799,10 @@ def keep_current():
             os.remove(os.path.join(DIR, n))
     while True:
         try:
+            prune(time.time())                      # first: a full disk is why the rest may fail
+        except OSError as err:
+            print(f'[MEMBERS] prune: {err}', flush=True)
+        try:
             now = time.time()
             latest = int(now // 21600) * 21600
             todo = [run_name(latest - k * 21600) for k in range(5) if now - (latest - k * 21600) > 3 * 3600][:4]
@@ -725,7 +816,6 @@ def keep_current():
             if n:
                 r = track_record()['ranges']
                 print(f'[MEMBERS] learned {n} hours; 80% ranges held: ' + ', '.join(f'{k} {v["inside"]:.0%}' for k, v in r.items()), flush=True)
-            prune(now)
         except Exception as err:  # noqa: BLE001 - keep the loop alive
             print(f'[MEMBERS] {err}', flush=True)
         time.sleep(300)
@@ -747,12 +837,10 @@ def train(first, last, out, root):
         folder = path + '.build'
         shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(folder)
-        have = available(date, cycle)
-        if have and len(have) >= MIN_MEMBERS:
-            vals, _, grid = collect(date, cycle, 'conus', have, cell, folder)
-            with open(path + '.tmp', 'wb') as fp:
-                np.savez_compressed(fp, grid=json.dumps(grid), **summarize(vals, 1))
-            os.replace(path + '.tmp', path)
+        have, _ = available(date, cycle)
+        if len(have) >= MIN_MEMBERS:
+            vals, _, grid, _ = collect(date, cycle, 'conus', have, cell, folder)
+            save_npz(path, grid=json.dumps(grid), **summarize(vals, 1))
             print(date, cycle, 'collected', flush=True)
         shutil.rmtree(folder, ignore_errors=True)
     print('learned', learn(run_time(last, '12') + 61 * 3600 + TRUTH_LAG_S, root, cell), 'hours')

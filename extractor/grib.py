@@ -18,11 +18,11 @@ def http_get(url, headers=None, timeout=FETCH_TIMEOUT):
         return resp.read()
 
 
-def http_exists(url):
+def http_exists(url, timeout=15):
     """True/False from the server; None when it could not say (timeout, 5xx, network)."""
     req = urllib.request.Request(url, method='HEAD', headers={'User-Agent': USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT):
+        with urllib.request.urlopen(req, timeout=timeout):
             return True
     except urllib.error.HTTPError as err:
         return False if err.code in (403, 404) else None

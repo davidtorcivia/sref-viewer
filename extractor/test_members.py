@@ -171,4 +171,68 @@ M.trim_asked(time.time())
 old = [r for r in M.built() if time.time() - M.run_time(*r) > M.KEEP_H * 3600]
 assert len(old) == M.ASKED_KEPT and M.built()[0] == run, old
 
+# ---- Amounts over part of a run, as the day rows show them
+day = M.amount(pt, 'rain', start + 12 * 3600, start + 36 * 3600)
+assert len(day) == 3 and day == sorted(day)
+assert M.amount(pt, 'rain', start - 6 * 3600, start + 18 * 3600) is not None, 'the run began during the day'
+assert M.amount(pt, 'rain', start + 48 * 3600, start + 72 * 3600) is None, 'past the end of the run'
+
+# ---- Fetching through failures: a dropped line is waited out, a member with a hole is done without
+small = {**grid, 'Nx': 40, 'Ny': 30}
+tries, down = {}, set()
+
+
+def hour(date, cycle, dom, r, fh):
+    tries[r, fh] = tries.get((r, fh), 0) + 1
+    if (r, fh) in down or down == {'all'} and sum(tries.values()) < 60:
+        raise OSError('down')
+    a = np.full((30, 40), 50.0, np.float32)
+    return {'tmp': a, 'wnd': a / 10} if r == M.NBM else {'tmp': a, 'wnd': a / 10, 'qpf': a * 0 + fh / 100, 'sno': a * 0}, None if r == M.NBM else (a * 0).astype(np.uint8), small
+
+
+real_hour, M.fetch_hour, M.RETRY_S, sleep = M.fetch_hour, hour, (0, 0, 0), M.threading.Event.wait
+M.threading.Event.wait = lambda self, t=None: sleep(self, 0 if t in (1, 2) else t)
+older = M.run_name(start - 21600)
+down = {'all'}
+assert M.build(*older, 'conus', [0, 1, 2, 3, 4]) and M.store_index(M.store_path(*older, 'conus'))['members'] == [0, 1, 2, 3, 4]
+os.remove(M.store_path(*older, 'conus'))
+down = {(2, 30), (M.NBM, 9), (M.RRFS, 12)}
+assert M.build(*older, 'conus', [0, 1, 2, 3, 4])
+gap = M.point(*older, *(float(v) for v in M.lat_lon(small, 10, 10)), 'conus')
+assert gap['members'] == [0, 1, 3, 4] and np.isfinite(gap['best']['tmp']['mid']).all() and M.odds(gap, start) is not None
+with np.load(M.coarse_path(*older)) as z:
+    assert np.isfinite(z['total_m']).all() and np.isnan(z['tmp'][M.LEADS.index(9)]).all()
+os.remove(M.store_path(*older, 'conus'))
+down = {(m, 30) for m in (0, 1, 2)}
+try:
+    M.build(*older, 'conus', [0, 1, 2, 3, 4])
+    raise SystemExit('two members are not an ensemble')
+except M.Holes:
+    assert not os.path.exists(M.store_path(*older, 'conus')) and not any(n.endswith('.build') for n in os.listdir(M.DIR))
+down = set()
+open(M.store_path(*older, 'conus'), 'wb').close()                     # cut short by a power cut: fetched again
+assert M.build(*older, 'conus', [0, 1, 2, 3, 4]) and M.store_index(M.store_path(*older, 'conus'))['ny'] == 15
+M.fetch_hour, M.threading.Event.wait = real_hour, sleep
+
+# ---- Learning goes on past a damaged file
+real_truth, M.truth = M.truth, lambda t, la, lo: {n: np.full(la.shape, v, np.float32) for n, v in (('tmp', 48), ('wnd', 5), ('step', 0.03))}
+M._state = C.new_state(1, 1)
+open(M.coarse_path(*M.run_name(start - 43200)), 'wb').close()
+for n in os.listdir(M.DIR):
+    if '.truth.' in n:
+        open(os.path.join(M.DIR, n), 'wb').write(b'PK cut short')
+assert M.learn(start + 86400) > 0 and not os.path.exists(M.coarse_path(*M.run_name(start - 43200)))
+M.truth = real_truth
+
+# ---- NOAA out of reach is an error, not "not published"
+real_exists, M.http_exists = M.http_exists, lambda url: None
+try:
+    M.request(*M.run_name(start - 400 * 3600), 'conus')
+    raise SystemExit('unreachable read as unpublished')
+except RuntimeError:
+    pass
+M.http_exists = lambda url: False
+assert M.request(*M.run_name(start - 400 * 3600), 'conus') is False
+M.http_exists = real_exists
+
 print('members: all checks passed')

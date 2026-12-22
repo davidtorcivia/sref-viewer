@@ -166,8 +166,8 @@ export function outlook(days, todayKey, name, wetSoon = false) {
     return `${wetSoon ? 'Dry after that' : 'No rain expected'} through ${name(ahead[ahead.length - 1])}`;
 }
 
-/** Index of the hour by which a rising chance has nearly all it will get: the storm is over by then */
-export const settled = by => by.findIndex(c => c >= 0.9 * by[by.length - 1]);
+/** Index of the first hour a rising chance reads what it ends at, in whole percent: "60% by then" is true then */
+export const settled = by => by.findIndex(c => Math.round(c * 100) >= Math.round(by[by.length - 1] * 100));
 
 /**
  * The amount worth naming from the odds: {kind, amount (in), chance (0-1), by (ms)}, or null when

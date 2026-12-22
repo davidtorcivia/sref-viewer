@@ -22,7 +22,6 @@ members into ranges that hold as often as they say is calibrate.py.
 Environment:
   CACHE_DIR             everything that can be fetched again
   CALIBRATION_FILE      what the ranges have learned (keep it)
-  MEMBERS_KEEP_HOURS    how long ensemble runs stay on disk (30; ~155 MB each)
 """
 
 import bz2
@@ -1165,6 +1164,39 @@ def with_ranges(hourly, pt):
     return out
 
 
+def with_line(daily, hourly, pt, tz=DAILY_TZ):
+    """NBM's daily rows with the days the ensemble covers read from the same forecast as the hourly
+    line, so the page agrees with itself; it is also the better one (Dec 2026, to 48 h: lows 7-14%
+    and highs up to 9% closer, rain 12% and snow 10-40%).
+      hi, lo, hi_range, lo_range   the line's highest hour from 8am to 6pm or lowest from midnight to
+                                   9am (NBM's fixed 00z-12z night ends at 4am in the west), its range there
+      qpf, snow, qpf_range, snow_range   the middle and the 8 in 10 of what the members add up to, in
+    Hours mostly over when the hourly series starts, or past the ensemble's end, leave NBM's."""
+    t = hourly['start'] + 3600 * np.arange(len(hourly['tmp']))
+    num = lambda a: np.array([np.nan if x is None else x for x in a], float)
+    line, rng = num(hourly['tmp']), hourly.get('range', {}).get('tmp')
+    out = []
+    for d in daily:
+        d = dict(d)
+        day = datetime.strptime(d['date'], '%Y-%m-%d')
+        utc = lambda h: calendar.timegm(day.timetuple()) + h * 3600
+        for key, hours in (('hi', (8, 18)), ('lo', (0, 9))):
+            a, b = (int(day.replace(hour=h, tzinfo=tz).timestamp()) for h in hours)
+            k = np.flatnonzero((t >= a) & (t <= b))
+            if not rng or not len(k) or t[k[0]] - a > 4 * 3600 or t[k[-1]] < b or np.isnan(line[k]).any():
+                continue
+            at = k[(np.argmax if key == 'hi' else np.argmin)(line[k])]
+            if rng['p10'][at] is None:
+                continue
+            d[key], d[key + '_range'] = round(line[at]), [round(rng['p10'][at]), round(rng['p90'][at])]
+        for key, name, n in (('qpf', 'rain', 2), ('snow', 'snow', 1)):
+            q = members.amount(pt, name, utc(6), utc(30))
+            if q:
+                d[key], d[key + '_range'] = round(q[1], n), [round(q[0], n), round(q[2], n)]
+        out.append(d)
+    return out
+
+
 def ensemble_point(lat, lon, dom):
     """members.point() from the newest run on disk; None when there is none yet or it cannot be read."""
     run = members.newest(dom)
@@ -1284,6 +1316,8 @@ def forecast(lat, lon, tz=DAILY_TZ):
     if daily:
         today = datetime.now(tz).strftime('%Y-%m-%d')
         daily = [d for d in daily if d['date'] >= today]
+        if pt:
+            daily = with_line(daily, hourly, pt, tz)
     return {'lat': lat, 'lon': lon, 'now': now, 'hourly': hourly, 'building': building,
             'daily': daily or None, 'daily_run': ''.join(drun) if daily else None, 'daily_building': daily_building,
             'odds': pt and members.odds(pt, time.time()), 'station': nearest_station(lat, lon)}
@@ -3411,6 +3445,8 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r'20\d{6}', date) or cycle not in members.CYCLES:
                 return self.send_json(400, {'error': 'Invalid date/cycle'})
             if not os.path.exists(members.store_path(date, cycle, dom)):
+                if q.get('disk'):                   # an extra line to compare with is not worth fetching a run for
+                    return self.send_json(404, {'error': f'Run {date}/{cycle}Z is not on disk'})
                 if not members.request(date, cycle, dom):
                     return self.send_json(404, {'error': f'Run {date}/{cycle}Z is not published'})
                 return self.send_json(202, {'building': True})
