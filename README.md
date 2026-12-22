@@ -31,7 +31,8 @@ Tested on forecasts for December 2026 that it had not learned from, at 6 to 60 h
 |---|---|---|
 | Temperature | 76-81% | 1.4-2.0 F: 12-16% below NBM up to 36 h, 21-22% below RRFS after |
 | Wind | 77-81% | 2.0-2.5 mph: 9-17% below NBM up to 36 h, 21-22% below RRFS after |
-| Rain amounts | 75-80% | |
+| Rain so far in a run | 75-82% | |
+| Rain in 3 hours | 71-75%: the misses are mostly heavier rain than the range | |
 | Snow in 24 h | 78% | median miss 0.96" (raw ensemble mean: 1.16") |
 | Daily highs and lows (NBM's own spread) | 72-81% | |
 
