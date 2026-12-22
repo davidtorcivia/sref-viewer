@@ -415,13 +415,18 @@ assert seen[0] == t0 + 15 * 3600 and abs(seen[1] - 3) < 0.11, seen       # throu
 raw = {'start': t0, 'tmp': [round(float(x), 1) for x in warmth(t0 + 3600 * np.arange(85))], 'wind': [50.0] * 85, 'gust': [50.0] * 85, 'dpt': [10.0] * 85}
 moved = X.with_ranges(raw, pt, (t0 + 15 * 3600, 3.0))
 # the plume's best line has the same correction, and stays as it was when the hour cannot be had
-real = X.serving_run, X.line_series, X.hour_analysis
-X.serving_run, X.line_series, X.hour_analysis = lambda *a: (('20260928', '00'), None), lambda *a: raw, lambda *a: (t0 + 15 * 3600, 47.0)
-near = X.this_hour(pt, 40.7, -74.0)['best']['tmp']['mid']
+real = X.serving_run, X.line_series, X.hour_analysis, X.note_tile, X.PLUME_WAIT_S
+X.note_tile, X.PLUME_WAIT_S = lambda tile: None, 0
+X.serving_run, X.line_series, X.hour_analysis = lambda *a: (('20260928', '00'), False), lambda *a: raw, lambda *a: (t0 + 15 * 3600, 47.0)
+near, whole = X.this_hour(pt, 40.7, -74.0)
+near = near['best']['tmp']['mid']
+assert whole is True
 assert abs(near[X.members.LEADS.index(15)] - (pt['best']['tmp']['mid'][X.members.LEADS.index(15)] - 2.7)) < 0.11 and near[-1] == pt['best']['tmp']['mid'][-1]
 X.hour_analysis = lambda *a: 1 / 0
-assert X.this_hour(pt, 40.7, -74.0) is pt
-X.serving_run, X.line_series, X.hour_analysis = real
+assert X.this_hour(pt, 40.7, -74.0) == (pt, False)
+X.serving_run = lambda *a: (None, True)
+assert X.this_hour(pt, 40.7, -74.0) == (pt, False), 'its crops are still being cut'
+X.serving_run, X.line_series, X.hour_analysis, X.note_tile, X.PLUME_WAIT_S = real
 assert abs(moved['tmp'][15] - (at(15) - 2.7)) < 0.11 and moved['tmp'][27] == ln['tmp'][27] and moved['wind'] == ln['wind'], (moved['tmp'][15], at(15), moved['tmp'][27], ln['tmp'][27])
 assert moved['range']['tmp']['p90'][15] - moved['tmp'][15] < 0.5 * (p90[15] - at(15))
 # Today's rain: what fell since 06z and what is to come, unless one of them is unknown
@@ -467,6 +472,14 @@ assert one(40, 20) == {'date': '2026-09-30', 'hi': 40, 'lo': 29, 'lo_range': [25
 back = one(27, 20)
 assert (back['hi'], back['lo'], back['lo_range'], back['hi_range']) == (27, 20, [1, 2], None) and back['freeze'] > 85, back
 X.members.amount = real_amount
+# An hour whose amount fell as snow is one of snow, though it has stopped by the end of it
+real = X.load_crop, X.crop_series, X.earth_winds
+want = {'APCP': [0, .254, .508, .762, .762], 'ASNOW': [0, .00254, .00508, .00508, .00508], 'CSNOW': [0, 1, 0, 0, 0]}
+X.load_crop, X.earth_winds = (lambda path: (0, 0, 0, None)), (lambda p, u, v, lon: (u, v))
+X.crop_series = lambda *a: np.array([want.get(m, [280.0] * 5) for m in X.FORECAST_MSGS], float)
+got = X.hourly_series('20260928', '00', 40.7, -74.0)
+X.load_crop, X.crop_series, X.earth_winds = real
+assert got['qpf'] == [0, .01, .01, .01, 0] and got['snow'] == [0, .1, .1, 0, 0] and got['snowflag'] == [False, True, True, False, False], got
 # Days start where their 6-hourly windows do: 06z in the lower 48 all year, 12z in Hawaii
 z = lambda day, name: [X.time.strftime('%d%H', X.time.gmtime(x)) for x in X.day_amounts(day, X.place_zone(name))]
 for day in ('2026-07-10', '2026-12-10', '2026-11-01'):

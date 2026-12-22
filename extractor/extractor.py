@@ -1018,13 +1018,15 @@ def hourly_series(date, cycle, lat, lon, src='rrfs'):
     # Run totals -> per-hour amounts (hour 0 has no total)
     per_hour = lambda acc: np.diff(np.nan_to_num(acc, nan=0.0), prepend=0.0).clip(0)
     r = lambda a, n=1: [None if np.isnan(x) else round(float(x), n) for x in a]
+    qpf, snow = per_hour(v['APCP'] / 25.4), per_hour(v['ASNOW'] * 39.37)
+    # snowing on the hour, or the hour's amount was mostly snow
+    flag = (np.nan_to_num(v['CSNOW']) >= 0.5) | (qpf > 0) & (snow / 10 >= qpf / 2)
     return {
         'run': f'{date}{cycle}', 'start': frame_time('rrfs', date, cycle, 0), 'step': 3600,
         'tmp': r(K_TO_F(v['TMP'])), 'dpt': r(K_TO_F(v['DPT'])),
         'wind': r(np.hypot(u, w) * 2.23694), 'dir': r(np.degrees(np.arctan2(-u, -w)) % 360, 0),
         'gust': r(v['GUST'] * 2.23694), 'cloud': r(v['TCDC'], 0),
-        'qpf': r(per_hour(v['APCP'] / 25.4), 2), 'snow': r(per_hour(v['ASNOW'] * 39.37), 2),
-        'snowflag': [bool(x >= 0.5) for x in np.nan_to_num(v['CSNOW'])], 'dbz': r(v['REFC'], 0),
+        'qpf': r(qpf, 2), 'snow': r(snow, 2), 'snowflag': [bool(x) for x in flag], 'dbz': r(v['REFC'], 0),
     }
 
 
@@ -1496,16 +1498,26 @@ def line_series(hrun, lat, lon, src, tile):
     return blend_hourly(hourly, *brun, lat, lon, src['nbmh']) if brun else hourly
 
 
+PLUME_WAIT_S = 15                           # crops take 5-15 s to cut; the backend waits 30
+
+
 def this_hour(pt, lat, lon):
-    """A lower 48 point() with its temperature corrected by the hour, as forecast() has it."""
+    """(a lower 48 point() with its temperature corrected by the hour, as forecast() has it; whether it had all
+    that takes). A place not asked for lately is waited for while its crops are cut."""
     src, tile = DOMAINS['conus'][1], forecast_tile(lat, lon)
     try:
+        note_tile(tile)
+        until = time.time() + PLUME_WAIT_S
+        while cutting := any([serving_run(src[k], tile)[1] for k in ('rrfs', 'nbmh')]):
+            if time.time() > until:
+                break
+            time.sleep(1)
         hrun = serving_run(src['rrfs'], tile)[0]
         hourly = hrun and line_series(hrun, lat, lon, src, tile)
-        return members.nudged(pt, error_now(hourly, pt, hour_analysis(lat, lon, time.time()))) if hourly else pt
+        return members.nudged(pt, error_now(hourly, pt, hour_analysis(lat, lon, time.time()))) if hourly else pt, not cutting
     except Exception as err:  # noqa: BLE001 - the run's own line stands without it
         print(f'[PLUME] this hour {lat},{lon}: {err}', flush=True)
-        return pt
+        return pt, False
 
 
 def forecast(lat, lon, tz=DAILY_TZ):
@@ -3715,7 +3727,8 @@ class Handler(BaseHTTPRequestHandler):
             pt = members.point(date, cycle, lat, lon, dom)
             if pt is None:
                 return self.send_json(404, {'error': 'Outside the ensemble grid'})
-            return self.send_json(200, members.plume(this_hour(pt, lat, lon) if dom == 'conus' else pt))
+            pt, whole = this_hour(pt, lat, lon) if dom == 'conus' else (pt, True)
+            return self.send_json(200, {**members.plume(pt), **({} if whole else {'partial': True})})
         except ValueError:
             return self.send_json(400, {'error': 'Invalid date/cycle'})
         except Exception as err:  # noqa: BLE001 - report any failure upstream

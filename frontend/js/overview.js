@@ -539,9 +539,13 @@ async function renderPlace(place, quiet = false) {
     storyBox.append(bolt);
     storyBox.append(...(storm.firstChild ? [storm] : []));
     heroText.append(storyBox, minutes);
+    let lastNc = null;
     const showMinutes = nc => {
         if (seq !== renderSeq) return;
+        lastNc = nc;
         tell(nc);
+        f.dryUntil = dryRadar(f, nc);
+        land?.redraw();
         minutes.replaceChildren(...minuteBars(minutes, nc));
         const said = strikeParts(nc?.lightning);
         if (said.map(n => n.textContent).join() !== [...bolt.children].map(n => n.textContent).join()) bolt.replaceChildren(...said);
@@ -603,6 +607,8 @@ async function renderPlace(place, quiet = false) {
                         Object.assign(f.raw, { daily: d.daily, daily_run: d.daily_run, daily_building: false, everyday: d.everyday });
                         f.days = daysWithObserved(d.daily, f.temp, f.raw.tz, d.everyday?.hi_before);
                         if (seq !== renderSeq) return;
+                        tell(lastNc);
+                        showHero(hero, cursor.t);
                         const was = also;
                         also = likelySection(f);
                         if (was) was.replaceWith(...[also].filter(Boolean));
@@ -642,13 +648,14 @@ function landscape(place, f, sweep = true) {
     const box = el('div', 'sg-land');
     const now = Date.now(), first = all[0].t, last = all[Math.min(24, all.length - 1)].t;
     // the first hour is now, and now is measured
-    const rows = all.map((r, i) => (i || f.temp == null ? r : { ...r, tmp: f.temp }));
+    const measured = all.map((r, i) => (i || f.temp == null ? r : { ...r, tmp: f.temp }));
     const nights = nightsAround(place, now);
     const isNight = t => nights.some(([a, b]) => t >= a && t < b);
     let show = () => {};
     const draw = () => {
         const W = box.clientWidth, H = box.clientHeight;
         if (!W || !H) return;
+        const rows = underRadar(f, measured);
         const edge = parseFloat(getComputedStyle(box).paddingLeft) + 8;
         const slot = (W - 2 * edge) / 24, step = slot > 44 ? 1 : slot > 24 ? 2 : 3, small = step > 1;
         const X = t => edge + (t - first) / HOUR * slot;
@@ -699,7 +706,7 @@ function landscape(place, f, sweep = true) {
             const g = svgEl('g', { class: 'l-hour' }, s);
             svgEl('text', { x, y: clear(x) - 11, class: `l-temp${strong ? ' strong' : ''}`, 'text-anchor': 'middle' }, g).textContent = deg(r.tmp);
             const night = isNight(r.t + HOUR / 2);
-            const cond = r === rows[0] ? f.cond : condition(r, night);
+            const cond = r !== rows[0] ? condition(r, night) : f.dryUntil && isWetKey(f.cond.key) ? condition({ qpf: 0, cloud: f.nowRow?.cloud }, f.night) : f.cond;
             const size = small ? 22 : 24;
             svgTitle(svgEl('use', { href: `#i-${cond.key}`, x: x - size / 2, y: BASE + 8, width: size, height: size }, g), `${hourText(r.t)} · ${cond.label}`);
             const newDay = zHour(r.t) === 0 && r !== rows[0];
@@ -728,6 +735,10 @@ function landscape(place, f, sweep = true) {
         sweep = false;
     };
     onCursor(box, t => show(t));
+    // again when the radar says otherwise of an hour with rain in it than it did
+    const cleared = () => underRadar(f, measured).filter((r, i) => r !== measured[i] && (measured[i].qpf >= 0.01 || !i && isWetKey(f.cond.key))).length;
+    let before = 0;
+    box.redraw = () => { const n = cleared(); if (n !== before) { before = n; draw(); } };
     let size = '', timer = 0;
     new ResizeObserver(() => {
         const k = `${box.clientWidth}x${box.clientHeight}`;
@@ -833,26 +844,34 @@ function minuteBars(box, nc, now = Date.now()) {
     return out;
 }
 
+const isWetKey = key => ['rain', 'snow', 'storm'].includes(key);
+// Until when the radar's next hours are dry where it is to be believed, else 0. It knows better than the model's
+// hour whether it rains, but sees little of the snow in the mountains
+function dryRadar(f, nc) {
+    if (!nc || nc.rain) return 0;
+    const s = f.raw.storm, snowing = s && s.state !== 'over' && s.snow?.mostly && f.cond.key === 'snow';
+    return snowing ? 0 : (nc.time + (nc.dbz.length - 1) * 60) * 1000;
+}
+// The model's hours without the rain of those the radar mostly covers
+const underRadar = (f, rows) => rows.map(r => (r.t + HOUR / 2 < (f.dryUntil || 0) ? { ...r, qpf: 0, dbz: -30 } : r));
+
 // The story in two sizes: lead, the one thing to know (rain or snow about to start or falling, else the
 // wettest day ahead, else how long it stays dry), and rest, the sky now, the next 12 hours and the odds.
 // The radar's next hour (nc) words the near part when it has rain.
 function story(f, nc = null) {
     const now = Date.now();
-    // dry on the radar: the model counts from the first hour the radar does not mostly cover
-    const radarEnd = nc && !nc.rain ? (nc.time + (nc.dbz.length - 1) * 60) * 1000 : 0;
     const [first] = stormCells(f.raw.storm, now, stormUnits), live = !!first && f.raw.storm.state !== 'over';
     const starts = first?.[0] === 'Starts' && `${f.raw.storm.snow?.mostly ? 'Snow' : 'Rain'} starting ${first[1].replace(/^(By|After|Tonight|This)/, w => w.toLowerCase())}`;
     // a storm's hours are a window: the one line's would say otherwise
-    const model = nowcast(f.rows.map(r => (r.t + HOUR / 2 < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText);
+    const model = nowcast(underRadar({ dryUntil: dryRadar(f, nc) }, f.rows), now, hourText);
     const goesOn = live && !!nc && f.raw.storm.ends?.[1] > nc.time + (nc.dbz.length - 1) * 60;
     const soon = nextHour(nc, now, v => rain(v, true), goesOn) || starts || (live && (f.raw.storm.state === 'on' || model.startsWith('Dry')) ? '' : model);
-    const wetNow = ['rain', 'snow', 'storm'].includes(f.cond.key);
+    const wetNow = isWetKey(f.cond.key);
     const wetSoon = live || (soon ? !soon.startsWith('Dry') : wetNow);
     // the weekday within six days, else the date
     const name = d => (Math.round((d.t - zNoon(now)) / 86400000) <= 6 ? zDate(d.t, { weekday: 'long' }) : zDate(d.t, { month: 'short', day: 'numeric' }));
     const days = outlook(f.days, zDay(now), name, wetSoon);
-    // the radar knows better than the model's hour whether it is raining now, but sees little of the snow in the mountains
-    const radarSays = nc && !(live && f.raw.storm.snow?.mostly && f.cond.key === 'snow' && !nc.rain) && wetNow;
+    const radarSays = nc && (nc.rain || dryRadar(f, nc)) && wetNow;
     const cond = nc?.lightning?.recent && nc.lightning.km <= 16 ? 'Thunderstorms' : radarSays ? (nc.rain ? '' : sky(f.nowRow?.cloud ?? 0, f.night)) : f.cond.label;
     const pick = oddsPick(f.raw.odds);
     const odds = pick && pick.by > now ? oddsText(pick) : '';
@@ -863,7 +882,7 @@ function story(f, nc = null) {
     // "Dry for the next 12 hours" says nothing that "No rain expected through ..." does not
     const near = days.startsWith('No rain') ? '' : soon;
     const parts = wetSoon ? [soon, cond, wet ? `${dayLead}${chance ? `, ${chance.toLowerCase()}` : ''}` : dayLead, odds]
-        : dayLead ? [dayLead, cond, near, chance, odds] : [cond, near, odds];
+        : dayLead ? [dayLead, chance, cond, near, odds] : [cond, near, odds];
     const [lead, ...rest] = parts.filter(Boolean);
     return { lead: lead || '', rest: rest.length ? `${rest.join('. ')}.` : '' };
 }
@@ -1671,7 +1690,7 @@ function daysSection(f) {
         const n = d.pop != null ? Math.round(d.pop / 5) : 0;
         const wet = el('span', `sg-day-wet${d.snowy ? ' is-snow' : ''}${(d.pop ?? 0) < 20 ? ' is-low' : ''}`);
         wet.title = d.pop != null ? `${popText(d.pop)} chance of ${anySnow ? 'rain or snow' : 'rain'}` : 'No chance given';
-        const amount = (d.pop ?? 0) >= 30 && (d.snowy || d.qpf >= 0.01) ? `${amountRange(d) || rain(d.snowy ? d.snow : d.qpf, d.snowy)}${d.snowy ? ' snow' : ''}` : '';
+        const amount = (d.pop ?? 0) >= 30 && (d.snowy ? d.snow >= 0.1 || d.snowRange?.[1] >= 0.1 : d.qpf >= 0.01) ? `${amountRange(d) || rain(d.snowy ? d.snow : d.qpf, d.snowy)}${d.snowy ? ' snow' : ''}` : '';
         const sq = el('span', 'sg-squares');
         for (let i = 0; i < 20; i++) sq.append(el('i', i < n ? 'on' : ''));
         wet.append(sq, el('b', null, d.pop != null ? popText(d.pop, true) : '--'), el('small', null, amount));
@@ -2129,7 +2148,7 @@ function renderDetail(body, key, place, f) {
             ? seriesChart(hrs, [], { fmt: v => rain(v), bars: { get: r => r.qpf, snow: r => r.snowy, text: r => precipText(r.qpf, r.snow, r.snowy) }, zero: true })
             : el('p', 'series-readout', 'Dry for the next 48 hours.'),
         rowsList(f.days.slice(0, 11).map(d => {
-            const amt = d.snowy ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : amountRange(d) || 'dry';
+            const amt = d.snowy && d.snow >= 0.1 ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : amountRange(d) || 'dry';
             return [weekday(d.t), d.pop != null ? `${popText(d.pop)} · ${amt}` : cap(amt)];
         }))],
     }[key];

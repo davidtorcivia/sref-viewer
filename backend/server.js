@@ -296,7 +296,7 @@ function fetchPlume(place, ymd, run, onDisk) {
     const entry = { until: Date.now() + 10 * MINUTE, promise };
     const forget = () => { if (plumes.get(key) === entry) plumes.delete(key); };
     // 404: not published yet. Worth a minute, since each asking costs the extractor five requests to S3
-    promise.then(p => { if (p.building) forget(); }, err => { if (err.status === 404) entry.until = Date.now() + MINUTE; else forget(); });
+    promise.then(p => { if (p.building || p.partial) forget(); }, err => { if (err.status === 404) entry.until = Date.now() + MINUTE; else forget(); });
     plumes.delete(key);
     if (plumes.size >= PLUMES_MAX) plumes.delete(plumes.keys().next().value);
     plumes.set(key, entry);
@@ -399,7 +399,8 @@ app.get('/api/refs/:place/:run/:param', async (req, res) => {
         // The run is being fetched (an older one, or the newest minutes after it came out): ask again
         if (plume.building) return res.status(202).set('Cache-Control', 'no-store').json({ building: true });
         const shape = p => (p === 'ptype' ? shapePtype(plume) : shapePlume(plume, p));
-        res.set('Cache-Control', 'public, max-age=600')
+        // partial: without this hour's correction, which its place was not ready for
+        res.set('Cache-Control', plume.partial ? 'no-store' : 'public, max-age=600')
             .json(param === 'all' ? Object.fromEntries([...Object.keys(PLUME_PARAMS), 'ptype'].map(p => [p, shape(p)])) : shape(param));
     } catch (err) {
         console.error(`[PLUME] ${req.params.place} ${date} ${run}Z:`, err.message);

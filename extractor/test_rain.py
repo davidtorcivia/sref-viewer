@@ -144,6 +144,8 @@ peak = lambda k: {'end': np.array([12] * 6), 'hours': np.where((np.arange(12) >=
 assert R.heaviest(peak(4), True) == 4 and R.heaviest(peak(8), True) is None and R.heaviest(peak(8), False) == 8
 assert R.heaviest({**peak(4), 'hours': np.full(12, 0.1)}, True) is None and R.heaviest({**peak(4), 'hours': peak(4)['hours'] / 20}, True) is None
 assert R.heaviest({**peak(0), 'end': np.array([5] * 6)}, True) is None and R.heaviest({**peak(0), 'end': np.array([0] * 6)}, False) is None
+lull = {**peak(0), 'end': np.array([12] * 5 + [30]), 'hours': np.r_[peak(0)['hours'], np.zeros(8), [0.5] * 3, np.zeros(7)]}
+assert R.heaviest(lull, True) is None and R.heaviest({**lull, 'end': np.array([12] * 6)}, True) == 0, 'more of it falls after a pause'
 assert [R.snow_range(z) for z in (1, 4, 9, 20)] == [[0, 3], [1, 7], [3, 12], [9, 23]]
 
 # ---- The whole of it, hour by hour, from what fell and one run
@@ -211,6 +213,12 @@ assert tell(T + 7 * 3600, snow) is None, 'not told as rain when the snow is not 
 flakes.clear()
 s = tell(T + 5 * 3600, run_of(T, [0.5] * 5, [0.2] * 15 + [0] * 21, [0.4] * 5, [0.1] * 15 + [0] * 21))
 assert s['snow']['so'] is None and s['snow']['mostly'] is False, 'rain with an inch of snow in it'
+# what is to come goes with the last hour it may end: the sources that pause count what they have after it
+pause = run_of(T, [[0, 0.2, 0, 0, 0, 0.8]] * 4 + [[0, 0.2, 0.1, 0.1, 0.1, 0.8]], [0.0] * 3 + [0.05] * 3 + [0] * 9 + [0.3] * 3 + [0] * 18)
+back[T + 5 * 3600] = 0.3
+s = tell(T + 5 * 3600, pause)
+assert s['ends'][1] == T + 18 * 3600 and 0.6 < s['come'][1] < 0.95, s
+back.clear()
 # rain that turned to snow hours ago still fell in this storm, and one of four days is told whole
 back.update({T + k * 3600: 0.5 for k in (1, 2, 3)})
 flakes.update({T + k * 3600: 0.2 for k in range(1, 13)})

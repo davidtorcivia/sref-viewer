@@ -205,7 +205,7 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     assert.strictEqual(inbox.length, 0, 'only a new device gets the first message');
     await later(2 * MINUTE);
     const odds = a.got();
-    assert.deepStrictEqual(odds.map(m => [m.title, m.body]), [['Hoboken, New Jersey', '33% chance of at least 1 in of rain by Friday 2 PM']], 'one storm, one message: the largest amount');
+    assert.deepStrictEqual(odds.map(m => [m.title, m.body]), [['Hoboken, New Jersey', '35% chance of at least 1 in of rain by Friday 2 PM']], 'one storm, one message: the largest amount');
     assert.strictEqual(odds[0].headers.ttl, String(6 * 3600));
     for (const p of [0.58, 0.62, 0.55, 0.7, 0.51, 0.6]) { world.odds = () => oddsOf(p, 0); await later(31 * MINUTE); }
     assert.strictEqual(a.got().length, 0, 'hovering');
@@ -220,7 +220,10 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     await later(31 * MINUTE);
     world.odds = () => oddsOf(0.7, 0);
     await later(31 * MINUTE);
-    assert.deepStrictEqual(a.got().map(m => m.body), ['70% chance of at least 0.5 in of rain by Friday 8 PM']);
+    assert.strictEqual(a.got().length, 0, 'the same storm, no likelier than was told');
+    world.odds = () => oddsOf(0.8, 0);
+    await later(31 * MINUTE);
+    assert.deepStrictEqual(a.got().map(m => m.body), ['80% chance of at least 0.5 in of rain by Friday 8 PM']);
 
     // ---- Quiet hours: held until 7 AM and dropped if no longer true; rain about to start is not told ----
     clock = Date.parse('2026-10-10T02:30:00Z');   // 10:30 PM

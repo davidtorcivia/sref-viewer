@@ -169,6 +169,7 @@ const assert = require('node:assert/strict');
     assert.equal(m.length, 1);
     assert.equal(m[0].text, '55–57°, clear');
     // NBM days: local noon, likely-and-measurable precipitation sets the condition
+    assert.deepEqual([{ hi: 0 }, { hi: 32, ptype: 'ice' }, { hi: 40 }, { hi: null }].map(d => f.nbmDays([{ date: '2026-12-23', lo: -9, pop_day: 36, qpf: 0, snow: 0, ptype: null, ...d }])[0].snowy), [true, false, false, false], 'a chance on a day that never thaws is of snow');
     const nd = f.nbmDays([{ date: '2026-10-04', hi: 71, lo: 62, pop_day: 37, qpf: 0.65, ptype: 'rain', cloud: 77 },
         { date: '2026-10-05', hi: 69, lo: null, pop_day: 20, qpf: 0.25, ptype: 'rain', cloud: 54 }]);
     assert.equal(new Date(nd[0].t).getHours(), 12);

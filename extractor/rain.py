@@ -379,7 +379,7 @@ def until(wet, gap):
 
 def ahead(pt, nbm, h):
     """What each source, the members then NBM, makes of the storm from h hours into its run on, hours counted from then:
-    {'end', 'rest', 'start' (None: dry), 'snow': rest of it, 'hours': inches an hour, the members' mean and NBM's as one}."""
+    {'end', 'rest' (up to its own end), 'till' (up to the last of the ends), 'start' (None: dry), 'snow': rest of it, 'hours': inches an hour, the members' mean and NBM's as one}."""
     k, off = int(h // 3), int(h % 3)
     part = np.ones(len(M.LEADS) - k)
     part[0] = (3 - off) / 3                         # of the 3 hours it is in the middle of
@@ -402,12 +402,14 @@ def ahead(pt, nbm, h):
     end.append(n)
     rest.append(x[:n].sum())
     start.append(int(np.argmax(wet)) if n else None)
+    last = max(end)
+    till = [*(rain * part)[:, :math.ceil((last + off) / 3)].sum(1), x[:last].sum()]
     if snow is not None:
         s = nbm[1][h:]
         white.append(s[:until((s >= SNOW_HOUR) | wet, DRY_H)].sum())
     mean = np.repeat(rain.mean(0) / 3, 3)[off:]
     both = np.where(np.arange(len(mean)) < len(x), (mean + np.pad(x, (0, max(0, len(mean) - len(x))))[:len(mean)]) / 2, mean)
-    return {'end': np.array(end), 'rest': np.array(rest), 'start': start, 'snow': np.array(white), 'hours': both}
+    return {'end': np.array(end), 'rest': np.array(rest), 'till': np.array(till), 'start': start, 'snow': np.array(white), 'hours': both}
 
 
 def halves(x):
@@ -415,11 +417,11 @@ def halves(x):
     return (root(x[:-1]).mean() + root(x[-1])) / 2
 
 
-def to_come(a, south):
-    """[low, middle, high] inches still to fall and [first, last] hour it may end. The range held 81-85% whether the
-    sources agree on the end or not, the end 87% (gauges 81%)."""
+def to_come(a, south, rest='rest'):
+    """[low, middle, high] inches still to fall and [first, last] hour it may end. With rest 'till' the range held
+    90% of the time by the last of those hours, 83% until 6 dry ones; the end 85-87% (gauges 81%)."""
     first, last = math.floor(0.8 * a['end'].min()), int(a['end'].max()) + 1
-    c, w = halves(a['rest']), min(last - first, 36)
+    c, w = halves(a[rest]), min(last - first, 36)
     mid = square(0.02 + 0.90 * c)
     return [min(mid, square(-0.14 + 0.87 * c - 0.009 * w - 0.20 * south * c)), mid,
             max(mid, square(0.21 + 0.89 * c + 0.015 * w + 0.30 * south * c))], [first, last]
@@ -436,7 +438,8 @@ def heaviest(a, raining):
         return None
     three = np.convolve(p, np.ones(3), 'valid')
     k = int(np.argmax(three))
-    return k if three[k] >= 0.4 * p.sum() and k <= (6 if raining else 9) else None
+    later = np.convolve(a['hours'][:int(e.max())], np.ones(3), 'valid').max()       # by the last of the ends
+    return k if three[k] >= max(0.4 * p.sum(), later - 1e-9) and k <= (6 if raining else 9) else None
 
 
 def snow_range(z):
@@ -474,6 +477,7 @@ def at_hour(run, nbm, rain, snow, h, south):
         enter = enter or white['total'] >= 2 and (falling or bool((a['snow'] >= 1).all()))
         wet = falling
     leave = not m and come[1] < 0.10 and (not white or white['rest'] < 1) and not enter
+    come = to_come(a, south, 'till')[0]             # told beside the last hour it may end
     return {'so': so, 'come': come, 'ends': ends, 'snow': white, 'wet': wet, 'began': m > 0, 'enter': enter, 'leave': leave, 'ahead': a}
 
 

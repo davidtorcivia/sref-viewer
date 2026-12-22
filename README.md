@@ -68,10 +68,10 @@ gauge-corrected radar, September to December 2026 (snow against observers, some 
 | | |
 |---|---|
 | Fallen so far | hourly radar with gauges, good to about 30% from an inch up, 50% at a quarter to half an inch |
-| Still to come | the range held 84% |
+| Still to come | the range held 90% by the last hour given, 83% until six dry hours |
 | Ends | between the hours given 85-87% of the time, 81% at gauges. When it is wrong it is mostly later |
 | Starts | between the hours given 81% of the time |
-| Heaviest 3 hours | the hours named had at least half the rain of the heaviest three 73% of the time when that is now, 66% when it is later |
+| Heaviest 3 hours | the hours named had at least half the rain of the heaviest three 74% of the time when that is now, 66% when it is later |
 | Snow so far, snow total | the range held 83-90%, 86%: the total on 23 days only |
 
 Thunderstorms, in the lower 48, against flashes seen from space (GOES GLM) and reports of hail and wind (NCEI

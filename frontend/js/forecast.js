@@ -547,7 +547,7 @@ export function moonPath(cx, cy, r, phase) {
  * Daily rows from the NBM `daily` list ({date 'YYYY-MM-DD', hi, lo,
  * pop_day, qpf, snow, ptype, cloud, ...}), shaped like dailyRows' output:
  * {key, t (local noon), hi, lo, hiRange, loRange, pop, qpf, snow, snowy (the day's amount is mostly
- * snow: a trace on a rainy day does not make it one), gust, cond}. The condition
+ * snow: a trace on a rainy day does not make it one; without an amount, a day that never thaws), gust, cond}. The condition
  * shows precipitation only when it is both likely (30% or more) and
  * measurable; otherwise the day's mean cloud cover. An amount not given stays
  * null: it is not a dry day (whatChanged()).
@@ -560,7 +560,7 @@ export function nbmDays(daily) {
         const c = d.cloud ?? 50;
         const cond = i < STORM_DAYS && d.thunder >= STORM_DAY && d.ptype !== 'snow' ? { key: 'storm', label: 'Thunderstorms' } : wet ? (d.ptype === 'snow' ? { key: 'snow', label: 'Snow' } : { key: 'rain', label: d.ptype === 'ice' ? 'Freezing rain' : 'Rain' })
             : c < 25 ? { key: 'clear', label: 'Sunny' } : c < 60 ? { key: 'partly', label: 'Partly cloudy' } : { key: 'cloudy', label: 'Cloudy' };
-        const snowy = (d.snow ?? 0) >= 0.1 && (d.ptype == null || d.ptype === 'snow');
+        const snowy = (d.snow ?? 0) >= 0.1 ? d.ptype == null || d.ptype === 'snow' : d.ptype == null && d.hi != null && d.hi <= 32;
         return { key: dayKey(t), t, hi: d.hi, lo: d.lo, hiRange: d.hi_range ?? null, loRange: d.lo_range ?? null,
             qpfRange: d.qpf_range ?? null, snowRange: d.snow_range ?? null,   // [low, high] inches, 8 in 10
             pop: d.pop_day, qpf: d.qpf ?? null, snow: d.snow ?? null, snowy, freeze: d.freeze ?? null, thunder: d.thunder ?? null, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
