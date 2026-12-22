@@ -1,15 +1,18 @@
 /**
  * Weather overview, Signal layout: one place per page, switched by the place
  * chips. Color is temperature and nothing else (signal.js rampColor).
- *   hero      the next 24 hours as a color field, the observed temperature,
- *             one sentence, and the 48-hour spiral (last 24 h observed inside,
- *             next 24 h forecast outside)
- *   readouts  eight values at the cursor time; a card slides its detail open below
- *   hours     48 hours: the forecast line in its 8-in-10 range, cloud cover, wind
- *   odds      the chance of rain and snow amounts by the end of the ensemble (hidden when dry)
- *   days      the NBM days on one temperature axis, the chance of rain as 20 squares
+ *   hero      where, the observed temperature, one story in two sizes, and the next 24 hours as a
+ *             landscape along the bottom, on a color field that runs through the same hours
+ *   dial      the 48-hour spiral (last 24 h observed inside, next 24 h forecast outside) with
+ *             daylight and wind, beside the readouts
+ *   odds      how much rain or snow, and how its chance builds up to then (hidden when dry)
+ *   hours     48 hours: the forecast line in its 8-in-10 range, rain and snow, cloud cover, wind
+ *   days      the NBM days on one temperature axis
+ *   readouts  ten values at the cursor time; a card slides its detail open below
  *   radar, ensemble plumes
- * One cursor time drives the hero number, the readouts, the chart and the
+ * One mark for uncertainty everywhere: a pale band where it lands 8 times in 10, the best estimate
+ * solid on it.
+ * One cursor time drives the hero number, the landscape, the readouts, the chart and the
  * spiral; a drag on the chart or the spiral moves it, release returns to now.
  * Data: /api/forecast, /api/history, /api/refs, /api/geocode, /api/radar/alerts.
  * Routes: #  (the first place)  and  #p=<id>.
@@ -24,6 +27,7 @@ import {
 import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldColor } from './signal.js?v=__V__';
 import * as U from './units.js?v=__V__';
 import * as Z from './zone.js?v=__V__';
+import { setTabPlace } from './nav.js?v=__V__';
 
 const PLACES_KEY = 'wx-places';
 const UNITS_KEY = 'wx-units';
@@ -440,11 +444,6 @@ function renderChips(activeId) {
 
 // ============ One place ============
 
-// Phones: the color field fills the first screen and the spiral follows it
-const narrowScreen = matchMedia('(max-width: 860px)');
-let placeSpiral = () => {};   // the current page's: move the spiral in or out of the color field
-narrowScreen.addEventListener?.('change', () => placeSpiral());
-
 let renderSeq = 0;
 // the user has done something on the page a redraw would undo (the radar map reloading is fine:
 // on wide screens it is in view from the start, and old data must not stay for that)
@@ -462,45 +461,75 @@ async function renderPlace(place, quiet = false) {
     renderChips(place.id);
     view.replaceChildren();
     const top = el('section', 'sg-top');
+    top.classList.add('is-loading');
     const heroText = el('div', 'sg-hero');
-    const label = el('div', 'sg-label', place.name);
+    const where = el('div', 'sg-where');
+    where.append(el('h1', 'sg-place', place.name));
+    if (place === shared) where.append(saveButton(place));
+    const label = el('div', 'sg-label', 'Loading the forecast');
+    const figure = el('div', 'sg-figure');
     const num = el('div', 'sg-num sg-skeleton', '--');
-    heroText.append(label, num);
+    const marks = el('dl', 'sg-marks');
+    figure.append(num, marks);
+    heroText.append(where, label, figure);
     top.append(heroText);
     view.append(top);
     document.title = `${place.name} · WX-Plumes`;
+    const tabPlace = () => setTabPlace({ lat: place.lat, lon: place.lon, name: place.here ? 'My location' : place.name, tz: zone });
+    tabPlace();
 
     // a place nobody has asked for before takes a while: say so instead of an empty page
-    const waiting = el('p', 'sg-sentence');
+    const waiting = el('div', 'sg-story');
     waiting.setAttribute('role', 'status');
     const slow = setTimeout(() => {
         if (seq !== renderSeq) return;
-        waiting.textContent = 'First look at this area. Cutting its forecast from the national grids, about 15 seconds.';
+        waiting.append(el('p', 'sg-lead', 'First look at this area'), el('p', 'sg-sentence', 'Cutting its forecast from the national grids. About 15 seconds.'));
         heroText.append(waiting);
     }, 2500);
     let f;
     try {
         f = await forecastFor(place);
     } catch {
-        if (seq === renderSeq) heroText.append(el('p', 'sg-sentence', 'Forecast unavailable. Try again in a moment.'));
+        if (seq !== renderSeq) return;
+        top.classList.remove('is-loading');
+        label.textContent = '';
+        figure.remove();
+        const failed = el('div', 'sg-story');
+        failed.setAttribute('role', 'alert');
+        const again = el('button', 'sg-btn', 'Try again');
+        again.type = 'button';
+        again.addEventListener('click', () => route(true));
+        failed.append(el('p', 'sg-lead', 'Forecast unavailable'),
+            el('p', 'sg-sentence', navigator.onLine === false ? 'You are offline. It loads again once you are back.' : 'The forecast did not load. Try again in a moment.'), again);
+        heroText.append(failed);
         return;
     }
     finally { clearTimeout(slow); waiting.remove(); }
     if (seq !== renderSeq) return;   // another render started meanwhile (navigation, refresh)
     zone = f.raw.tz || undefined;
+    tabPlace();
+    top.classList.remove('is-loading');
     num.classList.remove('sg-skeleton');
     const next24 = f.upcoming.slice(0, 25);
     top.style.background = fieldGradient(next24, f.temp);
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--paper').trim() || PAPER);
-    top.prepend(skyTicks(next24));
-    const strip = hourStrip(next24);
+    const land = landscape(place, f, !quiet);
 
-    const sentence = el('p', 'sg-sentence', headline(f));
+    const storyBox = el('div', 'sg-story');
+    const lead = el('p', 'sg-lead'), sentence = el('p', 'sg-sentence');
+    storyBox.append(lead, sentence);
+    const tell = nc => {
+        const s = story(f, nc);
+        lead.textContent = s.lead;
+        lead.classList.toggle('is-long', s.lead.length > 40);
+        sentence.textContent = s.rest;
+    };
+    tell(null);
     const minutes = el('div', 'sg-minutes');   // empty (hidden) unless rain is due within the nowcast's two hours
-    heroText.append(sentence, minutes);
+    heroText.append(storyBox, minutes);
     const showMinutes = nc => {
         if (seq !== renderSeq) return;
-        sentence.textContent = headline(f, nc);
+        tell(nc);
         minutes.replaceChildren(...minuteBars(minutes, nc));
     };
     nowcastFor(place).then(showMinutes);
@@ -512,15 +541,13 @@ async function renderPlace(place, quiet = false) {
     const alerts = el('section', 'sg-alertbox');   // empty (hidden) unless an alert covers the place
     alerts.setAttribute('aria-label', 'Weather alerts');
     top.after(alerts);
-    const hero = { label, num, place, f };
+    const hero = { label, num, marks, f };
     showHero(hero, null);
 
     const spiralBox = el('div', 'sg-spiral');
-    placeSpiral = () => {
-        if (narrowScreen.matches) { top.append(strip.el); alerts.after(spiralBox); } else top.append(spiralBox, strip.el);
-    };
-    placeSpiral();
     const cells = readouts(place, f);
+    cells.head.after(spiralBox);
+    if (land) top.append(land);
     const hours = hoursSection(place, f);
     const oddsSec = oddsSection(f);
     const daysSec = daysSection(f);
@@ -528,7 +555,7 @@ async function renderPlace(place, quiet = false) {
     const radar = radarPanel(place);
     const plume = plumePanel(place, f);
     more.append(radar, ...(plume ? [plume] : []));
-    view.append(cells.sec, ...(hours ? [hours] : []), ...(oddsSec ? [oddsSec] : []), ...(daysSec ? [daysSec] : []), more, placeFooter(place, f));
+    view.append(...[oddsSec, hours, daysSec, cells.sec, more, placeFooter(place, f)].filter(Boolean));
 
     let hist = null;
     // a redraw keeps keyboard focus on the spiral
@@ -562,7 +589,7 @@ async function renderPlace(place, quiet = false) {
                         f.days = daysWithObserved(d.daily, f.temp, f.raw.tz);
                         if (seq !== renderSeq) return;
                         const d2 = daysSection(f);
-                        if (d2) (daysSec ? daysSec.replaceWith(d2) : more.before(d2));
+                        if (d2) (daysSec ? daysSec.replaceWith(d2) : cells.sec.before(d2));
                         return;
                     }
                 } catch { /* try again */ }
@@ -587,56 +614,148 @@ function fieldGradient(rows, temp) {
     return stops.length > 1 ? `linear-gradient(90deg, ${stops.join(', ')})` : temp != null ? soft(temp) : '';
 }
 
-// Cloud cover along the top edge of the color field: ink density per hour
-function skyTicks(rows) {
-    const strip = el('div', 'sg-sky');
-    strip.setAttribute('aria-hidden', 'true');
-    for (const r of rows.slice(0, 24)) {
-        const i = el('i');
-        i.style.opacity = ((r.cloud ?? 0) / 100 * 0.85).toFixed(2);
-        strip.append(i);
-    }
-    return strip;
+// The next 24 hours along the bottom of the color field: the temperature as a landscape in its
+// 8-in-10 range, night shaded, rain and snow rising from the ground, the sky and the hours beneath.
+// Pointing at it (or the arrow keys) moves the cursor.
+function landscape(place, f, sweep = true) {
+    const all = f.upcoming.slice(0, 28);
+    if (all.length < 3) return null;
+    const box = el('div', 'sg-land');
+    const now = Date.now(), first = all[0].t, last = all[Math.min(24, all.length - 1)].t;
+    // the first hour is now, and now is measured
+    const rows = all.map((r, i) => (i || f.temp == null ? r : { ...r, tmp: f.temp }));
+    const nights = nightsAround(place, now);
+    const isNight = t => nights.some(([a, b]) => t >= a && t < b);
+    let show = () => {};
+    const draw = () => {
+        const W = box.clientWidth, H = box.clientHeight;
+        if (!W || !H) return;
+        const edge = parseFloat(getComputedStyle(box).paddingLeft) + 8;
+        const slot = (W - 2 * edge) / 24, step = slot > 44 ? 1 : slot > 24 ? 2 : 3, small = step > 1;
+        const X = t => edge + (t - first) / HOUR * slot;
+        const TOP = 38, BASE = H - 58;   // the ground: the sky and the hours go under it
+        const ens = (f.ranges.tmp || []).filter(m => m.x >= first - 3 * HOUR && X(m.x) <= W + 4 * slot);
+        const vals = [...rows.map(r => r.tmp), ...ens.flatMap(m => [m.p10, m.p90])];
+        let lo = Math.min(...vals), hi = Math.max(...vals);
+        if (hi - lo < 14) { const m = (hi + lo) / 2; lo = m - 7; hi = m + 7; }   // a flat day looks flat
+        const Y = v => TOP + (1 - (v - lo) / (hi - lo)) * (BASE - TOP - 22);
+        const s = svgEl('svg', { width: W, height: H, class: `sg-svg land${sweep ? ' land-in' : ''}`, role: 'img',
+            'aria-label': 'Temperature, sky, rain and snow for the next 24 hours. Arrow keys step through the hours.' });
+        const defs = svgEl('defs', {}, s);
+        const dusk = svgEl('linearGradient', { id: 'landDusk', x1: 0, x2: 0, y1: 0, y2: 1 }, defs);
+        svgEl('stop', { offset: 0, class: 'l-dusk0' }, dusk);
+        svgEl('stop', { offset: 0.5, class: 'l-dusk1' }, dusk);
+        // (dusk and dawn come on in steps, half an hour each)
+        for (const [a, b] of nights.flatMap(([a, b]) => [0, 0.5, 1].map(k => [a + k * HOUR, b - k * HOUR]))) {
+            const xa = X(a) <= edge ? 0 : X(a), xb = Math.min(W, X(b));
+            if (xb > 0 && xa < W) svgTitle(svgEl('rect', { x: xa, y: 0, width: xb - xa, height: H, fill: 'url(#landDusk)' }, s), isNight(a + 60000) && isNight(a - 60000) ? 'Night' : `Night: ${timeOf(a)} to ${timeOf(b)}`);
+        }
+        const line = rows.map(r => [X(r.t), Y(r.tmp)]);
+        const path = monotonePath(line), [xe] = line[line.length - 1];
+        svgEl('path', { d: `M0,${line[0][1].toFixed(1)}L${path.slice(1)}L${xe.toFixed(1)},${BASE}L0,${BASE}Z`, class: 'l-ground' }, s);
+        if (ens.length > 1) {
+            const top = monotonePath(ens.map(m => [X(m.x), Y(m.p90)])), bot = monotonePath(ens.map(m => [X(m.x), Y(m.p10)]).reverse());
+            const id = 'landClip';
+            svgEl('rect', { x: edge, y: 0, width: W - edge, height: H }, svgEl('clipPath', { id }, defs));
+            svgEl('path', { d: `${top}L${bot.slice(1)}Z`, class: 'l-band', 'clip-path': `url(#${id})` }, s);
+        }
+        for (const r of rows) {
+            if (!(r.qpf >= 0.01)) continue;
+            const h = 8 + Math.sqrt(Math.min(1, r.qpf / 0.3)) * (BASE - TOP) * 0.55, w = Math.max(5, slot * 0.62);
+            svgTitle(svgEl('rect', { x: X(r.t) + (slot - w) / 2, y: BASE - h, width: w, height: h, rx: 2, class: r.snowy ? 'l-wet l-snow' : 'l-wet' }, s),
+                `${weekday(r.t)} ${hourText(r.t)} · ${precipText(r.qpf, r.snow, r.snowy)}`);
+        }
+        svgEl('path', { d: path, class: 'l-line', pathLength: 1 }, s);
+        svgEl('line', { x1: 0, x2: W, y1: BASE, y2: BASE, class: 'l-base' }, s);
+        const day = rows.slice(0, 25), peak = day.reduce((a, r) => (r.tmp > a.tmp ? r : a)), low = day.reduce((a, r) => (r.tmp < a.tmp ? r : a));
+        // labels on round clock hours; the day's high and low heavier
+        const labeled = day.filter((r, i) => !i || (i * slot > (step === 1 ? 24 : 38) && zHour(r.t) % step === 0));
+        // the line's highest point under a label, so a steep stretch does not run through it
+        const clear = x => Math.min(...line.map(([lx, ly], i) => {
+            const [nx, ny] = line[i + 1] || [lx, ly], at = [x - 15, x, x + 15].filter(q => q >= lx && q <= nx);
+            return Math.min(Math.abs(lx - x) <= 15 ? ly : H, ...at.map(q => ly + (ny - ly) * (q - lx) / (nx - lx || 1)));
+        }));
+        for (const r of labeled) {
+            const x = X(r.t), strong = Math.round(r.tmp) === Math.round(peak.tmp) || Math.round(r.tmp) === Math.round(low.tmp);
+            const g = svgEl('g', { class: 'l-hour' }, s);
+            svgEl('text', { x, y: clear(x) - 11, class: `l-temp${strong ? ' strong' : ''}`, 'text-anchor': 'middle' }, g).textContent = deg(r.tmp);
+            const night = isNight(r.t + HOUR / 2);
+            const cond = r === rows[0] ? f.cond : condition(r, night);
+            const size = small ? 22 : 24;
+            svgTitle(svgEl('use', { href: `#i-${cond.key}`, x: x - size / 2, y: BASE + 8, width: size, height: size }, g), `${hourText(r.t)} · ${cond.label}`);
+            const newDay = zHour(r.t) === 0 && r !== rows[0];
+            svgEl('text', { x, y: H - 9, class: `l-time${newDay || r === rows[0] ? ' strong' : ''}`, 'text-anchor': 'middle' }, g).textContent = r === rows[0] ? 'Now' : newDay ? zDate(r.t, { weekday: 'short' }) : hourOf(r.t);
+        }
+        svgEl('circle', { cx: line[0][0], cy: line[0][1], r: 6, class: 'l-now' }, s);
+        const cur = svgEl('g', { class: 'l-cursor', visibility: 'hidden' }, s);
+        const bar = svgEl('line', { y1: 0, y2: BASE }, cur), dot = svgEl('circle', { r: 7 }, cur);
+        show = t => {
+            const r = t == null ? null : rows.find(x => x.t <= t && x.t + HOUR > t);
+            if (!r || r.t > last) { cur.setAttribute('visibility', 'hidden'); return; }
+            const x = X(r.t);
+            bar.setAttribute('x1', x); bar.setAttribute('x2', x);
+            dot.setAttribute('cx', x); dot.setAttribute('cy', Y(r.tmp));
+            cur.setAttribute('visibility', 'visible');
+        };
+        const old = box.querySelector('svg'), hadFocus = old && old === document.activeElement;
+        box.replaceChildren(s);
+        keyScrub(s, first, last);
+        if (hadFocus) s.focus();
+        scrubSurface(s, e => {
+            const t = first + Math.round((e.clientX - s.getBoundingClientRect().left - edge) / slot) * HOUR;
+            return t <= first ? null : Math.min(last, t);
+        });
+        show(cursor.t);
+        sweep = false;
+    };
+    onCursor(box, t => show(t));
+    let size = '', timer = 0;
+    new ResizeObserver(() => {
+        const k = `${box.clientWidth}x${box.clientHeight}`;
+        if (k === size) return;
+        const isFirst = !size;
+        size = k;
+        clearTimeout(timer);
+        if (isFirst) draw(); else timer = setTimeout(draw, 80);
+    }).observe(box);
+    return box;
 }
 
-// The next 24 hours as blocks along the bottom of the color field, time and temperature;
-// pointing at one moves the cursor there
-function hourStrip(rows) {
-    const box = el('div', 'sg-strip');
-    const cells = rows.slice(0, 24).map((r, i) => {
-        const c = el('div', 'sg-strip-h');
-        c.append(el('span', null, hourOf(r.t)), el('b', null, deg(r.tmp)));
-        const t = i ? r.t : null;   // the first block is the current hour: now
-        c.tabIndex = 0;
-        c.setAttribute('role', 'button');
-        c.setAttribute('aria-label', `${hourText(r.t)}, ${deg(r.tmp)}`);
-        const toggle = () => { const on = !(pinned && cursor.t === t); setCursor(on ? t : null); pinned = on && t != null; };
-        c.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse' && !pinned) setCursor(t); });
-        c.addEventListener('pointerup', toggle);
-        c.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
-        box.append(c);
-        return [r, c];
+// A shared link's place, kept with a tap
+function saveButton(place) {
+    const b = el('button', 'sg-save');
+    b.type = 'button';
+    b.append(icon('plus', 'ic-xs'), 'Save place');
+    b.addEventListener('click', () => {
+        const id = `${place.lat.toFixed(4)},${place.lon.toFixed(4)}`;
+        if (!places.some(x => x.id === id)) places.push({ id, name: place.name, lat: place.lat, lon: place.lon });
+        savePlaces();
+        route(true);
     });
-    box.classList.add('scrub');
-    box.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse' && !pinned) setCursor(null); });
-    onCursor(box, t => { for (const [r, c] of cells) c.classList.toggle('on', t != null && r.t <= t && r.t + HOUR > t); });
-    return { el: box };
+    return b;
 }
 
 // The hero number: the observation at rest, the forecast at the cursor
-function showHero({ label, num, place, f }, t) {
-    if (t == null) {
+function showHero({ label, num, marks, f }, t) {
+    const now = t == null, r = now ? null : rowAt(f, t);
+    if (!now && !r) return;
+    if (now) {
         const age = f.obs?.time ? Math.round((Date.now() - f.obs.time * 1000) / 60000) : null;
         label.textContent = f.obs?.time
-            ? `Now · observed ${timeOf(f.obs.time * 1000)}${zoneTag(f.obs.time * 1000)}${age != null && age >= 2 ? `, ${ago(age)}` : ''} · ${place.name}`
-            : `Now · ${place.name}`;
+            ? `Now, observed ${timeOf(f.obs.time * 1000)}${zoneTag(f.obs.time * 1000)}${age != null && age >= 2 ? ` (${ago(age)})` : ''}`
+            : 'Now';
         num.textContent = deg(f.temp);
-        return;
+    } else {
+        label.textContent = `Forecast for ${weekday(t).replace('Today', 'today')} ${hourText(t)}`;
+        num.textContent = deg(r.tmp);
     }
-    const r = rowAt(f, t);
-    if (!r) return;
-    label.textContent = `${weekday(t)} ${hourText(t)} · forecast`;
-    num.textContent = deg(r.tmp);
+    const feels = now ? f.feels : r.tmp != null && r.dpt != null ? feelsLike(r.tmp, r.dpt, r.wind ?? 0) : null;
+    const day = f.days.find(d => d.key === zDay(now ? Date.now() : t));
+    marks.replaceChildren(...[['Feels like', feels], ['High', day?.hi], ['Low', day?.lo]].filter(([, v]) => v != null).map(([k, v]) => {
+        const m = el('div');
+        m.append(el('dt', null, k), el('dd', null, deg(v)));
+        return m;
+    }));
 }
 
 // "12 min ago", "1 h 35 min ago"
@@ -671,27 +790,37 @@ function minuteBars(box, nc, now = Date.now()) {
     return out;
 }
 
-// One sentence: the sky now, the next 12 hours, and the next rain in the days;
-// the radar's next hour (nc) words the near part when it has rain
-function headline(f, nc = null) {
+// The story in two sizes: lead, the one thing to know (rain or snow about to start or falling, else the
+// wettest day ahead, else how long it stays dry), and rest, the sky now, the next 12 hours and the odds.
+// The radar's next hour (nc) words the near part when it has rain.
+function story(f, nc = null) {
     const now = Date.now();
     const soon = nextHour(nc, now, v => rain(v, true)) || nowcast(f.rows, now, hourText);
     const wetSoon = !!soon && !soon.startsWith('Dry');
     // the weekday within six days, else the date
     const name = d => (Math.round((d.t - zNoon(now)) / 86400000) <= 6 ? zDate(d.t, { weekday: 'long' }) : zDate(d.t, { month: 'short', day: 'numeric' }));
     const days = outlook(f.days, zDay(now), name, wetSoon);
-    // "Dry for the next 12 hours" says nothing that "No rain expected through ..." does not
     // the radar knows better than the model's hour whether it is raining now
     const radarSays = nc && (f.cond.key === 'rain' || f.cond.key === 'snow');
     const cond = radarSays ? (nc.rain ? '' : sky(f.nowRow?.cloud ?? 0, f.night)) : f.cond.label;
     const pick = oddsPick(f.raw.odds);
     const odds = pick && pick.by > now ? oddsText(pick) : '';
-    const parts = [cond, days.startsWith('No rain') ? '' : soon, days, odds].filter(Boolean);
-    return parts.length ? `${parts.join('. ')}.` : '';
+    // "Snow likely Wednesday (100%)", "Chance of rain Sunday, 40%": the day leads, its chance follows
+    const wet = days.match(/^(.*?)(?: \((\d+)%\)|, (\d+)%)$/);
+    const dayLead = wet ? wet[1] : days;
+    const chance = wet && !odds ? `${popText(Number(wet[2] ?? wet[3]))} chance` : '';
+    // "Dry for the next 12 hours" says nothing that "No rain expected through ..." does not
+    const near = days.startsWith('No rain') ? '' : soon;
+    const parts = wetSoon ? [soon, cond, wet ? `${dayLead}${chance ? `, ${chance.toLowerCase()}` : ''}` : dayLead, odds]
+        : dayLead ? [dayLead, cond, near, chance, odds] : [cond, near, odds];
+    const [lead, ...rest] = parts.filter(Boolean);
+    return { lead: lead || '', rest: rest.length ? `${rest.join('. ')}.` : '' };
 }
 
 // "70% chance of at least 1" by Thursday night"
-const percent = p => (p > 0.99 ? 'Over 99%' : p < 0.01 ? 'Under 1%' : `${Math.round(p * 100)}%`);
+const percent = (p, short) => (p > 0.99 ? (short ? '>99%' : 'Over 99%') : p < 0.01 ? (short ? '<1%' : 'Under 1%') : `${Math.round(p * 100)}%`);
+// A whole-percent chance from the days: certainty is never claimed at either end
+const popText = (p, short) => (p >= 100 ? (short ? '>99%' : 'Over 99%') : p <= 0 ? (short ? '<1%' : 'Under 1%') : `${p}%`);
 const zPart = ms => dayPart(ms, t => zDate(t, { weekday: 'long' }), zHour);
 const oddsText = o => `${percent(o.chance)} chance of at least ${amountText(o.amount, o.kind === 'snow')}${o.kind === 'snow' ? ' of snow' : ''} by ${zPart(o.by)}`;
 // A round threshold in the reader's units: 1" / 25 mm, 6" / 15 cm
@@ -806,21 +935,21 @@ function spiralSvg(place, f, hist, sweep = true) {
     // Center: the day behind against the day ahead
     const { C } = SPIRAL, tb = sp.table;
     const cell = (x, y, cls, text, anchor = 'middle') => { svgEl('text', { x, y, class: cls, 'text-anchor': anchor }, s).textContent = text; };
-    const orDash = (v, fmt) => (v == null ? '—' : fmt(v));
-    cell(C - 46, C - 56, 'sp-th', 'Last 24 h');
-    cell(C + 46, C - 56, 'sp-th', 'Next 24 h');
+    const orDash = (v, fmt) => (v == null ? '--' : fmt(v));
+    cell(C - 58, C - 56, 'sp-th', 'Last 24 h');
+    cell(C + 58, C - 56, 'sp-th', 'Next 24 h');
     const rows3 = [
         [future.some(r => r.snowy && r.qpf >= 0.01) ? 'snow' : 'rain', orDash(tb.pastRain, v => (v < 0.005 ? 'Dry' : rain(v))), tb.nextRain < 0.005 ? 'Dry' : rain(tb.nextRain), null],
         ['low', orDash(tb.pastLow, deg), orDash(tb.nextLow, deg), tb.nextLowAt],
         ['high', orDash(tb.pastHigh, deg), orDash(tb.nextHigh, deg), tb.nextHighAt],
     ];
     rows3.forEach(([k, a, b, at], i) => {
-        const y = C - 18 + i * 44;
-        cell(C - 46, y, 'sp-td', a);
-        const nb = svgEl('text', { x: C + 46, y, class: 'sp-td', 'text-anchor': 'middle' }, s);
+        const y = C - 14 + i * 42;
+        cell(C - 58, y, 'sp-td', a);
+        const nb = svgEl('text', { x: C + 58, y, class: 'sp-td', 'text-anchor': 'middle' }, s);
         nb.textContent = b;
         if (at) svgTitle(nb, `${cap(partOfDay(at, now))} around ${hourText(at)}`);
-        cell(C, y + 15, 'sp-tl', k);
+        cell(C, y - 6, 'sp-tl', k);
     });
 
     // The cursor on the spiral
@@ -869,6 +998,17 @@ function tempGradient(svg, yTop, yBottom, fTop, fBottom) {
     return `url(#${id})`;
 }
 const toF = v => (units.temp === 'C' ? v * 9 / 5 + 32 : v);
+
+// A section's heading with its takeaway beside it
+function sectionHead(title, note) {
+    const head = el('div', 'sg-head');
+    head.append(el('h2', 'sg-h2', title));
+    if (note) head.append(note instanceof Node ? note : el('p', 'sg-note', note));
+    return head;
+}
+
+// Entries for a chart's key: a mark and what it means
+const keyed = list => list.map(([cls, text]) => { const e = el('span'); e.append(el('i', cls), text); return e; });
 
 // ============ Readouts at the cursor ============
 
@@ -939,8 +1079,12 @@ function dayBar(rise, set, t) {
 const CELL_DETAIL = { feels: 'feels', dew: 'humidity', wind: 'wind', rain: 'precip', sun: 'sun' };
 
 function readouts(place, f) {
-    const sec = el('section', 'sg-cells');
-    sec.setAttribute('aria-label', 'Conditions at the cursor time');
+    const wrap = el('section', 'sg-now');
+    wrap.setAttribute('aria-label', 'Conditions at the cursor time');
+    const head = sectionHead('Right now');
+    const title = head.firstChild;
+    const sec = el('div', 'sg-cells');
+    wrap.append(head, sec);
     // A card opens its detail in place, sliding down under the row
     const detail = el('section', 'sg-detail');
     const inner = el('div', 'sg-detail-inner');
@@ -992,8 +1136,9 @@ function readouts(place, f) {
             c.setAttribute('aria-expanded', 'false');
             c.addEventListener('click', () => toggle(CELL_DETAIL[k], c));
         }
-        const parts = { k: el('div', 'sg-cell-k'), v: el('div', 'sg-cell-v'), sub: el('div', 'sg-cell-sub'), mini: el('div', 'sg-cell-mini') };
-        c.append(parts.k, parts.v, parts.sub, parts.mini);
+        const parts = { box: c, k: el('div', 'sg-cell-k'), v: el('div', 'sg-cell-v'), sub: el('div', 'sg-cell-sub'), mini: el('div', 'sg-cell-mini') };
+        c.append(parts.k, parts.v, parts.mini, parts.sub);
+        if (CELL_DETAIL[k]) c.append(icon('chevron', 'ic-xs'));
         sec.append(c);
         return [k, parts];
     }));
@@ -1001,12 +1146,14 @@ function readouts(place, f) {
         const c = cells[k];
         c.k.textContent = key;
         c.v.textContent = value;
-        c.sub.textContent = sub;
+        c.box.classList.toggle('is-empty', value === '--');
+        c.sub.textContent = value === '--' && !sub ? 'Not available' : sub;
         c.mini.replaceChildren(...(mini ? [mini] : []));
     };
     const draw = t => {
         const now = t == null;
         const tt = t ?? Date.now();
+        title.textContent = now ? 'Right now' : `${weekday(tt)} ${hourText(tt)}`;
         const r = rowAt(f, tt) || {};
         const tmp = now ? f.temp : r.tmp, dpt = now ? f.dpt : r.dpt, wind = now ? f.wind : r.wind;
         const dir = now ? f.dir ?? r.dir : r.dir, gust = now ? f.gust : r.gust;
@@ -1036,7 +1183,7 @@ function readouts(place, f) {
                     : day.qpf >= 0.01 ? `About ${snowy ? rain(day.snow, true) : rain(day.qpf)}.`
                         : left.length && day.pop < 20 ? 'Dry the rest of the day.' : '';
             put('rain', `Chance of ${snowy ? 'snow' : 'rain'} ${zDay(tt) === zDay(Date.now()) ? 'today' : zDate(tt, { weekday: 'short' })}`,
-                `${day.pop}%`, sub, squares(Math.round(day.pop / 5)));
+                popText(day.pop, true), sub, squares(Math.round(day.pop / 5)));
         } else put('rain', 'Rain this hour', precipText(r.qpf, r.snow, r.snowy), '', null);
         const ahead = (h, key) => {
             const at = tt + h * HOUR, rr = rowAt(f, at), rg = rr && rangeAt(f.ranges.tmp, rr.t);
@@ -1072,20 +1219,21 @@ function readouts(place, f) {
     };
     let shownT = null, air = null;
     const update = t => { shownT = t; draw(t); };
-    airFor(place).then(a => { if (a && sec.isConnected) { air = a; lock(); } });
-    // Scrubbing must not move the page: every card holds the height of the tallest reading over
+    airFor(place).then(a => { if (a && (a.air || a.pollen) && sec.isConnected) { air = a; lock(); } });
+    // Scrubbing must not move the page: every card holds the height of its own tallest reading over
     // the hours the cursor reaches, measured once in place and again when the width changes
     const lock = () => {
         if (!sec.isConnected) return;
-        sec.style.removeProperty('--cell-h');
-        const cards = [...sec.querySelectorAll('.sg-cell')];
-        let tall = 0;
+        const cards = [...sec.querySelectorAll('.sg-cell')], tall = cards.map(() => 0);
+        for (const c of cards) c.style.minHeight = '';
+        sec.classList.add('measuring');   // no stretching to the row while each is measured
         for (const t of [null, ...f.upcoming.slice(0, HOURS_SHOWN + 1).map(x => x.t)]) {
             draw(t);
-            for (const c of cards) tall = Math.max(tall, c.offsetHeight);
+            cards.forEach((c, i) => { tall[i] = Math.max(tall[i], c.offsetHeight); });
         }
         draw(shownT);
-        sec.style.setProperty('--cell-h', `${tall}px`);
+        sec.classList.remove('measuring');
+        cards.forEach((c, i) => { c.style.minHeight = `${tall[i]}px`; });
     };
     // measured again once the width settles (a window drag would redraw every hour each frame)
     let lockedW = 0, settle = 0;
@@ -1101,7 +1249,7 @@ function readouts(place, f) {
     if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(lock);
     update(null);
     sec.append(detail);
-    return { sec, update, lock };
+    return { sec: wrap, head, update, lock };
 }
 
 // ============ 48 hours ============
@@ -1111,20 +1259,27 @@ function hoursSection(place, f) {
     if (rows.length < 2) return null;
     const sec = el('section', 'sg-hours');
     sec.setAttribute('aria-label', 'Next 48 hours');
+    // the takeaway: the warmest and coldest hours ahead, in the order they come
+    const ends = [rows.reduce((a, r) => (r.tmp > a.tmp ? r : a)), rows.reduce((a, r) => (r.tmp < a.tmp ? r : a))];
+    const at = r => `${deg(r.tmp)} ${r === rows[0] ? 'now' : `${weekday(r.t).replace('Today', 'today')} at ${hourText(r.t)}`}`;
+    const [hiR, loR] = ends;
+    sec.append(sectionHead('Next 48 hours', ends[0].t < ends[1].t ? `High of ${at(hiR)}, down to ${at(loR)}.` : `Low of ${at(loR)}, up to ${at(hiR)}.`));
     const wrap = el('div', 'sg-chart');
-    wrap.title = 'Line: the best estimate from the NBM blend and the REFS ensemble. Band: where the temperature lands 8 times in 10, the middle half darker, learned from how recent forecasts turned out. Columns: cloud cover. Arrows point the way the wind blows; longer is stronger.';
+    const key = el('p', 'sg-key');
+    key.append(...keyed([['k-line', 'Best estimate'], ['k-band', 'Lands here 8 times in 10, the darker middle half the time']]));
     const card = el('div', 'sg-card');
     card.hidden = true;
     wrap.append(card);
     sec.append(wrap);
+    if (f.ranges.tmp) sec.append(key);
     const ens = f.ranges.tmp;
     let redraw = () => {};
 
     const draw = () => {
         const W = Math.max(300, wrap.clientWidth);
         const narrow = W < 700;
-        const L = 40, Rm = narrow ? 30 : 64, HT = narrow ? 220 : 340, STRIP = 22, CLOUD = narrow ? 36 : 44, WIND = narrow ? 72 : 96, HRS = 26;
-        const C0 = HT + STRIP + 26, W0 = C0 + CLOUD + 26;   // tops of the cloud and wind lanes
+        const L = 40, Rm = narrow ? 14 : 24, HT = narrow ? 220 : 240, WET = narrow ? 40 : 46, CLOUD = narrow ? 26 : 28, WIND = narrow ? 66 : 72, HRS = 26;
+        const P0 = HT + 28, C0 = P0 + WET + 28, W0 = C0 + CLOUD + 26;   // tops of the rain, cloud and wind lanes
         const H = W0 + WIND + HRS;
         const x0 = rows[0].t, x1 = rows[rows.length - 1].t;
         const X = t => L + (t - x0) / (x1 - x0) * (W - L - Rm);
@@ -1138,6 +1293,11 @@ function hoursSection(place, f) {
         const s = svgEl('svg', { width: W, height: H, class: 'sg-svg', role: 'img', 'aria-label': 'Temperature and wind for the next 48 hours' });
         paint = tempGradient(s, 26, HT - 8, toF(hi), toF(lo));
 
+        // night
+        for (const [a, b] of nightsAround(place, Date.now()).concat(nightsAround(place, Date.now() + 86400000).slice(-1))) {
+            const xa = Math.max(L, X(a)), xb = Math.min(W - Rm, X(b));
+            if (xb > xa) svgTitle(svgEl('rect', { x: xa, y: 26, width: xb - xa, height: H - HRS - 26, class: 'g-night' }, s), `Night: ${timeOf(a)} to ${timeOf(b)}`);
+        }
         // grid
         const step = (hi - lo) > 24 ? 10 : (hi - lo) > 12 ? 5 : 2;
         for (let v = Math.ceil(lo / step) * step; v < hi; v += step) {
@@ -1147,15 +1307,10 @@ function hoursSection(place, f) {
         }
         // days
         for (const t of zMidnights(x0, x1)) {
-            svgEl('line', { x1: X(t), x2: X(t), y1: 0, y2: H - HRS, class: 'g-day' }, s);
+            svgEl('line', { x1: X(t), x2: X(t), y1: 4, y2: H - HRS, class: 'g-day' }, s);
             svgEl('text', { x: X(t) + 8, y: 16, class: 'g-dayname' }, s).textContent = zDate(t, { weekday: 'long' });
         }
-        // the hours as color
         const bw = (W - L - Rm) / (rows.length - 1);
-        for (const r of rows) {
-            const rect = svgEl('rect', { x: X(r.t) - bw / 2, y: HT, width: bw + 0.5, height: STRIP, fill: rampColor(r.tmp) }, s);
-            svgTitle(rect, `${weekday(r.t)} ${hourText(r.t)} · ${deg(r.tmp)}`);
-        }
         // the range as a band: 8 in 10, and the middle half darker
         if (ensIn.length > 1) {
             const clipId = `hc${Math.random().toString(36).slice(2, 8)}`;
@@ -1170,25 +1325,25 @@ function hoursSection(place, f) {
             area('p25', 'p75', 'g-band g-band-mid');
             g.querySelectorAll('.g-band').forEach(b => { b.style.fill = paint; });
         }
-        // rain and snow, hourly
-        for (const r of rows) {
-            if (!(r.qpf >= 0.01)) continue;
-            const h = Math.min(40, 6 + r.qpf * 160);
-            const b = svgEl('rect', { x: X(r.t) - Math.max(2, bw * 0.3), y: HT - h, width: Math.max(4, bw * 0.6), height: h, class: r.snowy ? 'g-rain g-snow' : 'g-rain' }, s);
-            svgTitle(b, `${weekday(r.t)} ${hourText(r.t)} · ${precipText(r.qpf, r.snow, r.snowy)}`);
-        }
         // the forecast
         svgEl('path', { d: monotonePath(rows.map(r => [X(r.t), Y(r.tmp)])), class: 'g-line' }, s).style.stroke = paint;
-        if (!narrow) {
-            const lastR = rows[rows.length - 1];
-            svgEl('text', { x: X(lastR.t) + 8, y: Y(lastR.tmp) + 4, class: 'g-end' }, s).textContent = 'forecast';
-            if (ensIn.length > 1) {
-                const lm = ensIn[ensIn.length - 1];
-                if (lm.x <= x1 + 3 * HOUR) svgEl('text', { x: Math.min(X(lm.x), W - Rm) + 8, y: Y(lm.p10) + 16, class: 'g-end g-end-soft' }, s).textContent = '8 in 10';
-            }
+        // its high and low, named where they happen
+        for (const r of ends) {
+            const x = Math.min(W - Rm - 4, Math.max(L + 4, X(r.t))), up = r === ends[0];
+            svgEl('circle', { cx: X(r.t), cy: Y(r.tmp), r: 4.5, class: 'g-end' }, s);
+            svgEl('text', { x, y: Y(r.tmp) + (up ? -14 : 28), class: 'g-peak', 'text-anchor': x > W - Rm - 24 ? 'end' : x < L + 24 ? 'start' : 'middle' }, s).textContent = deg(r.tmp);
+        }
+        // rain and snow lane: a column an hour, the tallest a quarter inch (of water) and up
+        const wetHours = rows.filter(r => r.qpf >= 0.01);
+        svgEl('text', { x: 0, y: P0 - 6, class: 'g-lane' }, s).textContent = !wetHours.length ? 'Rain and snow: dry' : wetHours.every(r => r.snowy) ? 'Snow' : wetHours.some(r => r.snowy) ? 'Rain and snow' : 'Rain';
+        svgEl('rect', { x: L, y: P0, width: W - L - Rm, height: WET, class: 'g-lane-bg' }, s);
+        for (const r of wetHours) {
+            const h = Math.max(4, Math.sqrt(Math.min(1, r.qpf / 0.25)) * (WET - 2)), w = Math.max(4, bw * 0.72);
+            svgTitle(svgEl('rect', { x: X(r.t) - w / 2, y: P0 + WET - h, width: w, height: h, rx: 1.5, class: r.snowy ? 'g-rain g-snow' : 'g-rain' }, s),
+                `${weekday(r.t)} ${hourText(r.t)} · ${precipText(r.qpf, r.snow, r.snowy)}`);
         }
         // cloud cover lane: a column per hour, as tall as the sky is covered
-        svgEl('text', { x: 0, y: C0 - 4, class: 'g-lane' }, s).textContent = 'Cloud cover';
+        svgEl('text', { x: 0, y: C0 - 6, class: 'g-lane' }, s).textContent = 'Cloud cover';
         svgEl('rect', { x: L, y: C0, width: W - L - Rm, height: CLOUD, class: 'g-lane-bg' }, s);
         for (const r of rows) {
             if (r.cloud == null) continue;
@@ -1202,7 +1357,7 @@ function hoursSection(place, f) {
         const every = narrow ? 3 : bw < 12 ? 2 : 1;
         rows.forEach((r, i) => {
             if (i % every) return;
-            const len = 4 + Math.min(r.wind, 30) * (narrow ? 1.1 : 1.6);
+            const len = 4 + Math.min(r.wind, 30) * (narrow ? 1 : 1.4);
             const w = windArrow(X(r.t), wy, r.dir, len, narrow ? 4 : 6);
             const g = svgEl('g', { class: 'g-wind' }, s);
             svgEl('line', { x1: X(r.t), y1: wy, x2: w.x2, y2: w.y2 }, g);
@@ -1217,7 +1372,9 @@ function hoursSection(place, f) {
         });
         // now, and the cursor
         const now = Date.now();
-        if (now >= x0 && now <= x1) svgEl('line', { x1: X(now), x2: X(now), y1: 22, y2: H - HRS, class: 'g-now' }, s);
+        if (now >= x0 && now <= x1) svgEl('line', { x1: X(now), x2: X(now), y1: 22, y2: W0 + WIND - 18, class: 'g-now' }, s);
+        if (now >= x0 && now <= x1) svgEl('text', { x: X(now), y: 16, class: 'g-dayname' }, s).textContent = 'Now';
+        s.append(...s.querySelectorAll('.g-lane'));   // the lanes' names over everything
         const cur = svgEl('line', { y1: 22, y2: H - HRS, class: 'g-cursor', visibility: 'hidden' }, s);
         const dot = svgEl('circle', { r: 7, class: 'g-dot', visibility: 'hidden' }, s);
         const old = wrap.querySelector('svg'), hadFocus = old && old === document.activeElement;
@@ -1235,7 +1392,7 @@ function hoursSection(place, f) {
             const w = windText(r.dir, r.wind, r.gust);
             card.replaceChildren(el('div', 'sg-card-k', `${weekday(r.t)} ${hourText(r.t)}`),
                 el('div', 'sg-card-v', deg(r.tmp)),
-                el('div', 'sg-card-sub', [rg ? `8 in 10: ${U.span(deg(rg.lo), deg(rg.hi))}.` : null,
+                el('div', 'sg-card-sub', [rg ? `8 in 10: ${U.span(deg(rg.lo), deg(rg.hi))}.` : null, r.qpf >= 0.01 ? `${precipText(r.qpf, r.snow, r.snowy)}.` : null,
                     `${condition(r, sunAltitude(r.t, place.lat, place.lon) < -0.8).label}, ${w.startsWith('Calm') ? w.toLowerCase() : `wind ${w}`}.`].filter(Boolean).join(' ')));
             const cw = Math.min(260, W * 0.45);
             card.style.width = `${cw}px`;
@@ -1261,11 +1418,14 @@ function hoursSection(place, f) {
 }
 
 // ============ Odds ============
-// The chance of each amount by the end of the ensemble, as the days show theirs: 20 squares
+// How much rain or snow by the end of the ensemble: the best estimate in its 8-in-10 range, then
+// the chance of each amount, each drawn as it builds from now to then
 function oddsSection(f) {
     const odds = f.raw.odds;
     const end = odds?.times?.[odds.times.length - 1] * 1000;
     if (!(end > Date.now() + 6 * HOUR)) return null;   // a saved forecast from long ago
+    const start = odds.from * 1000 || odds.times[0] * 1000 - 3 * HOUR;
+    const X = t => (t - start) / (end - start) * 100;
     const snowing = (odds.snow?.chance[1]?.at(-1) ?? 0) >= 0.1;
     const blocks = [['snow', 1], ['rain', 0.1]].map(([kind, least]) => {
         const chance = odds[kind]?.chance || {};
@@ -1273,31 +1433,72 @@ function oddsSection(f) {
         if (!(last(chance[least] || [0]) >= 0.1)) return null;
         const snow = kind === 'snow';
         const box = el('div', `sg-odds-block${snow ? ' is-snow' : ''}`);
-        box.append(el('h2', 'sg-odds-h', `${snow ? 'Snow' : snowing ? 'Rain and melted snow' : 'Rain'} by ${zPart(end)}`));
+        box.name = snow ? 'Snow' : snowing ? 'Rain and melted snow' : 'Rain';
+        box.append(el('h3', 'sg-h3', box.name));
         const [lo, mid, hi] = odds[kind].range;
         const say = v => rain(v, snow);
-        const none = lo < (snow ? 0.1 : 0.01);
-        box.append(el('p', 'sg-odds-sub', `Most likely ${mid < (snow ? 0.1 : 0.01) ? 'none' : `about ${say(mid)}`}. 8 in 10: ${none ? `up to ${say(hi)}` : U.span(say(lo), say(hi))}.`));
+        const tiny = snow ? 0.1 : 0.01;
+        const amount = el('div', 'sg-amount');
+        const big = el('p', 'sg-amount-v');
+        big.append(el('b', null, mid < tiny ? 'None' : say(mid)), el('span', null, 'most likely'));
+        const range = el('div', 'sg-amount-r');
+        // the track runs from none to a little past the high end
+        const top = hi * 1.15 || 1, pos = v => `${(v / top * 100).toFixed(1)}%`;
+        const mark = el('div', `rng${(hi - lo) / top < 0.45 ? ' tight' : ''}`);
+        mark.setAttribute('aria-hidden', 'true');
+        for (const [k, v] of [['--lo', lo], ['--mid', mid], ['--hi', hi]]) mark.style.setProperty(k, pos(v));
+        mark.append(el('i', 'rng-band'), el('i', 'rng-mid'), el('span', 'rng-lo', lo < tiny ? 'None' : say(lo)), el('span', 'rng-hi', say(hi)));
+        range.append(mark, el('p', 'sg-amount-t', 'Lands here 8 times in 10'));
+        amount.append(big, range);
+        box.append(amount);
         const table = el('div', 'sg-odds-rows');
+        const mids = zMidnights(start, end).filter(t => X(t) > 4 && X(t) < 92);
         for (const [a, by] of Object.entries(chance).sort((x, y) => x[0] - y[0])) {
             const p = last(by);
             if (p < 0.03 && Number(a) > least) break;
-            const n = Math.round(p * 20);
-            const sq = el('div', 'sg-squares');
-            sq.setAttribute('aria-hidden', 'true');
-            for (let i = 0; i < 20; i++) sq.append(el('i', i < n ? 'on' : ''));
             const row = el('div', 'sg-odds-row');
-            row.append(el('span', 'sg-odds-a', `${amountText(Number(a), snow)} or more`), sq, el('b', null, percent(p)),
-                el('span', 'sg-odds-by', p >= 0.1 ? `by ${zDate(odds.times[settled(by)] * 1000, { weekday: 'short' })} ${hourText(odds.times[settled(by)] * 1000)}` : ''));
+            const build = svgEl('svg', { viewBox: '0 0 100 36', preserveAspectRatio: 'none', class: 'sg-build', 'aria-hidden': 'true' });
+            for (const t of mids) svgEl('line', { x1: X(t), x2: X(t), y1: 0, y2: 36, class: 'b-day' }, build);
+            const pts = [[0, 0], ...by.map((c, i) => [X(odds.times[i] * 1000), c])].map(([x, c]) => [x, 35 - c * 34]);
+            svgEl('path', { d: `${monotonePath(pts)}L100,36L0,36Z`, class: 'b-fill' }, build);
+            svgEl('path', { d: monotonePath(pts), class: 'b-line' }, build);
+            const when = p >= 0.1 ? `by ${zDate(odds.times[settled(by)] * 1000, { weekday: 'short' })} ${hourText(odds.times[settled(by)] * 1000)}` : '';
+            const pct = el('span', 'sg-odds-p');
+            pct.append(el('b', null, percent(p, true)), el('small', null, when));
+            row.append(el('span', 'sg-odds-a', `${amountText(Number(a), snow)} or more`), build, pct);
             table.append(row);
         }
+        const axis = el('div', 'sg-odds-axis');
+        axis.setAttribute('aria-hidden', 'true');
+        axis.append(el('span', null, 'Now'), ...mids.map(t => { const d = el('span', null, zDate(t, { weekday: 'short' })); d.style.left = `${X(t)}%`; return d; }));
+        const foot = el('div', 'sg-odds-row');
+        foot.append(el('span'), axis, el('span'));
+        table.append(foot);
         box.append(table);
         return box;
     }).filter(Boolean);
     if (!blocks.length) return null;
     const sec = el('section', 'sg-odds');
     sec.setAttribute('aria-label', 'Odds of rain and snow amounts');
-    sec.append(...blocks);
+    const head = sectionHead(blocks.length > 1 ? `How much by ${zPart(end)}` : `${blocks[0].name} by ${zPart(end)}`);
+    if (blocks.length > 1) {   // narrow screens show one at a time
+        const seg = el('div', 'seg');
+        seg.setAttribute('role', 'group');
+        seg.setAttribute('aria-label', 'Snow or water');
+        const pick = i => {
+            blocks.forEach((b, k) => b.classList.toggle('is-other', k !== i));
+            [...seg.children].forEach((b, k) => b.setAttribute('aria-pressed', String(k === i)));
+        };
+        blocks.forEach((b, i) => {
+            const t = el('button', 'seg-btn', b.name);
+            t.type = 'button';
+            t.addEventListener('click', () => pick(i));
+            seg.append(t);
+        });
+        pick(0);
+        head.append(seg);
+    } else sec.classList.add('is-single');
+    sec.append(head, ...blocks, el('p', 'sg-key', 'Each shape is the chance of having that much so far. A full row is certain.'));
     return sec;
 }
 
@@ -1317,50 +1518,60 @@ function daysSection(f) {
     const scale = el('div', 'sg-day-bar');
     const step = hi - lo > 40 ? 10 : 5;
     for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+        if (parseFloat(pos(v)) < 4) continue;   // it would run into "Low"
         const tick = el('span', 'sg-tick', U.deg(v, units));
         tick.style.left = pos(v);
         scale.append(tick);
     }
     const anySnow = days.some(d => d.snowy);
-    axis.append(el('span'), el('span', 'sg-day-date'), el('span'), scale, el('span', 'sg-day-colh', anySnow ? 'Chance of rain or snow' : 'Chance of rain'), el('span', 'sg-day-colh sg-right', 'Amount'));
+    axis.append(el('span'), el('span'), el('span', 'sg-colh sg-right', 'Low'), scale, el('span', 'sg-colh', 'High'), el('span', 'sg-colh sg-col-wet', 'Chance'), el('span'));
+    axis.setAttribute('aria-hidden', 'true');
+    // the takeaway: the coldest and warmest days ahead
+    const full = days.filter(d => d.hi != null);
+    const warm = full.reduce((a, d) => (d.hi > (a?.hi ?? -999) ? d : a), null), cold = full.reduce((a, d) => (d.hi < (a?.hi ?? 999) ? d : a), null);
+    const named = d => (weekday(d.t) === 'Today' ? 'today' : zDate(d.t, (d.t - Date.now()) / 86400000 <= 6 ? { weekday: 'long' } : { weekday: 'short', month: 'short', day: 'numeric' }));
+    sec.append(sectionHead(`Next ${days.length} days`, warm && cold && warm !== cold ? `Warmest ${named(warm)} at ${deg(warm.hi)}, coldest ${named(cold)} at ${deg(cold.hi)}.` : null));
     table.append(axis);
     for (const d of days) {
         const row = el('div', 'sg-day');
         const low = d.lo ?? (d.key === zDay(Date.now()) ? f.temp : null) ?? null;
         const name = el('span', 'sg-day-name', weekday(d.t));
-        const date = el('span', 'sg-day-date', zDate(d.t, { month: 'short', day: 'numeric' }));
+        name.append(el('small', null, zDate(d.t, { month: 'short', day: 'numeric' })));
         const look = el('span', 'sg-day-ic');   // the day at a glance
         look.append(icon(d.cond.key));
         look.title = d.cond.label;
         const barBox = el('div', 'sg-day-bar');
         if (d.hi != null) {
             const l = low ?? d.hi;
-            const bar = el('div', 'sg-day-fill');
-            bar.style.left = pos(l);
-            bar.style.width = `${((d.hi - l) / (hi - lo) * 100).toFixed(2)}%`;
-            bar.style.background = `linear-gradient(90deg, ${rampColor(l)}, ${rampColor(d.hi)})`;
-            const lt = el('span', 'sg-day-lo', low == null ? '' : deg(low));
-            lt.style.left = pos(l);
-            const ht = el('span', 'sg-day-hi', deg(d.hi));
-            ht.style.left = pos(d.hi);
-            // where the low and the high land 8 times in 10
-            for (const r of [low == null ? null : d.loRange, d.hiRange]) {
-                if (!r) continue;
-                const w = el('div', `sg-day-range${r === d.hiRange ? ' is-high' : ''}`);
-                w.style.left = pos(r[0]);
-                w.style.width = `${((r[1] - r[0]) / (hi - lo) * 100).toFixed(2)}%`;
-                w.title = `${r === d.hiRange ? 'High' : 'Low'}, 8 in 10: ${U.span(deg(r[0]), deg(r[1]))}`;
-                barBox.append(w);
+            const place_ = (e, a, b) => { e.style.left = pos(a); e.style.width = `${((b - a) / (hi - lo) * 100).toFixed(2)}%`; return e; };
+            const paint = (a, b) => `linear-gradient(90deg, ${rampColor(a)}, ${rampColor(b)})`;
+            // how far the low and the high stray 8 times in 10, pale behind the best estimate
+            const out = [Math.min(l, low == null ? l : d.loRange?.[0] ?? l), Math.max(d.hi, d.hiRange?.[1] ?? d.hi)];
+            if (d.hiRange || d.loRange) {
+                const pale = place_(el('div', 'sg-day-pale'), ...out);
+                pale.style.background = paint(...out);
+                barBox.append(pale);
             }
-            barBox.append(bar, lt, ht);
+            const bar = place_(el('div', 'sg-day-fill'), l, d.hi);
+            bar.style.background = paint(l, d.hi);
+            barBox.append(bar);
+            if (d.key === zDay(Date.now()) && f.temp != null) {
+                const dot = el('i', 'sg-day-now');
+                dot.style.left = pos(f.temp);
+                dot.title = `Now ${deg(f.temp)}`;
+                barBox.append(dot);
+            }
+            barBox.title = [['Low', low, d.loRange], ['High', d.hi, d.hiRange]].filter(([, v, r]) => v != null && r).map(([k, , r]) => `${k}, 8 in 10: ${U.span(deg(r[0]), deg(r[1]))}`).join('. ');
         }
+        const lt = el('span', 'sg-day-lo', low == null ? '' : deg(low)), ht = el('span', 'sg-day-hi', deg(d.hi));
         const n = d.pop != null ? Math.round(d.pop / 5) : 0;
-        const sq = el('div', 'sg-squares');
-        sq.title = d.pop != null ? `${d.pop}% chance of ${anySnow ? 'rain or snow' : 'rain'}` : 'No chance given';
+        const wet = el('span', `sg-day-wet${d.snowy ? ' is-snow' : ''}${(d.pop ?? 0) < 20 ? ' is-low' : ''}`);
+        wet.title = d.pop != null ? `${popText(d.pop)} chance of ${anySnow ? 'rain or snow' : 'rain'}` : 'No chance given';
+        const amount = (d.pop ?? 0) >= 30 && (d.snowy || d.qpf >= 0.01) ? `${amountRange(d) || rain(d.snowy ? d.snow : d.qpf, d.snowy)}${d.snowy ? ' snow' : ''}` : '';
+        const sq = el('span', 'sg-squares');
         for (let i = 0; i < 20; i++) sq.append(el('i', i < n ? 'on' : ''));
-        const snow = d.snowy;
-        const amt = el('span', 'sg-day-amt sg-right', (d.pop ?? 0) >= 30 && (snow || d.qpf >= 0.01) ? `${rain(snow ? d.snow : d.qpf, snow)}${snow ? ' snow' : ''}` : '');
-        row.append(name, date, look, barBox, sq, amt, dayMore(d, f));
+        wet.append(sq, el('b', null, d.pop != null ? popText(d.pop, true) : '--'), el('small', null, amount));
+        row.append(name, look, lt, barBox, ht, wet, icon('chevron', 'ic-xs sg-day-chev'), dayMore(d, f));
         row.tabIndex = 0;
         row.setAttribute('role', 'button');
         row.setAttribute('aria-expanded', 'false');
@@ -1370,8 +1581,36 @@ function daysSection(f) {
         table.append(row);
     }
     sec.append(table);
-    if (days.some(d => d.hiRange)) sec.append(el('p', 'sg-days-key', 'Thin lines: where the high (above the bar) and the low (below it) land 8 times in 10.'));
+    if (days.some(d => d.hiRange)) {
+        const key = el('p', 'sg-key');
+        key.append(...keyed([['k-solid', 'Low to high'], ['k-pale', 'How far they stray 8 times in 10']]));
+        sec.append(key);
+    }
     return sec;
+}
+
+// Black or white, whichever reads better on a color
+const inkFor = new Map();
+let swatch;
+function inkOn(color) {
+    if (!inkFor.has(color)) {
+        swatch ??= Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+        swatch.fillStyle = color;
+        swatch.fillRect(0, 0, 1, 1);
+        const [r, g, b] = [...swatch.getImageData(0, 0, 1, 1).data].map(v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+        inkFor.set(color, 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? '#000' : '#fff');
+    }
+    return inkFor.get(color);
+}
+
+// The day's rain or snow as its 8-in-10 range, "4\u20139\"" (whole inches of snow once it is 3 or more);
+// '' until the forecast carries one
+function amountRange(d, full = false) {
+    const r = d.snowy ? d.snowRange : d.qpfRange;
+    if (!r || r[0] == null || r[1] == null) return '';
+    const whole = d.snowy && units.precip !== 'mm' && r[1] >= 3 && !full;
+    const say = v => (whole ? `${Math.round(v)}"` : rain(v, d.snowy));
+    return U.span(say(r[0]), say(r[1]));
 }
 
 // The day opened: hour by hour where the hourly forecast reaches (temperature, cloud cover, rain),
@@ -1395,6 +1634,7 @@ function dayMore(d, f) {
         lane('Temperature', (r, i) => {
             const c = el('div', 'sg-rb-t', i % 3 === 0 ? deg(r.tmp) : '');
             c.style.background = rampColor(r.tmp);
+            c.style.color = inkOn(rampColor(r.tmp));
             c.title = `${hourText(r.t)} · ${deg(r.tmp)}`;
             return c;
         });
@@ -1409,7 +1649,7 @@ function dayMore(d, f) {
         lane(snow ? 'Snow' : 'Rain', r => {
             const c = el('div', 'sg-rb-r');
             if (r.qpf >= 0.01) {
-                const i = el('i');
+                const i = el('i', r.snowy ? 'is-snow' : null);
                 i.style.height = `${Math.min(100, 20 + r.qpf * 400)}%`;
                 c.append(i);
             }
@@ -1429,14 +1669,15 @@ function dayMore(d, f) {
         if (d.cloud != null) stat('Cloud cover', `${Math.round(d.cloud)}%`, d.cloud);
         if (d.wind != null) stat('Wind', windText(null, d.wind));
         if (gusty(d.wind, d.gust)) stat('Gusts', windStr(d.gust));
-        if (d.pop != null) stat(`Chance of ${snow ? 'snow' : 'rain'}`, `${d.pop}%`, d.pop);
+        if (d.pop != null) stat(`Chance of ${snow ? 'snow' : 'rain'}`, popText(d.pop), d.pop);
         if (d.qpf >= 0.01 || snow) stat(snow ? 'Snow' : 'Rain', rain(snow ? d.snow : d.qpf, snow));
         else if ((d.pop ?? 0) < 20) stat('Rain', 'Dry');
         inner.append(stats);
     }
-    if (d.hiRange || d.loRange || (!snow && d.snow >= 0.1)) {
+    const wetRange = amountRange(d, true);
+    if (d.hiRange || d.loRange || wetRange || (!snow && d.snow >= 0.1)) {
         const say = (k, v, r) => (v == null || !r ? '' : `${k} ${deg(v)}, 8 in 10: ${U.span(deg(r[0]), deg(r[1]))}. `);
-        inner.append(el('p', 'sg-day-odds', `${say('High', d.hi, d.hiRange)}${say('Low', d.lo, d.loRange)}${!snow && d.snow >= 0.1 ? `With ${rain(d.snow, true)} of snow in it.` : ''}`));
+        inner.append(el('p', 'sg-day-odds', `${say('High', d.hi, d.hiRange)}${say('Low', d.lo, d.loRange)}${wetRange ? `${snow ? 'Snow' : 'Rain'} ${rain(snow ? d.snow : d.qpf, snow)}, 8 in 10: ${wetRange}. ` : ''}${!snow && d.snow >= 0.1 ? `With ${rain(d.snow, true)} of snow in it.` : ''}`));
     }
     box.append(inner);
     return box;
@@ -1473,7 +1714,7 @@ function plumePanel(place, f) {
     const more = el('a', 'text-link', 'Full plumes');
     more.href = `/plumes?${new URLSearchParams({ at: `${place.lat.toFixed(3)},${place.lon.toFixed(3)}`, name: place.here ? 'My location' : place.name, ...(zone ? { tz: zone } : {}) })}`;
     foot.append(el('span', null, 'Every REFS member at this spot'), more);
-    sec.append(head, trend, readout, chart, legend, foot);
+    sec.append(sectionHead('Plumes'), head, trend, readout, chart, legend, foot);
 
     const latest = ensembleRun(f);
     const cycles = [latest, previousCycle(latest.date, latest.run, 1), previousCycle(latest.date, latest.run, 2)];
@@ -1629,6 +1870,7 @@ window.addEventListener('message', e => {
 function radarPanel(place) {
     const sec = el('section', 'radar-panel');
     sec.setAttribute('aria-label', 'Map');
+    sec.append(sectionHead('Radar'));
     const frame = el('div', 'radar-frame');
     const open = el('button', 'wx-icon-btn radar-expand');
     open.setAttribute('aria-label', 'Open the radar full screen');
@@ -1786,7 +2028,7 @@ function renderDetail(body, key, place, f) {
             : el('p', 'series-readout', 'Dry for the next 48 hours.'),
         rowsList(f.days.slice(0, 11).map(d => {
             const amt = d.snowy ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : 'dry';
-            return [weekday(d.t), d.pop != null ? `${d.pop}% · ${amt}` : cap(amt)];
+            return [weekday(d.t), d.pop != null ? `${popText(d.pop)} · ${amt}` : cap(amt)];
         }))],
     }[key];
     body.replaceChildren(...content());
@@ -2050,7 +2292,9 @@ function atOf(search) {
 let shared = null;
 function sharedPlace(at) {
     if (shared?.lat === at.lat && shared.lon === at.lon) return shared;
-    const p = shared = { id: `at:${at.lat},${at.lon}`, lat: at.lat, lon: at.lon, name: `${at.lat.toFixed(2)}, ${at.lon.toFixed(2)}` };
+    // (the page tabs' links carry the name)
+    const given = (new URLSearchParams(location.search).get('name') || '').trim().slice(0, 60);
+    const p = shared = { id: `at:${at.lat},${at.lon}`, lat: at.lat, lon: at.lon, name: given || `${at.lat.toFixed(2)}, ${at.lon.toFixed(2)}` };
     fetch(`/api/geocode?lat=${at.lat.toFixed(4)}&lon=${at.lon.toFixed(4)}`).then(r => r.json()).then(r => {
         if (!r?.name || shared !== p) return;
         p.name = r.name;

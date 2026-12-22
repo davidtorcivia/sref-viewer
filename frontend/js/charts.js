@@ -15,8 +15,7 @@ const chartInstances = {};
 function getResponsiveOptions() {
     const mobile = isMobile();
     return {
-        tickFontSize: mobile ? 10 : 11,
-        stepSize: mobile ? 12 : 6,
+        tickFontSize: 12,
         meanLineWidth: 4,
         memberLineWidth: mobile ? 1.3 : 1.1,
     };
@@ -33,6 +32,7 @@ function getThemeColors() {
     const token = name => css.getPropertyValue(name).trim();
     return {
         gridColor: token('--chart-grid'),
+        dayColor: token('--chart-day'),
         tickColor: token('--chart-tick'),
         meanLineColor: token('--chart-mean'),
         runs: [1, 2, 3].map(i => token(`--run-${i}`)),
@@ -95,9 +95,10 @@ function seriesPaint(type, theme) {
  * @param {Object} data - Ensemble data
  * @param {Array} overlayData - Array of { label, data, color } for overlays
  * @param {string} viewMode - 'spaghetti' (every run), 'bands' (the range) or 'both'
+ * @param {Array} hide - kinds drawn hidden: 'Mean', 'Band', 'MEM', 'RRFS'
  * @returns {Chart} Chart instance
  */
-export function createChart(param, data, overlayData = [], viewMode = 'spaghetti') {
+export function createChart(param, data, overlayData = [], viewMode = 'spaghetti', hide = []) {
     const info = CONFIG.params[param];
     const responsive = getResponsiveOptions();
     const theme = getThemeColors();
@@ -257,6 +258,8 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
         }
     }
 
+    for (const ds of datasets) if (hide.includes(kindOf(ds))) ds.hidden = true;
+
     // Destroy existing chart if present
     if (chartInstances[param]) {
         chartInstances[param].destroy();
@@ -272,11 +275,12 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
     const chart = chartInstances[param] = new Chart(canvas.getContext('2d'), {
         type: 'line',
         data: { datasets },
-        plugins: [crosshairPlugin],
+        plugins: [crosshairPlugin, runLabelPlugin],
         options: {
             responsive: true,
             maintainAspectRatio: false,
-            animation: { duration: 300 },
+            animation: { duration: matchMedia_('(prefers-reduced-motion: reduce)') ? 0 : 300 },
+            layout: { padding: { right: 8 } },
             // Nearest in time, not by array index: REFS mixes hourly RRFS
             // with 3-hourly ensemble series
             interaction: { mode: 'nearest', axis: 'x', intersect: false },
@@ -315,23 +319,24 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             scales: {
                 x: {
                     type: 'time',
-                    time: {
-                        unit: 'hour',
-                        stepSize: responsive.stepSize,
-                        displayFormats: { hour: 'EEE ha' }
-                    },
-                    grid: { display: false },
+                    time: { unit: 'hour' },
+                    // Round hours in the place's zone; a midnight is the new day's name, on a line
+                    afterBuildTicks: axis => { axis.ticks = zoneTicks(axis); },
+                    grid: { color: c => (c.tick?.midnight ? theme.dayColor : 'transparent'), drawTicks: false },
                     border: { display: false },
                     ticks: {
                         color: theme.tickColor,
                         padding: 8,
                         maxRotation: 0,
-                        font: { size: responsive.tickFontSize },
-                        callback: value => fmtTime(value)
+                        autoSkip: false,
+                        font: c => ({ size: responsive.tickFontSize, weight: c.tick?.midnight ? '800' : '500' }),
+                        callback: (value, i, ticks) => (ticks[i]?.midnight ? dayOf(value) : hourOf(value))
                     }
                 },
                 y: {
                     beginAtZero: info.type !== 'temp',
+                    // a trace should look like one
+                    suggestedMax: { precip: 0.1, snow: 1 }[info.type],
                     grid: { color: theme.gridColor, drawTicks: false },
                     border: { display: false },
                     ticks: {
@@ -355,14 +360,21 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
     chart.$theme = theme;
     chart.$paint = paint;
 
+    canvas.onkeydown = e => {
+        const by = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+        if (e.key === 'Escape') return scrubAll(null);
+        if (!by) return;
+        e.preventDefault();
+        scrubAll(clampTo((chart.$scrubX ?? restX(chart)) + by * 2 * STEP, dataRange(chart)));
+    };
+    canvas.onblur = () => scrubAll(null);
+
     // A mouse that went from the chart into the readout (for its map link)
     // resets it on leaving, unless it heads back to the chart
     const readout = document.getElementById(`readout-${param}`);
     if (readout) readout.onmouseleave = (e) => {
         if (e.relatedTarget === canvas || chart.$scrubX == null) return;
-        chart.$scrubX = null;
-        renderReadout(chart);
-        chart.draw();
+        scrubAll(null);
     };
 
     // Lifting the finger returns the readout to "now" after a short hold
@@ -371,9 +383,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
         clearTimeout(chart.$hold);
         chart.$hold = setTimeout(() => {
             if (!chart.canvas) return;   // destroyed meanwhile (station/model switch)
-            chart.$scrubX = null;
-            renderReadout(chart);
-            chart.draw();
+            scrubAll(null);
         }, HOLD_MS);
     };
     chart.draw();
@@ -389,9 +399,22 @@ export function setZone(tz) {
         zone = tz;
     } catch { /* keep the last one */ }
 }
-const fmtTime = x => new Date(x).toLocaleString('en-US', {
-    weekday: 'short', hour: 'numeric', timeZone: zone
-});
+const dayOf = x => new Date(x).toLocaleDateString('en-US', { weekday: 'short', timeZone: zone });
+const hourOf = x => new Date(x).toLocaleTimeString('en-US', { hour: 'numeric', timeZone: zone }).replace(' ', '');
+const hour24 = x => Number(new Date(x).toLocaleTimeString('en-US', { hour: '2-digit', hourCycle: 'h23', timeZone: zone }));
+
+/** Ticks on the zone's round hours, as many as the axis has room for */
+function zoneTicks(axis) {
+    const H = 3600000, hours = (axis.max - axis.min) / H;
+    const step = [3, 6, 12, 24].find(s => hours / s * 46 < axis.width) ?? 24;
+    const out = [];
+    for (let t = Math.ceil(axis.min / H) * H; t <= axis.max; t += H) {
+        const h = hour24(t);
+        if (h % step === 0) out.push({ value: t, midnight: h === 0 });
+    }
+    return out;
+}
+const matchMedia_ = q => window.matchMedia(q).matches;
 
 const STEP = 30 * 60000;  // scrub resolution
 const snap = x => Math.round(x / STEP) * STEP;
@@ -443,6 +466,10 @@ const MAP_LAYER = { 'Total-SNO': 'snow', '3hrly-SNO': 'snow', 'Total-QPF': 'prec
     '3hrly-TMP': 'temp', '3h-10mWND': 'wind' };
 const HOLD_MS = 3000;   // readout stays on the scrubbed time after a touch, so its map link can be tapped
 
+// The place on the map, once known (app.js)
+let mapAt = '';
+export function setMapPlace(lat, lon) { mapAt = Number.isFinite(lat) && Number.isFinite(lon) ? `#7.5/${lat.toFixed(4)}/${lon.toFixed(4)}` : ''; }
+
 const fmtReadoutTime = x => new Date(x).toLocaleString('en-US', {
     weekday: 'short', hour: 'numeric', minute: '2-digit', timeZone: zone
 });
@@ -470,8 +497,46 @@ function renderReadout(chart) {
     const layer = MAP_LAYER[chart.$param] || 'radar';
     el.innerHTML = `<div class="ro-time"><span class="ro-when">${when}</span><span class="ro-at">${fmtReadoutTime(x)}</span></div>
         <div class="ro-items">${items.join('')}</div>
-        <a class="ro-map" href="/radar?layer=${layer}&t=${Math.round(x / 1000)}" title="Open the map at this time">Map<span class="caret" data-dir="right"></span></a>`;
+        <a class="ro-map" href="/radar?layer=${layer}&t=${Math.round(x / 1000)}${mapAt}" title="Open the map at this time">Map<span class="caret" data-dir="right"></span></a>`;
 }
+
+/** Every chart follows the one being scrubbed: the same hour on all of them; null is back to now */
+function scrubAll(x) {
+    for (const chart of Object.values(chartInstances)) {
+        if (chart.$scrubX === x || !chart.canvas) continue;
+        chart.$scrubX = x == null ? null : clampTo(x, dataRange(chart));
+        renderReadout(chart);
+        chart.draw();
+    }
+}
+
+/** Each previous run named where its line ends */
+const runLabelPlugin = {
+    id: 'runLabels',
+    afterDatasetsDraw(chart) {
+        const { ctx, chartArea: area } = chart, taken = [];
+        chart.data.datasets.forEach((ds, i) => {
+            if (!ds._overlay || !chart.isDatasetVisible(i)) return;
+            const p = chart.getDatasetMeta(i).data.at(-1);
+            if (!p) return;
+            const text = ds.label.replace(' Mean', '');
+            ctx.save();
+            ctx.font = `700 12px ${Chart.defaults.font.family}`;
+            const x = Math.min(p.x + 6, area.right - 26);
+            let y = Math.min(area.bottom - 8, Math.max(area.top + 8, p.y));
+            while (taken.some(q => Math.abs(q.x - x) < 28 && Math.abs(q.y - y) < 13)) y -= 13;
+            taken.push({ x, y });
+            ctx.textBaseline = 'middle';
+            ctx.lineWidth = 4;
+            ctx.lineJoin = 'round';
+            ctx.strokeStyle = chart.$theme?.surface ?? 'transparent';
+            ctx.strokeText(text, x, y);
+            ctx.fillStyle = chart.$theme?.meanLineColor;
+            ctx.fillText(text, x, y);
+            ctx.restore();
+        });
+    },
+};
 
 /** Pointer-driven scrub on a 30-min grid, with a vertical crosshair and a
  *  ring on each tracked line */
@@ -487,8 +552,7 @@ const crosshairPlugin = {
             x = clampTo(snap(chart.scales.x.getValueForPixel(e.x)), dataRange(chart));
         } else return;
         if (x === chart.$scrubX) return;
-        chart.$scrubX = x;
-        renderReadout(chart);
+        scrubAll(x);
         args.changed = true;
     },
     afterDatasetsDraw(chart) {
@@ -525,17 +589,20 @@ const crosshairPlugin = {
     }
 };
 
+/** What a dataset is: 'Mean', its range ('Band'), 'MEM', 'RRFS'; undefined for previous runs */
+const kindOf = ds => (ds._band ? 'Band' : ds._core);
+
 /**
  * Toggle visibility of a kind of line
  * @param {string} param - Parameter name
- * @param {string} core - 'MEM', 'RRFS' or 'Mean' (with its range)
+ * @param {string} core - 'MEM', 'RRFS', 'Mean' or 'Band' (its range)
  */
 export function toggleCore(param, core) {
     const chart = chartInstances[param];
     if (!chart) return;
 
     chart.data.datasets.forEach((ds, i) => {
-        if (ds._core === core) {
+        if (kindOf(ds) === core) {
             const isVisible = chart.isDatasetVisible(i);
             chart.setDatasetVisibility(i, !isVisible);
         }

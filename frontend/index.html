@@ -34,6 +34,7 @@
 
     <!-- Styles -->
     <link rel="preload" href="/fonts/anybody-latin.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/css/shared.css?v=__V__">
     <link rel="stylesheet" href="/css/styles.css?v=__V__">
 
     <!-- PWA Manifest -->
@@ -59,55 +60,57 @@
 
 <body>
     <header class="header">
-        <div class="header-top">
-            <h1 class="title" id="pageTitle">Plumes</h1>
-            <nav class="header-nav">
-                <a href="/" class="nav-link nav-home" title="Weather overview"><span class="nav-text">Weather</span></a>
-                <a href="/radar" class="nav-link" title="Live radar map" aria-label="Radar"><span class="nav-text">Radar</span></a>
-                <button class="btn btn-ghost theme-btn" id="themeBtn" title="Switch light / dark" aria-label="Switch to dark theme"></button>
-                <button class="btn btn-ghost help-btn" id="helpBtn" title="What is this?" aria-label="Help">?</button>
-            </nav>
+        <nav class="wx-tabs" aria-label="Pages">
+            <a href="/" data-page="weather"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.4"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.5 1.5M17.1 17.1l1.5 1.5M5.4 18.6l1.5-1.5M17.1 6.9l1.5-1.5"/></svg>Weather</a>
+            <a href="/plumes" data-page="plumes" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15c6 0 8-1.5 18-10M3 15c7 0 10-1 18-3.5M3 15c7 0 10 .5 18 3.5"/></svg>Plumes</a>
+            <a href="/radar" data-page="radar"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 12l6.3-6.3M12 7.2a4.8 4.8 0 1 0 4.8 4.8"/></svg>Radar</a>
+        </nav>
+        <form class="place-form" id="placeForm" role="search">
+            <svg class="place-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.2" /><path d="M15.2 15.2L20 20" /></svg>
+            <input type="text" id="placeInput" placeholder="City, ZIP, address or airport" maxlength="120"
+                autocomplete="off" spellcheck="false" aria-label="Place" enterkeyhint="search">
+            <div class="place-results" id="placeResults" role="status" hidden></div>
+        </form>
+        <div class="header-actions">
+            <button class="btn btn-ghost" id="shareBtn" title="Copy a link to this run">Share</button>
+            <button class="btn btn-ghost theme-btn" id="themeBtn" title="Switch light / dark" aria-label="Switch to dark theme"></button>
+            <button class="btn btn-ghost help-btn" id="helpBtn" title="What is this?" aria-label="Help">?</button>
         </div>
+    </header>
 
-        <div class="header-controls">
-            <form class="place-form" id="placeForm" role="search">
-                <input type="text" id="placeInput" placeholder="City, ZIP, address or airport" maxlength="120"
-                    autocomplete="off" spellcheck="false" aria-label="Place" enterkeyhint="search">
-                <div class="place-results" id="placeResults" role="status" hidden></div>
-            </form>
-            <div class="controls">
+    <!-- What this run says, on the overview's color field: the run's own temperatures, left to right -->
+    <section class="pl-top" id="plTop" aria-label="Summary">
+        <div class="pl-where">
+            <h1 class="title" id="pageTitle">Plumes</h1>
+            <p class="pl-run"><span id="status" role="status">Loading…</span> <span id="lastUpdate"></span> <span id="nextRun"></span></p>
+        </div>
+        <div class="controls">
             <div class="btn-group" id="stationBtns" role="group" aria-label="Airports">
                 <button data-val="JFK">JFK</button>
                 <button data-val="LGA">LGA</button>
                 <button data-val="EWR">EWR</button>
             </div>
-
-            <input type="date" id="dateInput" aria-label="Run date (UTC)">
-
-            <select id="runSelect" aria-label="Model run"></select>
-
-            <div class="time-display" id="timeDisplay">--:-- ET</div>
-
-            <button class="btn btn-ghost" id="shareBtn" title="Copy link to clipboard">Share</button>
-            <button class="btn btn-ghost" id="reloadBtn" title="Reload latest data">Reload</button>
+            <div class="run-pick" role="group" aria-label="Model run">
+                <input type="date" id="dateInput" aria-label="Run date (UTC)">
+                <select id="runSelect" aria-label="Model run"></select>
+                <button class="icon-btn" id="reloadBtn" title="Load the latest data" aria-label="Reload"></button>
             </div>
         </div>
-    </header>
+        <div class="summary-bar" id="summaryBar">
+            <div id="weatherSummary"><p class="sum-lead">&nbsp;</p><p class="sum-figure is-waiting">--</p><p class="sum-note">&nbsp;</p></div>
+            <p class="trend-text" id="trendText"></p>
+        </div>
+        <div class="ptype-strip" id="ptypeStrip"></div>
+    </section>
 
-    <!-- Weather Summary Bar -->
-    <div class="summary-bar" id="summaryBar">
-        <span id="weatherSummary">Loading forecast…</span>
-        <span class="trend-text" id="trendText"></span>
-    </div>
+    <!-- What the charts draw: their key, and the switches for it -->
+    <div class="pl-bar" id="layerBar"></div>
 
     <main class="main" id="mainContent">
         <!-- Chart sections will be dynamically generated -->
     </main>
 
-    <footer class="status-bar">
-        <span id="status" role="status">Loading…</span>
-        <span class="status-meta"><span id="lastUpdate"></span><span id="nextRun"></span></span>
-    </footer>
+    <footer class="pl-foot"><span id="timeDisplay"></span><span>REFS and RRFS from NOAA. Best estimate and ranges from REFS and the NBM blend, corrected by how recent forecasts turned out.</span></footer>
 
     <dialog class="modal" id="helpDialog" aria-labelledby="helpTitle">
         <div class="modal-content">
@@ -131,7 +134,7 @@
                     with each other far more than with the weather.</li>
                 <li><strong>Thin lines</strong> are the members, and the dashed one is the RRFS. One of them running
                     far from the rest is a real possibility, not an error.</li>
-                <li><strong>Compare</strong> overlays the best estimates of the three previous runs, so you can see
+                <li><strong>Earlier runs</strong> overlay the best estimates of the three previous runs, so you can see
                     whether the forecast is trending up or down.</li>
                 <li>3-hour snow has no such range: its heavy line is the members' average.</li>
             </ul>

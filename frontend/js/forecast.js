@@ -425,6 +425,7 @@ export function nbmDays(daily) {
             : c < 25 ? { key: 'clear', label: 'Sunny' } : c < 60 ? { key: 'partly', label: 'Partly cloudy' } : { key: 'cloudy', label: 'Cloudy' };
         const snowy = (d.snow ?? 0) >= 0.1 && (d.ptype == null || d.ptype === 'snow');
         return { key: dayKey(t), t, hi: d.hi, lo: d.lo, hiRange: d.hi_range ?? null, loRange: d.lo_range ?? null,
+            qpfRange: d.qpf_range ?? null, snowRange: d.snow_range ?? null,   // [low, high] inches, 8 in 10
             pop: d.pop_day, qpf: d.qpf ?? 0, snow: d.snow ?? 0, snowy, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
     });
 }
