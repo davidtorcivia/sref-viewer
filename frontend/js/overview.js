@@ -1455,7 +1455,7 @@ function oddsSection(f) {
         mark.setAttribute('aria-hidden', 'true');
         for (const [k, v] of [['--lo', lo], ['--mid', mid], ['--hi', hi]]) mark.style.setProperty(k, pos(v));
         mark.append(el('i', 'rng-band'), el('i', 'rng-mid'), el('span', 'rng-lo', lo < tiny ? 'None' : say(lo)), el('span', 'rng-hi', say(hi)));
-        range.append(mark, el('p', 'sg-amount-t', lo < tiny ? `8 in 10: up to ${say(hi)}` : `8 in 10: ${U.span(say(lo), say(hi))}`));
+        range.append(mark, el('p', 'sg-amount-t', 'Lands here 8 times in 10'));
         amount.append(big, range);
         box.append(amount);
         const table = el('div', 'sg-odds-rows');
