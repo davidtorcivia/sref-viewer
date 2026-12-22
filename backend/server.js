@@ -406,7 +406,8 @@ app.get('/api/odds', async (req, res) => {
     if (!place) return res.status(400).json({ error: 'Invalid lat/lon' });
     if (rateLimited(req, res)) return;
     try {
-        res.set('Cache-Control', 'public, max-age=600').json(await fetchOdds(place));
+        const odds = await fetchOdds(place);   // before the header: an error must not be cached
+        res.set('Cache-Control', 'public, max-age=600').json(odds);
     } catch (err) {
         res.status(err.status === 400 ? 400 : 503).json({ error: 'Odds unavailable', details: err.message });
     }
@@ -424,16 +425,19 @@ function chanceOf(odds, kind, amount) {
 }
 
 /** Whether to tell someone who asked about `amount` of `kind` at `chance` percent. */
-function shapeOddsNotify(odds, kind, amount, chance, forecast, tz) {
+function shapeOddsNotify(odds, kind, amount, chance, tz) {
     const by = chanceOf(odds, kind, amount);
     if (!by) return null;
     const p = by[by.length - 1];
-    const at = odds.times[forecast.settled(by)];
+    // The first hour that already has the percent named: an earlier one would overstate it (forecast.js settled())
+    const at = odds.times[by.findIndex(c => Math.round(c * 100) === Math.round(p * 100))];
     const when = new Date(at * 1000).toLocaleString('en-US', { weekday: 'long', hour: 'numeric', timeZone: tz });
     const percent = Math.min(99, Math.round(p * 100));     // never certain
+    // Rain counts melted snow: say so when there may be some (the overview's rule)
+    const what = kind === 'rain' && (odds.snow?.chance?.['1']?.at(-1) ?? 0) >= 0.1 ? 'rain and melted snow' : kind;
     return {
         notify: p * 100 >= chance, chance: percent, kind, amount, by: at,
-        text: `${percent}% chance of at least ${amount} in of ${kind} by ${when.replace(/ at |, /, ' ')}`,
+        text: `${percent}% chance of at least ${amount} in of ${what} by ${when.replace(/ at |, /, ' ')}`,
     };
 }
 
@@ -448,12 +452,12 @@ app.get('/api/odds/notify', async (req, res) => {
     if (!(chance >= 5 && chance <= 95)) return res.status(400).json({ error: 'chance is 5 to 95 (percent)' });
     if (rateLimited(req, res)) return;
     try {
-        const [odds, [, forecast], tz] = await Promise.all([fetchOdds(place), sharedModules(), placeZone(place.lat, place.lon)]);
-        const out = shapeOddsNotify(odds, kind, amount, chance, forecast, tz);
+        const [odds, tz] = await Promise.all([fetchOdds(place), placeZone(place.lat, place.lon)]);
+        const out = shapeOddsNotify(odds, kind, amount, chance, tz);
         if (!out) return res.status(503).json({ error: 'Odds unavailable' });
         res.set('Cache-Control', 'no-store').json(out);
     } catch (err) {
-        res.status(503).json({ error: 'Odds unavailable', details: err.message });
+        res.status(err.status === 400 ? 400 : 503).json({ error: 'Odds unavailable', details: err.message });
     }
 });
 

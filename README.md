@@ -79,9 +79,8 @@ extractor (debian + ecCodes, internal)
 |----------|---------|-------------|
 | ADMIN_USERNAME | admin | Admin panel login |
 | ADMIN_PASSWORD | (unset) | Admin panel password; `/admin` is disabled until set |
-| PORT | 3001 | Backend server port |
+| PORT | 3001 | Backend server port, when run without Docker |
 | GOOGLE_POLLEN_KEY | (unset) | Google Pollen API key; the pollen card stays empty without it |
-| MEMBERS_KEEP_HOURS | 30 | Extractor: how old a run's members get before they are deleted |
 
 ### Disk and bandwidth
 
@@ -184,15 +183,18 @@ sref-viewer/
 - `GET /api/settings` - Public site settings
 - `GET /api/refs/:place/:run/:param?date=YYYY-MM-DD` - REFS plume at an airport code or `lat,lon`; runs
   00/06/12/18. `param` is one of `3hrly-TMP`, `3h-10mWND`, `Total-QPF`, `3hrly-QPF`, `Total-SNO`,
-  `3hrly-SNO`, `ptype`, or `all`. Each line is `[{x, y}]`; `Mean`, the best estimate, also has
-  p10/p25/p75/p90. 202 `{building: true}` while the run is being fetched: ask again.
+  `3hrly-SNO`, `ptype`, or `all`. A param is `{line: [{x, y}]}` (x epoch ms), a line per member (`M01`...)
+  and `RRFS`; the points of `Mean`, the best estimate, also have p10/p25/p75/p90, except in `3hrly-SNO`,
+  where it is the plain mean of the members. `ptype` is `[{x, snow, rain, zr, ip}]`, the share of the runs
+  with each type. `all` is `{param: ...}` with every one of them. 202 `{building: true}` while the run is
+  being fetched: ask again. 404 when it is not published.
 - `GET /api/odds?lat=&lon=` - `{from, times, rain: {chance: {"0.5": [...]}, range: [p10, p50, p90]}, snow}`:
   the chance (0-1) of at least each amount, in inches, by each time (epoch s), counting from `from`.
   `rain` includes melted snow.
 - `GET /api/odds/notify?lat=&lon=&rain=0.5&chance=60` - For app notifications: `{notify, chance, kind,
   amount, by, text}`. `rain` 0.1-3 or `snow` 1-12 (inches); `notify` is true when the chance is at least
   `chance` percent (5-95, 60 by default); `text` reads "70% chance of at least 0.5 in of rain by Thursday
-  9 AM". Odds change with each run, every 6 hours: poll every 30 minutes or so, and after notifying wait
+  9 AM" ("of rain and melted snow" when snow may be part of it), the first hour with that chance. Odds change with each run, every 6 hours: poll every 30 minutes or so, and after notifying wait
   for `notify` to go false before notifying again. 503 when there are no odds.
 - `GET /api/place/:place` - `{lat, lon, tz}` of an airport code or `lat,lon`
 - `GET /api/refs/status/:run?date=YYYY-MM-DD` - what the extractor is doing for a
