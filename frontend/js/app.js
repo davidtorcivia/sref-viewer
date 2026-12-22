@@ -323,10 +323,10 @@ function setStatus(text, busy = false) {
 // ============ Layout ============
 // The key to the charts, each entry a switch for what it names
 const LAYERS = [
-    { key: 'Mean', label: 'Best estimate', tip: 'The best single forecast' },
-    { key: 'Band', label: '8 in 10', tip: 'Where it lands 8 times in 10, the darker middle half the time' },
-    { key: 'MEM', label: 'Members', tip: 'The five REFS members, each its own forecast' },
-    { key: 'RRFS', label: 'RRFS', tip: 'The deterministic RRFS run (dashed)' },
+    { key: 'Mean', label: 'Best estimate' },
+    { key: 'Band', label: 'Range' },
+    { key: 'MEM', label: 'Members' },
+    { key: 'RRFS', label: 'RRFS' },
 ];
 
 const zoneName = () => new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longGeneric' }).formatToParts(new Date())
@@ -604,15 +604,12 @@ function renderTake(param, data) {
         const pos = x => `${Math.max(0, Math.min(100, (x - lo) / (hi - lo || 1) * 100)).toFixed(1)}%`;
         const mark = span(`rng${(max - min) / (hi - lo || 1) < 0.42 ? ' tight' : ''}`, '');
         mark.setAttribute('role', 'img');
-        mark.setAttribute('aria-label', `${ranged ? '8 in 10' : 'Runs'}: ${fmt(min)} to ${fmt(max)}${unit}`);
+        mark.setAttribute('aria-label', `${ranged ? 'Range' : 'Runs'}: ${fmt(min)} to ${fmt(max)}${unit}`);
         mark.style.setProperty('--lo', pos(min));
         mark.style.setProperty('--mid', pos(mid ?? min));
         mark.style.setProperty('--hi', pos(max));
         mark.append(span('rng-band', ''), span('rng-mid', ''), span('rng-lo', fmt(min)), span('rng-hi', fmt(max)));
-        const words = document.createElement('p');
-        words.append(ranged ? 'Lands here 8 times in 10' : 'Range of the runs');
-        if (ranged) words.title = `1 in 10 below ${fmt(min)}${unit}, 1 in 10 above ${fmt(max)}${unit}. A spread of ${fmt(max - min)}${unit}.`;
-        r.append(mark, words);
+        r.append(mark);
         item.append(v, r);
         return item;
     };
@@ -664,10 +661,10 @@ function getOverlayData(param) {
 /** The key and switches over the charts: what they draw, and the previous runs to compare */
 function renderLayers() {
     const bar = elements.layerBar;
-    const chip = (attrs, on, tip, label) => `<button type="button" class="layer" aria-pressed="${on}" title="${tip}" ${attrs}><i></i>${label}</button>`;
+    const chip = (attrs, on, tip, label) => `<button type="button" class="layer" aria-pressed="${on}" ${tip && `title="${tip}"`} ${attrs}><i></i>${label}</button>`;
     bar.innerHTML = `
         <div class="layers" role="group" aria-label="Show on the charts">
-            ${LAYERS.map(l => chip(`data-core="${l.key}"`, !state.hidden.has(l.key), l.tip, l.label)).join('')}
+            ${LAYERS.map(l => chip(`data-core="${l.key}"`, !state.hidden.has(l.key), '', l.label)).join('')}
         </div>
         <div class="layers" role="group" aria-label="Compare earlier runs">
             <span class="layers-k">Earlier runs</span>
@@ -725,20 +722,10 @@ async function fetchPreviousRuns(place, signal) {
 }
 
 // ============ Weather Summary ============
-// Range widths (inches) that count as narrow and moderate
-const CONFIDENCE = { snow: [1, 3], precip: [0.25, 0.75] };
-
-function confidence(type, spread) {
-    const [high, moderate] = CONFIDENCE[type];
-    return spread < high ? 'narrow range' : spread < moderate ? 'moderate range' : 'wide range';
-}
-
 /** The top of the page: what to expect, how much, and the fine print */
-function tellSummary(lead, figure, note, tag) {
+function tellSummary(lead, figure, note) {
     const p = (cls, t) => Object.assign(document.createElement('p'), { className: cls, textContent: t });
-    const f = p('sum-figure', figure || '');
-    if (tag) f.append(span('sum-tag', tag));
-    elements.weatherSummary.replaceChildren(p(`sum-lead${figure ? '' : ' is-alone'}`, lead), ...(figure ? [f] : []), p('sum-note', note || ''));
+    elements.weatherSummary.replaceChildren(p(`sum-lead${figure ? '' : ' is-alone'}`, lead), ...(figure ? [p('sum-figure', figure)] : []), p('sum-note', note || ''));
 }
 
 /** odds: what is still to come (/api/odds), when they are of the run shown. Else its totals, over a window they name */
@@ -748,19 +735,17 @@ function updateWeatherSummary(odds) {
     const amount = (kind, param) => {
         if (!ahead) return getEnsembleStats(state.data[param], false);
         const [min, mid, max] = odds[kind].range;
-        return { min, mean: mid, max, spread: max - min };
+        return { min, mean: mid, max };
     };
     const snow = amount('snow', 'Total-SNO'), rain = amount('rain', 'Total-QPF');
     const when = !end ? '' : ahead ? `by ${endText(end)}` : `from ${endText(mean[0].x)} to ${endText(end)}`;
-    let lead, stats, type, digits;
+    let lead, stats, digits;
     // Likely: even the low end of the range has some
-    if (snow && snow.max >= 0.5) [lead, stats, type, digits] = [snow.min >= 0.1 ? 'Snow likely' : 'Snow possible', snow, 'snow', 1];
-    else if (rain && rain.max > 0.1) [lead, stats, type, digits] = [rain.min >= 0.01 ? 'Rain likely' : 'Rain possible', rain, 'precip', 2];
-    else return tellSummary('Little or no rain or snow expected', '', when ? `${cap(when)}, the end of this run.` : '');
-    const best = stats.mean == null ? '' : `Best estimate ${stats.mean.toFixed(digits)} in.`;
-    const words = confidence(type, stats.spread);
-    if (lead.endsWith('likely')) tellSummary(lead, `${stats.min.toFixed(digits)}\u2013${stats.max.toFixed(digits)} in`, `8 times in 10, ${when}. ${best}`, words);
-    else tellSummary(lead, `Up to ${stats.max.toFixed(digits)} in`, `9 times in 10 no more than that, ${when}. ${best}`, words);
+    if (snow && snow.max >= 0.5) [lead, stats, digits] = [snow.min >= 0.1 ? 'Snow likely' : 'Snow possible', snow, 1];
+    else if (rain && rain.max > 0.1) [lead, stats, digits] = [rain.min >= 0.01 ? 'Rain likely' : 'Rain possible', rain, 2];
+    else return tellSummary('Little or no rain or snow expected', '', cap(when));
+    tellSummary(lead, lead.endsWith('likely') ? `${stats.min.toFixed(digits)}\u2013${stats.max.toFixed(digits)} in` : `Up to ${stats.max.toFixed(digits)} in`,
+        `${cap(when)}.${stats.mean == null ? '' : ` Best estimate ${stats.mean.toFixed(digits)} in.`}`);
 }
 const cap = t => t.charAt(0).toUpperCase() + t.slice(1);
 
@@ -869,7 +854,7 @@ function showPtypeStrip(data) {
     steps.forEach((h, i) => {
         const amount = amounts.get(h.x) || 0;
         const el = Object.assign(document.createElement('i'), {
-            title: `${fmtTime(h.x)}: ${h.some ? h.some.label : 'No precip'}, ${amount.toFixed(2)} in of water in 3 hours`,
+            title: `${fmtTime(h.x)}: ${h.some ? h.some.label : 'No precip'}, ${amount.toFixed(2)} in`,
         });
         el.style.setProperty('--h', `${Math.round(amount / top * 100)}%`);
         if (h.some) el.style.setProperty('--c', h.some.color);

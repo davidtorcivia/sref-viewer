@@ -139,8 +139,6 @@ const assert = require('node:assert/strict');
     assert.ok(Math.abs(f.nextMoon(Date.parse('2026-09-28T00:00:00Z'), 0) - Date.parse('2026-10-10T15:50:00Z')) < 18 * 3600000);
 
     // Comfort
-    assert.equal(f.comfort(68), 'Muggy');
-    assert.equal(f.comfort(58), 'A little humid');
     assert.ok(Math.abs(f.feelsLike(20, 5, 20) - 4) < 1.5, 'wind chill 20°F at 20 mph ~4°F');
     assert.ok(Math.abs(f.feelsLike(95, 75, 5) - 108) < 2, 'heat index 95°F at ~52% humidity ~108°F (NWS table)');
     assert.ok(Math.abs(f.humidity(70, 70) - 100) < 0.1);

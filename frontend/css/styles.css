@@ -411,7 +411,6 @@ select:disabled { opacity: 0.5; cursor: not-allowed; }
     letter-spacing: -0.015em;
 }
 .sum-figure.is-waiting { width: 3em; max-width: 100%; height: 0.94em; border-radius: 0.1em; background: var(--ink); color: transparent; opacity: 0.09; }
-.sum-tag { padding: 6px 14px; border-radius: 999px; background: var(--field-fill); font-size: 14px; line-height: 1.3; font-weight: 700; font-variation-settings: 'wdth' 96; letter-spacing: 0; white-space: nowrap; }
 .sum-note { margin-top: 8px; font-size: clamp(16px, 1.5vw, 20px); line-height: 1.3; font-weight: 500; font-variation-settings: 'wdth' 92; }
 .trend-text { display: flex; align-items: center; min-height: 22px; margin-top: 4px; font-size: clamp(16px, 1.5vw, 20px); font-weight: 500; font-variation-settings: 'wdth' 92; }
 
@@ -482,7 +481,6 @@ select:disabled { opacity: 0.5; cursor: not-allowed; }
 .take-k { font-size: 14px; font-weight: 500; color: var(--ink-2); }
 .take-v b { font-size: 54px; line-height: 0.98; font-weight: 820; font-variation-settings: 'wdth' 56; }
 .take-r { min-width: 0; padding-top: 4px; }
-.take-r > p { margin-top: 2px; font-size: 14px; line-height: 1.25; font-weight: 500; color: var(--ink-2); }
 
 /* Scrub readout: values for the crosshair's time, above the plot so a
    finger on the chart never covers them. Fixed height: no layout shift. */

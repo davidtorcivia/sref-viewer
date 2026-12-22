@@ -1106,7 +1106,7 @@ function init() {
         if (plain || map.isStyleLoaded() || map.style?._loaded) return;
         plain = true;
         map.setStyle(PLAIN_STYLE);
-        els.mapNote.textContent = 'Map background unavailable. Radar still works.';
+        els.mapNote.textContent = 'Map background unavailable';
         els.mapNote.hidden = false;
     };
     map.on('error', styleFailed);

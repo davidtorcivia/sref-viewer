@@ -299,7 +299,7 @@ export function monotonePath(pts) {
     return d;
 }
 
-// ============ Sun, moon, comfort, holidays ============
+// ============ Sun, moon, humidity, holidays ============
 
 const RAD = Math.PI / 180;
 
@@ -381,16 +381,6 @@ export function feelsLike(tf, dpf, mph) {
         return Math.max(tf, hi);
     }
     return tf;
-}
-
-/** How the air feels from its dew point (°F) */
-export function comfort(dpf) {
-    if (dpf < 40) return 'Dry';
-    if (dpf < 55) return 'Comfortable';
-    if (dpf < 61) return 'A little humid';
-    if (dpf < 66) return 'Humid';
-    if (dpf < 71) return 'Muggy';
-    return 'Oppressive';
 }
 
 // Holidays with the hours people are out in the weather. Dates are local.

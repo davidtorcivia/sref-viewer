@@ -493,7 +493,7 @@ function renderReadout(chart) {
         <span class="ro-value">${value}</span></div>`;
     const items = [];
     if (v.mean) items.push(item(chart.$param === '3hrly-SNO' ? 'Average' : 'Best estimate', f(v.mean.y)));
-    if (v.lo !== null) items.push(item(v.bands ? '8 in 10' : 'Members', `${f(v.lo)}\u2013${f(v.hi)}`));
+    if (v.lo !== null) items.push(item(v.bands ? 'Range' : 'Members', `${f(v.lo)}\u2013${f(v.hi)}`));
     if (v.rrfs) items.push(item('RRFS', f(v.rrfs.y)));
     for (const o of v.overlays) items.push(item(o.label, f(o.p.y), o.color));
 

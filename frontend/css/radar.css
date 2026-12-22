@@ -484,7 +484,6 @@ button {
 
 .radar-legend[data-overlay="satellite"] .legend-precip,
 .radar-legend[data-overlay="field"] .legend-precip,
-.radar-legend:not([data-overlay="satellite"]):not([data-overlay="both"]) .legend-sat,
 .radar-legend:not([data-overlay="field"]) .legend-field,
 .radar-legend:not([data-model="true"]) .legend-model {
     display: none;

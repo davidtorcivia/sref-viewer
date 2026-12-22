@@ -110,37 +110,22 @@
         <!-- Chart sections will be dynamically generated -->
     </main>
 
-    <footer class="pl-foot"><span id="timeDisplay"></span><span>REFS and RRFS from NOAA. Best estimate and ranges from REFS and the NBM blend, corrected by how recent forecasts turned out.</span></footer>
+    <footer class="pl-foot"><span id="timeDisplay"></span><span>REFS, RRFS and NBM from NOAA</span></footer>
 
     <dialog class="modal" id="helpDialog" aria-labelledby="helpTitle">
         <div class="modal-content">
-            <h2 id="helpTitle" tabindex="-1" autofocus>Understanding Ensemble Plumes</h2>
-            <p>An <strong>ensemble</strong> runs a forecast model many times with slightly different starting
-                conditions or physics. Where the runs agree the forecast is confident; where they fan out, several
-                outcomes are possible.</p>
-
-            <h3>REFS</h3>
-            <p>The ensemble here is <strong>REFS</strong>, NOAA's 3 km RRFS run five times over plus the
-                <strong>deterministic RRFS</strong>, at 00/06/12/18Z and ready about 4 hours later, every 3 hours out to
-                60. It covers the lower 48 and Hawaii, at any address. (SREF, which this page used to show, was retired
-                on October 6, 2026.)</p>
-
-            <h3>Reading the charts</h3>
+            <h2 id="helpTitle" tabindex="-1" autofocus>Plumes</h2>
             <ul>
-                <li>The heavy line is the <strong>best estimate</strong>: the ensemble average and NOAA's NBM blend
-                    together, less the error they have been making around here lately.</li>
-                <li>The <strong>bands</strong> are where the outcome lands 8 times in 10 (lighter) and half the time
-                    (darker). They are learned from how past forecasts like this one turned out, because the members agree
-                    with each other far more than with the weather.</li>
-                <li><strong>Thin lines</strong> are the members, and the dashed one is the RRFS. One of them running
-                    far from the rest is a real possibility, not an error.</li>
-                <li><strong>Earlier runs</strong> overlay the best estimates of the three previous runs, so you can see
-                    whether the forecast is trending up or down.</li>
-                <li>3-hour snow has no such range: its heavy line is the members' average.</li>
+                <li><strong>Best estimate</strong>: REFS and NBM together, corrected for recent local error.</li>
+                <li><strong>Range</strong>: 10th to 90th percentile, darker from the 25th to the 75th.</li>
+                <li><strong>Members</strong>: the five REFS runs. <strong>RRFS</strong>: the deterministic run.</li>
+                <li><strong>Earlier runs</strong>: their best estimates.</li>
+                <li>3-hour snow: the members' average, no range.</li>
+                <li>Runs at 00, 06, 12 and 18Z, out about 4 hours later, to 60 hours. Lower 48 and Hawaii.</li>
             </ul>
 
             <form method="dialog">
-                <button class="btn">Got it</button>
+                <button class="btn">Close</button>
             </form>
         </div>
     </dialog>

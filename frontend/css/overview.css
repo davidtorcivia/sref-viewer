@@ -351,14 +351,7 @@ body { -webkit-tap-highlight-color: transparent; }
     font-variation-settings: 'wdth' 58;
 }
 .sg-h3 { font-size: 20px; line-height: 1.1; font-weight: 700; font-variation-settings: 'wdth' 84; }
-.sg-note { font-size: 16px; font-weight: 500; color: var(--ink-2); }
 /* What a chart's marks mean, under it */
-.sg-key { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; margin-top: 12px; font-size: 13px; color: var(--ink-2); }
-.sg-key i { flex: none; width: 24px; height: 4px; border-radius: 2px; background: var(--ink); }
-.sg-key span { display: inline-flex; align-items: center; gap: 8px; }
-.sg-key .k-band { height: 14px; border-radius: 3px; background: linear-gradient(rgba(var(--ink-rgb), 0.16) 25%, rgba(var(--ink-rgb), 0.34) 25% 75%, rgba(var(--ink-rgb), 0.16) 75%); }
-.sg-key .k-solid { height: 12px; border-radius: 6px; background: var(--ink); opacity: 0.75; }
-.sg-key .k-pale { height: 12px; border-radius: 6px; background: var(--ink); opacity: 0.25; }
 
 /* ============ Readouts ============ */
 /* the dial (the day behind and the day ahead: daylight, wind, temperature) beside the numbers */
@@ -476,23 +469,19 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
 
 /* ============ Odds: how much, how sure, and by when ============ */
 .sg-odds { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px clamp(40px, 5vw, 88px); }
-.sg-odds > .sg-head, .sg-odds > .sg-key { grid-column: 1 / -1; }
-.sg-odds > .sg-key { margin-top: -4px; }
-.sg-odds > .sg-head .seg { display: none; }
+.sg-odds > .sg-head, .sg-odds > .sg-odds > .sg-odds > .sg-head .seg { display: none; }
 .sg-odds.is-single .sg-h3 { display: none; }
 .sg-odds-block { --c: var(--c-rain); display: flex; flex-direction: column; min-width: 0; max-width: 820px; }
 .sg-odds-block.is-snow { --c: var(--c-snow); }
 .sg-amount { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0 clamp(20px, 3vw, 40px); margin-top: 14px; }
 .sg-amount-v { display: flex; flex-direction: column; }
 .sg-amount-v b { font-size: clamp(76px, 8vw, 116px); line-height: 0.86; font-weight: 820; font-variation-settings: 'wdth' 54; letter-spacing: -0.02em; }
-.sg-amount-v span { margin-top: 6px; font-size: 14px; font-weight: 500; }
 .sg-amount-r { --rng: var(--c); padding-top: 6px; }
 .sg-amount-r .rng { height: 38px; }
 .sg-amount-r .rng-band { height: 18px; border-radius: 9px; opacity: 0.6; }
 .sg-amount-r .rng::before { top: 8px; }
 .sg-amount-r .rng-mid { height: 24px; }
 .sg-amount-r .rng-lo, .sg-amount-r .rng-hi { top: 22px; font-size: 14px; }
-.sg-amount-t { margin-top: 4px; font-size: 15px; font-weight: 500; }
 .sg-odds-rows { display: flex; flex-direction: column; margin-top: auto; padding-top: 20px; }
 .sg-odds-row { display: grid; grid-template-columns: 116px minmax(0, 1fr) 96px; gap: 0 16px; align-items: end; padding-top: 10px; }
 .sg-odds-a { padding-bottom: 1px; font-size: 16px; font-weight: 700; line-height: 1.1; white-space: nowrap; }
@@ -786,11 +775,9 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
     .sg-sentence { font-size: 16px; margin-top: 8px; }
     .sg-land { margin-top: 0; padding: 0 14px; }
 
-    .sg-note { font-size: 15px; }
 
     .sg-odds { gap: 14px; }
-    .sg-odds > .sg-key { margin-top: 0; }
-    .sg-amount { margin-top: 4px; }
+    .sg-odds >     .sg-amount { margin-top: 4px; }
     .sg-odds-rows { padding-top: 8px; }
     .sg-odds-row { grid-template-columns: 86px minmax(0, 1fr) 82px; gap: 0 12px; padding-top: 8px; }
     .sg-odds-a { font-size: 15px; font-variation-settings: 'wdth' 74; }

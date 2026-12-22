@@ -1,5 +1,5 @@
 /* Shared by all three pages: the page tabs (in the header on wide screens, a bar along the
-   bottom on phones) and the range mark (a pale band where a value lands 8 times in 10, an ink
+   bottom on phones) and the range mark (a pale band from the 10th to the 90th percentile, an ink
    tick at the best estimate). Each page's own stylesheet supplies the color tokens. */
 
 :root { --tabbar: 0px; }

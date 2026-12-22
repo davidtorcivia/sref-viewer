@@ -56,8 +56,8 @@ global.Chart = class extends Chart {
             frames.shift()();
         }
         assert.match(readout.innerHTML, /50°/, `${mode}: animation updates the mean without interaction`);
-        // The range that holds 8 times in 10 wherever it is drawn; the members' own span with only lines
-        assert.match(readout.innerHTML, mode === 'spaghetti' ? /Members<\/span>\s*<span class="ro-value">44°–58°/ : /8 in 10<\/span>\s*<span class="ro-value">40°–60°/, `${mode}: range matches the data`);
+        // The learned range wherever it is drawn; the members' own span with only lines
+        assert.match(readout.innerHTML, mode === 'spaghetti' ? /Members<\/span>\s*<span class="ro-value">44°–58°/ : /Range<\/span>\s*<span class="ro-value">40°–60°/, `${mode}: range matches the data`);
         const kinds = new Set(chart.data.datasets.map(d => d._core));
         assert.deepEqual([...kinds].sort(), mode === 'bands' ? ['Mean'] : ['MEM', 'Mean', 'RRFS'].sort(), `${mode}: the buttons' lines`);
         canvas.ontouchend();
