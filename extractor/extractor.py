@@ -134,6 +134,7 @@ RTMA_URL = os.environ.get(
 NBM_URL = os.environ.get(
     'NBM_URL',
     'https://noaa-nbm-grib2-pds.s3.amazonaws.com/blend.{date}/{cycle}/core/blend.t{cycle}z.core.f{fh}.co.grib2')
+NBM_QMD_URL = os.environ.get('NBM_QMD_URL', NBM_URL.replace('core', 'qmd'))
 # Hawaii: the same RRFS and NBM runs on their own 2.5 km Mercator grids, and the
 # hourly RTMA (no rapid update there). The map paints them where the CONUS grids end (hi_frame).
 FIELD_URL_HI = os.environ.get(
@@ -188,6 +189,15 @@ def nbm_step(msg, fh):
     if msg in ('APCP', 'ASNOW', 'FICEAC'):
         return f'{fh - 6}-{fh} hour acc fcst'
     return f'{fh} hour fcst'
+
+
+def quantile_step(msg, fh):
+    """The .idx step of NBM's 24 h rain percentiles, P10 to P90: whole days are written in days."""
+    if msg == 'APCP':
+        return nbm_step(msg, fh)
+    return (f'{fh // 24 - 1}-{fh // 24} day' if fh % 24 == 0 else f'{fh - 24}-{fh} hour') + f' acc fcst:{msg[1:]}% level'
+
+
 # source -> URL template, GRIB level per message name, idx step for a message
 # and hour, and the .idx name where a message is not named after it
 SOURCES = {
@@ -208,6 +218,10 @@ SOURCES = {
                        'TMAXSD': '2 m above ground', 'TMINSD': '2 m above ground', 'ICE': 'surface'},
             'names': {'POP12': 'APCP', 'TMAXSD': 'TMAX', 'TMINSD': 'TMIN', 'ICE': 'FICEAC'},
             'step': nbm_step},
+    # NBM's rain percentiles, out 6 h after the rest of a run, with that run's own 6-hourly amounts
+    'nbmq': {'url': NBM_URL, 'urls': dict.fromkeys(('P10', 'P50', 'P90'), NBM_QMD_URL),
+             'levels': dict.fromkeys(('APCP', 'P10', 'P50', 'P90'), 'surface'),
+             'names': dict.fromkeys(('P10', 'P50', 'P90'), 'APCP'), 'step': quantile_step},
     # The same NBM runs' hourly guidance for the first hours of the hourly forecast
     'nbmh': {'url': NBM_URL,
              'levels': {'TMP': '2 m above ground', 'DPT': '2 m above ground', 'TCDC': 'surface',
@@ -512,7 +526,7 @@ def fetch_msg(src, date, cycle, fh, msg):
     with file_lock(path):
         if not os.path.exists(path):
             s = SOURCES[src]
-            raws = fetch_idx_fields(s['url'].format(date=date, cycle=cycle, fh=f'{fh:03d}'),
+            raws = fetch_idx_fields(s.get('urls', {}).get(msg, s['url']).format(date=date, cycle=cycle, fh=f'{fh:03d}'),
                                     [(s.get('names', {}).get(msg, msg), s['levels'][msg])], s['step'](msg, fh))
             if raws is None:
                 return None
@@ -794,10 +808,15 @@ def nbm_has(cycle, msg, fh):
     return msg != 'ICE' or fh <= 54
 
 
+# Where the 24 h rain percentiles used here end, per cycle: at 06z, as the days do, while NBM has those, then at 12z
+QUANTILE_ENDS = {'00': (78, 84, 108, 132, 156, 180), '12': (66, 90, 96, 120, 144, 168)}
+QUANTILE_LAST = 180
 # source -> messages, forecast hours, whether (cycle, msg, fh) exists; the first message at the first hour gives the grid
 CROPS = {'rrfs': (FORECAST_MSGS, range(FIELD_MODES[FORECAST_MODE] + 1), lambda c, m, fh: fh > 0 or m not in ACCUMULATED),
          'nbm': (DAILY_MSGS, range(6, DAILY_LAST + 1, 6), nbm_has),
-         'nbmh': (BLEND_MSGS, range(1, BLEND_LAST + 1), lambda c, m, fh: True)}
+         'nbmh': (BLEND_MSGS, range(1, BLEND_LAST + 1), lambda c, m, fh: True),
+         'nbmq': (('APCP', 'P10', 'P50', 'P90'), range(48, QUANTILE_LAST + 1, 6),
+                  lambda c, m, fh: m == 'APCP' or fh in QUANTILE_ENDS[c])}
 
 
 def nbm_hi_has(cycle, msg, fh):
@@ -814,7 +833,7 @@ CROPS.update({'rrfshi': CROPS['rrfs'], 'nbmhhi': CROPS['nbmh'],
               'nbmhi': (('TCDC', 'WIND', 'GUST', 'APCP', 'TMAX', 'TMIN', 'TMP', 'POP06', 'TMAXSD', 'TMINSD'),
                         range(3, DAILY_LAST + 1, 3), nbm_hi_has)})
 # domain -> (bounding box, crop source per role); a place takes the first domain whose box holds it
-DOMAINS = {'conus': (FIELD_BBOX, {'rrfs': 'rrfs', 'nbm': 'nbm', 'nbmh': 'nbmh'}),
+DOMAINS = {'conus': (FIELD_BBOX, {'rrfs': 'rrfs', 'nbm': 'nbm', 'nbmh': 'nbmh', 'nbmq': 'nbmq'}),
            'hi': (HI_BBOX, {'rrfs': 'rrfshi', 'nbm': 'nbmhi', 'nbmh': 'nbmhhi'})}
 CROP_ROLE = {src: role for _, srcs in DOMAINS.values() for role, src in srcs.items()}
 _forecast_run = {src: {'cur': None, 'prev': None} for src in CROPS}
@@ -827,13 +846,14 @@ def place_domain(lat, lon):
 
 def daily_cycle(src='nbm'):
     """Newest NBM 00z/12z run (of src's domain) with its last hour published."""
+    url, last = (NBM_QMD_URL, QUANTILE_LAST) if src == 'nbmq' else (SOURCES[src]['url'], DAILY_LAST)
     now = time.time()
     cands = []
     for back in range(0, 48):
         t = time.gmtime(now - back * 3600)
         if t.tm_hour % 12 == 0:
             date, cycle = time.strftime('%Y%m%d', t), f'{t.tm_hour:02d}'
-            cands.append((date, cycle, SOURCES[src]['url'].format(date=date, cycle=cycle, fh=f'{DAILY_LAST:03d}') + '.idx'))
+            cands.append((date, cycle, url.format(date=date, cycle=cycle, fh=f'{last:03d}') + '.idx'))
     return newest_published(src, cands, FIELD_CYCLE_TTL_S)
 
 
@@ -854,7 +874,7 @@ def forecast_runs(src):
     changes, the previous one stays until preload has cut the new run's
     crops, so saved places keep a forecast through the switch."""
     role = CROP_ROLE[src]
-    cur = field_cycle(FORECAST_MODE, src) if role == 'rrfs' else daily_cycle(src) if role == 'nbm' else blend_cycle(src)
+    cur = field_cycle(FORECAST_MODE, src) if role == 'rrfs' else daily_cycle(src) if role in ('nbm', 'nbmq') else blend_cycle(src)
     with _forecast_run_lock:
         run = _forecast_run[src]
         if cur[0] and cur != run['cur']:
@@ -1027,8 +1047,8 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
     the morning the low happens (a midpoint of 06z is still the evening
     before west of Eastern time). So a date gets:
       hi        TMAX 12z-00z (8am-8pm EDT, 5am-5pm PDT), deg F
-      hi_range, lo_range   where 8 in 10 land: 1.28 of NBM's own standard deviation either side
-                (72-81% held it at 3 to 9 days, Dec 2026)
+      hi_range, lo_range   where 8 in 10 land: 1.28 of NBM's own standard deviation either side,
+                1.3 times that for lows (as it is, 69-73% of lows held)
       lo        TMIN 00z-12z, ending that morning (8am EDT, 5am PDT), deg F
       pop_day   12 h PoP (>0.254 mm) 12z-00z, %
       pop_night 12 h PoP 00z-12z, the same night as lo, %
@@ -1070,9 +1090,9 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
             shares['rain'] = qpf - sum(shares.values())
             ptype = max(shares, key=shares.get)
         hi, lo = pick('TMAX', lambda a: K_TO_F(max(a)), 1), pick('TMIN', lambda a: K_TO_F(min(a)), 1)
-        around = lambda x, sd: None if x is None or sd not in d else [round(x + z * max(d[sd]) * 1.8) for z in (-1.2816, 1.2816)]
+        around = lambda x, sd, wide=1: None if x is None or sd not in d else [round(x + z * wide * max(d[sd]) * 1.8) for z in (-1.2816, 1.2816)]
         rows.append({'date': date, 'hi': pick('TMAX', lambda a: K_TO_F(max(a))), 'lo': pick('TMIN', lambda a: K_TO_F(min(a))),
-                     'hi_range': around(hi, 'TMAXSD'), 'lo_range': around(lo, 'TMINSD'),
+                     'hi_range': around(hi, 'TMAXSD'), 'lo_range': around(lo, 'TMINSD', 1.3),
                      'pop_day': pick('pop_day', max), 'pop_night': pick('pop_night', max),
                      'qpf': None if qpf is None else round(qpf / 25.4, 2), 'snow': None if snow is None else round(snow * 39.37, 1),
                      'wind': pick('WIND', lambda a: max(a) * 2.23694), 'gust': pick('GUST', lambda a: max(a) * 2.23694),
@@ -1100,6 +1120,47 @@ def ice_windows(date, cycle, lat, lon, now):
     ice = {} if s is None else dict(zip(DAILY_MSGS, s)).get('ICE', [])
     ends = [frame_time('nbm', date, cycle, fh) for fh in CROPS['nbm'][1]]
     return [{'start': b - 6 * 3600, 'end': b, 'pct': round(float(x))} for b, x in zip(ends, ice) if b > now and x >= 5]
+
+
+def rain_quantiles(date, cycle, lat, lon):
+    """{end of a 06z-06z day (epoch): (low, middle, high)} inches from NBM's percentiles, for days 3 to 7.
+    They come for days ending 12z only, except the first: each day takes the share of the two it overlaps that
+    their 6-hourly amounts put in it (the 0.4 in pulls that toward plain hours when hardly any is forecast).
+    Held 89% of 164 days, May-Dec 2026: 0.3 of P10 to 0.75 of P90."""
+    s = crop_series(load_crop(crop_path('nbmq', date, cycle, forecast_tile(lat, lon))), lat, lon)
+    if s is None:
+        return {}
+    hours, (c, *pct) = CROPS['nbmq'][1], np.asarray(s) / 25.4
+    at = lambda fh: hours.index(fh)
+    end, out = lambda fh: frame_time('nbmq', date, cycle, fh), {}
+    for fh in QUANTILE_ENDS[cycle]:
+        if end(fh) % 86400 == 6 * 3600:
+            out[end(fh)] = (0.5, *(p[at(fh)] for p in pct))
+    for w1, w2 in zip(QUANTILE_ENDS[cycle], QUANTILE_ENDS[cycle][1:]):
+        if w2 - w1 != 24 or end(w1) % 86400 != 12 * 3600:
+            continue
+        a, b = c[at(w1 - 18):at(w1) + 1], c[at(w2 - 18):at(w2) + 1]
+        g1, g2 = (a[3] + 0.1) / (a.sum() + 0.4), (b[:3].sum() + 0.3) / (b.sum() + 0.4)
+        out[end(w2 - 6)] = (0.3, *(g1 * p[at(w1)] + g2 * p[at(w2)] for p in pct))
+    return {t: (float(k * p10), float(p50), float(0.75 * p90)) for t, (k, p10, p50, p90) in out.items() if np.isfinite([p10, p50, p90]).all()}
+
+
+def later_amounts(daily, rain, now, tz):
+    """Ranges for the rain and snow of days 3 to 7, which the ensemble does not reach. rain: rain_quantiles().
+    Snow is 'up to' twice NBM's amount: that held 86-91% of days in four seasons, and nothing fell on one
+    in five of those with 4 in forecast. No range means no more than a trace."""
+    out = []
+    for d in daily:
+        d, end = dict(d), day_amounts(d['date'], tz)[1]
+        if 'qpf_range' not in d and d['qpf'] is not None and end in rain:
+            low, p50, high = rain[end]
+            if high >= 0.1:
+                mid = (p50 + d['qpf']) / 2          # the newest run's amount, the latest percentiles
+                d['qpf'], d['qpf_range'] = round(mid, 2), [round(min(low, mid), 2), round(max(high, mid), 2)]
+        if 'snow_range' not in d and (d['snow'] or 0) >= 0.1 and end - now < 8 * 86400:
+            d['snow_range'] = [0, round(2 * d['snow'], 1)]
+        out.append(d)
+    return out
 
 
 def blend_hourly(hourly, date, cycle, lat, lon, src='nbmh'):
@@ -1156,16 +1217,13 @@ def with_ranges(hourly, pt):
             continue
         end = knots[ok][-1]
         line = base + np.interp(t, knots[ok], off[ok]) * np.clip(1 - (t - end) / 3600 / RANGE_TAPER, 0, 1)
-        if key == 'wind':
-            line = np.maximum(line, 0)
         inside = (t <= end) & np.isfinite(line)
-        out[key] = [None if np.isnan(x) else round(float(x), 1) for x in line]
-        out['range'][key] = {}
-        for p, row in zip(members.C.PCTS, q):
-            if p != 0.5:
-                b = line + np.interp(t, knots[ok], (row - mid)[ok])
-                b = np.maximum(b, 0) if key == 'wind' else b
-                out['range'][key][f'p{round(p * 100)}'] = [round(float(x), 1) if y else None for x, y in zip(b, inside)]
+        sides = [(p, np.where(inside, line + np.interp(t, knots[ok], (row - mid)[ok]), np.nan)) for p, row in zip(members.C.PCTS, q) if p != 0.5]
+        if key == 'tmp' and pt['lon'] > -130:      # not Hawaii
+            line, bands = members.C.bend(t, line, np.array([b for _, b in sides]), knots, pt['lon'])
+            sides = [(p, b) for (p, _), b in zip(sides, bands)]
+        r = lambda a: [None if np.isnan(x) else round(float(x), 1) for x in (np.maximum(a, 0) if key == 'wind' else a)]
+        out[key], out['range'][key] = r(line), {f'p{round(p * 100)}': r(b) for p, b in sides}
     least = lambda a, b: [x if y is None or x is None else min(x, y) for x, y in zip(a, b)]
     out['dpt'] = least(out['dpt'], out['tmp'])      # air holds no more than its temperature allows
     out['gust'] = [x if y is None or x is None else max(x, y) for x, y in zip(out['gust'], out['wind'])]
@@ -1173,47 +1231,104 @@ def with_ranges(hourly, pt):
     return out
 
 
-def with_line(daily, hourly, pt, tz=DAILY_TZ):
-    """NBM's daily rows with the days the ensemble covers read from the same forecast as the hourly
-    line, so the page agrees with itself; it is also the better one (Dec 2026, to 48 h: lows 7-14%
-    and highs up to 9% closer, rain 12% and snow 10-40%).
-      hi, lo, hi_range, lo_range   the line's highest hour from 8am to 6pm or lowest from midnight to
-                                   9am (NBM's fixed 00z-12z night ends at 4am in the west), its range there
-      qpf, snow, qpf_range, snow_range   the middle and the 8 in 10 of what the members add up to, in
-    Hours mostly over when the hourly series starts, or past the ensemble's end, leave NBM's."""
-    t = hourly['start'] + 3600 * np.arange(len(hourly['tmp']))
+def nearest(x):
+    """Whole degrees as the page rounds them: halves go up."""
+    return math.floor(round(float(x), 1) + 0.5)
+
+
+def day_extremes(hourly, pts, date, tz):
+    """{'hi' | 'lo': (value, p10, p90)} of a date from the ensemble, deg F unrounded, for those it can tell.
+    The hourly line has them while they are still ahead; one the line begins after comes from the newest run
+    that saw all of it."""
     num = lambda a: np.array([np.nan if x is None else x for x in a], float)
-    line, rng = num(hourly['tmp']), hourly.get('range', {}).get('tmp')
-    out = []
+    t = hourly['start'] + 3600 * np.arange(len(hourly['tmp']))
+    line, rng, lon = num(hourly['tmp']), hourly['range'].get('tmp'), pts[0]['lon']
+    out = {}
+    if not rng:
+        return out
+    ends = num(rng['p10']), num(rng['p90'])
+    ok = np.isfinite(line) & np.isfinite(ends).all(0)
+    noon = datetime.strptime(date, '%Y-%m-%d')
+    if lon < -130:                                  # Hawaii's calendar, and no more than the line says
+        at = lambda h: int(noon.replace(hour=h, tzinfo=tz).timestamp())
+        spans = ((-1, at(0), at(9), 0), (1, at(8), at(18), 0))
+    else:
+        spans = [w[:4] for w in members.C.windows(calendar.timegm(noon.timetuple()), lon)]
+    for s, a, b, early in spans:
+        k = np.flatnonzero((t >= a) & (t <= b) & ok)
+        got, past = None, t[0] > a                  # past: only the rest of it is on the line
+        if len(k) > 1 and t[k[-1]] >= b - early:
+            if s > 0:                               # warmest after dark: still that day's high
+                k = np.flatnonzero((t >= a) & (t <= b + 3 * 3600) & ok)
+            i = k[np.argmax(s * line[k])]
+            got, past = (line[i], ends[0][i], ends[1][i]), past and i == k[0]
+        if past:
+            seen = next((p for p in pts if p['start'] <= a and p['start'] + members.LEADS[-1] * 3600 >= b), None)
+            if not seen:
+                continue
+            bt, kt = members.bent(seen), seen['start'] + 3600 * np.array(members.LEADS)
+            w = np.flatnonzero((kt >= a) & (kt <= b))
+            m = w[np.argmax(s * bt['mid'][w])]
+            if not got or s * bt['mid'][m] > s * got[0]:
+                got = (bt['mid'][m], bt['q'][0, m], bt['q'][-1, m])
+        if got:
+            out['hi' if s > 0 else 'lo'] = tuple(float(x) for x in got)
+    return out
+
+
+def with_line(daily, hourly, pts, tz=DAILY_TZ, now=None):
+    """NBM's daily rows with the days the ensemble covers read from the same forecast as the hourly line, so the
+    page agrees with itself. pts: ensemble_points().
+      hi, lo, hi_range, lo_range   day_extremes()
+      freeze   chance (%) of 32 F or lower that night, up to 3 h before its window ends
+      qpf, snow, qpf_range, snow_range   the middle and the 8 in 10 of what the members add up to, in
+    What the ensemble cannot tell stays NBM's."""
+    now, out = now or time.time(), []
     for d in daily:
         d = dict(d)
-        day = datetime.strptime(d['date'], '%Y-%m-%d')
-        utc = lambda h: calendar.timegm(day.timetuple()) + h * 3600
-        for key, hours in (('hi', (8, 18)), ('lo', (0, 9))):
-            a, b = (int(day.replace(hour=h, tzinfo=tz).timestamp()) for h in hours)
-            k = np.flatnonzero((t >= a) & (t <= b))
-            if not rng or not len(k) or t[k[0]] - a > 4 * 3600 or t[k[-1]] < b or np.isnan(line[k]).any():
-                continue
-            at = k[(np.argmax if key == 'hi' else np.argmin)(line[k])]
-            if rng['p10'][at] is None:
-                continue
-            d[key], d[key + '_range'] = round(line[at]), [round(rng['p10'][at]), round(rng['p90'][at])]
+        for key, (v, p10, p90) in day_extremes(hourly, pts, d['date'], tz).items():
+            d[key], d[key + '_range'] = nearest(v), [nearest(p10), nearest(p90)]
+            if key == 'lo' and pts[0]['lon'] > -130 and now < calendar.timegm(time.strptime(d['date'], '%Y-%m-%d')) + 12 * 3600:
+                # 32.5: thermometers report whole degrees
+                z = (32.5 - v) / max((p90 - p10) / 2.563, 0.1)
+                d['freeze'] = round(100 * min(0.98, max(0.02, 0.5 * (1 + math.erf(z / 2 ** 0.5)))))
+        a, b = day_amounts(d['date'], tz)
+        run = next((p for p in pts if p['start'] <= a and p['start'] + members.LEADS[-1] * 3600 >= b), None)
         for key, name, n in (('qpf', 'rain', 2), ('snow', 'snow', 1)):
-            q = members.amount(pt, name, utc(6), utc(30))
+            q = run and members.amount(run, name, a, b)
             if q:
                 d[key], d[key + '_range'] = round(q[1], n), [round(q[0], n), round(q[2], n)]
         out.append(d)
     return out
 
 
-def ensemble_point(lat, lon, dom):
-    """members.point() from the newest run on disk; None when there is none yet or it cannot be read."""
-    run = members.newest(dom)
-    try:
-        return run and members.point(*run, lat, lon, dom)
-    except Exception as err:  # noqa: BLE001 - a forecast without its ranges is still a forecast
-        print(f'[MEMBERS] {lat},{lon} {run}: {err}', flush=True)
-        return None
+def everyday(pts, drun, lat, lon, now):
+    """The rest of what a day may bring, lower 48 only: gusts over the next two days, NBM's ice, rain turning to snow."""
+    gusts = [{'start': int(now) + k * 86400, 'chance': g} for k in (0, 1) for g in [members.gust_chance(pts[0], now + k * 86400)] if g]
+    return {'gusts': gusts, 'ice': ice_windows(*drun, lat, lon, now) if drun else [], 'to_snow': members.turns_to_snow(pts[0], now)}
+
+
+def ensemble_points(lat, lon, dom):
+    """members.point() of the runs on disk that still have something to say, newest first: the older ones know
+    the whole of a day that has already begun."""
+    for run in members.built(dom):
+        if time.time() - members.run_time(*run) > members.KEEP_H * 3600:
+            return
+        try:
+            pt = members.point(*run, lat, lon, dom)
+        except Exception as err:  # noqa: BLE001 - a forecast without its ranges is still a forecast
+            print(f'[MEMBERS] {lat},{lon} {run}: {err}', flush=True)
+            continue
+        if pt is None:                              # off the grid, in every run
+            return
+        yield pt
+
+
+def day_amounts(date, tz):
+    """Epochs between which a local date's rain and snow add up: the 6-hourly windows whose middle is that day,
+    as in daily_rows(). 06z-06z in the lower 48."""
+    noon = datetime.strptime(date, '%Y-%m-%d').replace(tzinfo=tz)
+    return [-(-(int(x.timestamp()) - 3 * 3600) // 21600) * 21600 for x in (noon, noon + timedelta(days=1))]
 
 
 def nearest_station(lat, lon):
@@ -1318,18 +1433,22 @@ def forecast(lat, lon, tz=DAILY_TZ):
     hourly = hrun and hourly_series(*hrun, lat, lon, src['rrfs'])
     if hourly and brun:
         hourly = blend_hourly(hourly, *brun, lat, lon, src['nbmh'])
-    pt = ensemble_point(lat, lon, dom) if hourly else None
-    if pt:
-        hourly = with_ranges(hourly, pt)
+    pts = list(ensemble_points(lat, lon, dom)) if hourly else []
+    if pts:
+        hourly = with_ranges(hourly, pts[0])
     daily = drun and daily_series(*drun, lat, lon, tz, src['nbm'])
     if daily:
         today = datetime.now(tz).strftime('%Y-%m-%d')
         daily = [d for d in daily if d['date'] >= today]
-        if pt:
-            daily = with_line(daily, hourly, pt, tz)
+        if pts:
+            daily = with_line(daily, hourly, pts, tz)
+        if dom == 'conus':
+            qrun = serving_run('nbmq', tile)[0]
+            daily = later_amounts(daily, rain_quantiles(*qrun, lat, lon) if qrun else {}, time.time(), tz)
     return {'lat': lat, 'lon': lon, 'now': now, 'hourly': hourly, 'building': building,
             'daily': daily or None, 'daily_run': ''.join(drun) if daily else None, 'daily_building': daily_building,
-            'odds': pt and members.odds(pt, time.time()), 'station': nearest_station(lat, lon)}
+            'odds': members.odds(pts[0], time.time()) if pts else None,
+            'everyday': everyday(pts, drun, lat, lon, time.time()) if pts and dom == 'conus' else None, 'station': nearest_station(lat, lon)}
 
 
 # ============ MRMS radar (observed reflectivity, 2-minute scans) ============
@@ -3447,7 +3566,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {'error': 'lat/lon outside the forecast area'})
         try:
             if what == 'odds':
-                pt = ensemble_point(lat, lon, dom)
+                pt = next(ensemble_points(lat, lon, dom), None)
                 got = pt and members.odds(pt, time.time())
                 return self.send_json(200, got) if got else self.send_json(503, {'error': 'The ensemble is not ready here'})
             date, cycle = q.get('date', [''])[0], q.get('cycle', [''])[0]

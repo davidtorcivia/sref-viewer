@@ -180,9 +180,9 @@ totals = [M.amount(pt, 'rain', start, start + h * 3600) for h in M.LEADS]
 assert np.allclose(totals, np.array([pt['best']['total']['q'][k] for k in (0, 2, 4)]).T, atol=0.006), 'the same totals as the chart'
 
 # ---- Gusts, and rain turning to snow
-g = M.gust_chance(pt, -80, start + 3 * 3600)
-assert 0 < g[50] < g[40] < 1 and M.gust_chance(pt, -110, start + 3 * 3600)[40] > g[40]
-assert M.gust_chance(pt, -80, start + 45 * 3600) is None, 'the run ends before the day does'
+g = M.gust_chance(pt, start + 3 * 3600)
+assert 0 < g[50] < g[40] < 1 and M.gust_chance({**pt, 'lon': -110}, start + 3 * 3600)[40] > g[40]
+assert M.gust_chance(pt, start + 45 * 3600) is None, 'the run ends before the day does'
 assert M.turns_to_snow(pt, start) is None and np.nanmax(M.snow_share(pt)[0]) <= 0.3, 'every run says rain'
 cold = {**pt, 'bits': pt['bits'].copy(), 'best': {**pt['best'], 'tmp': {'mid': np.linspace(40, 21, L)}}}
 cold['bits'][:, 5:] = 1                                                # snow from hour 18

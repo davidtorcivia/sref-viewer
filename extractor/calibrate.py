@@ -157,6 +157,42 @@ def smooth_quantiles(state, var, valid, lead, mean, s2, at=None, center=None, pc
     return c, q
 
 
+def west(lon):
+    """0 east of 102 W to 1 west of 106 W, where cold nights and gusts go further past the forecast."""
+    return float(np.clip((-102 - lon) / 4, 0, 1))
+
+
+def windows(day, lon):
+    """(sign, from, to, how far it may end early, offset, widening) of the low and the high of the UTC day at epoch
+    `day`. A thermometer's extremes go past the line, which is learned from analyses on the hour: by 2 F, and
+    further on western nights (METAR and GHCN, 800 airports, Oct-Dec 2026)."""
+    w = west(lon)
+    return ((-1, day, day + 15 * 3600, 3 * 3600 if lon > -104 else 0, 2 + w, 1.45 + 0.4 * w),
+            (1, day + 12 * 3600, day + 86400, 0, 2, 1.15))
+
+
+def bend(t, line, q, knots, lon):
+    """The temperature line and its ranges taken through each day's high and low, fading out 3 h either side.
+    t: epochs an hour or three apart; line; q: (4, n) its p10 p25 p75 p90, NaN past the ensemble; knots: the
+    ensemble's own hours. Where the line only passes a window's edge, still rising or falling, it stays."""
+    n, off, k = len(t), np.zeros(len(t)), np.ones(len(t))
+    ok, on = np.isfinite(line) & np.isfinite(q).all(0), np.isin(t, knots)
+    for day in range(int(t[0] // 86400) * 86400, int(t[-1]), 86400):
+        for s, a, b, early, o, wide in windows(day, lon):
+            j = np.flatnonzero((t >= a) & (t <= b) & ok)
+            if len(j) < 2 or t[j[-1]] < b - early:
+                continue
+            i = j[np.argmax(s * line[j])]
+            if not (0 < i < n - 1 and s * line[i - 1] <= s * line[i] >= s * line[i + 1]):
+                continue
+            aim = (s * line[j[on[j]]]).max(initial=-np.inf)
+            aim = (aim if np.isfinite(aim) else s * line[i]) + o
+            near = np.clip(1 - abs(t - t[i]) / 10800, 0, 1)
+            off += s * max(0, aim - s * line[i]) * near
+            k = np.maximum(k, 1 + (wide - 1) * near)
+    return line + off, line + off + k * (q - line)
+
+
 # ============ Precipitation and snow ============
 
 def looks(members):

@@ -708,7 +708,7 @@ def point(date, cycle, lat, lon, dom):
     v, got = pt['vals'], pt['members']
     ens = v[:, got]
     near = corners(st, store_index(store_path(date, cycle, dom))['grid'], COARSE * DOMS[dom]['step'], lat, lon) if dom == 'conus' else None
-    out = {'start': t0, 'members': got, 'vals': v, 'bits': pt['bits'], 'best': {}}
+    out = {'start': t0, 'lon': lon, 'members': got, 'vals': v, 'bits': pt['bits'], 'best': {}}
     for n in C.VARS:
         k = VALS.index(n)
         c, q = center(ens[k], v[k, NBM]), np.empty((len(C.PCTS), len(LEADS)))
@@ -740,15 +740,10 @@ def amount(pt, name, begin, end):
     return None if not q or None in q or not np.isfinite(m[LEADS.index(b)]) else [round(float(v), 2) for v in np.max(q, 0)]
 
 
-def west(lon):
-    """0 east of 102 W to 1 west of 106 W, where gusts and cold nights go further past the forecast."""
-    return float(np.clip((-102 - lon) / 4, 0, 1))
-
-
 GUSTS_MPH = (40, 50)                                # 58 mph had no skill on the second day
 
 
-def gust_chance(pt, lon, begin):
+def gust_chance(pt, begin):
     """{mph: chance of a gust that strong} in the 24 h from begin (epoch s); None where the run does not cover them.
     Learned from airports' peak winds, Oct-Dec 2026: 40 mph said 14% / happened 14%, 50 mph 12% / 10%."""
     t = pt['start'] + 3600 * np.array(LEADS)
@@ -757,7 +752,7 @@ def gust_chance(pt, lon, begin):
     if len(k) < 7 or not np.isfinite(g[[*pt['members'], NBM]]).all():
         return None
     x = (g[pt['members']].max(1).mean() + g[NBM].max()) / 2
-    return {mph: float(min(0.95, 1 / (1 + math.exp(-(3.2 + 1.5 * west(lon) + 1.03 * x - mph) / (0.103 * max(x, 5)))))) for mph in GUSTS_MPH}
+    return {mph: float(min(0.95, 1 / (1 + math.exp(-(3.2 + 1.5 * C.west(pt['lon']) + 1.03 * x - mph) / (0.103 * max(x, 5)))))) for mph in GUSTS_MPH}
 
 
 def snow_share(pt):
@@ -783,6 +778,17 @@ def turns_to_snow(pt, now):
     return None
 
 
+def bent(pt):
+    """The best temperature line and its ranges through each day's high and low, as the overview's hours have them.
+    Not in Hawaii, where nothing was tested."""
+    b = pt['best']['tmp']
+    if b['q'].shape[1] < 3 or not -130 < pt['lon'] < -60:
+        return b
+    t, side = pt['start'] + 3600 * np.array(LEADS), [0, 1, 3, 4]
+    mid, q = C.bend(t, b['mid'], b['q'][side], t, pt['lon'])
+    return {'mid': mid, 'q': np.array([q[0], q[1], mid, q[2], q[3]])}
+
+
 def plume(pt):
     """point() as JSON: {'start', 'leads', 'runs': {'M01': {'tmp': [...]}, 'RRFS', 'NBM'}, 'best':
     {'tmp' | 'wnd' | 'total' | 'step' | 'snow': {'mid', 'p10', 'p25', 'p75', 'p90'}}, 'ptype':
@@ -795,7 +801,7 @@ def plume(pt):
     typed = pt['bits'][[*pt['members'], RRFS]]
     return {'start': pt['start'], 'leads': LEADS, 'runs': runs,
             'best': {n: {'mid': r(b['mid']), **{f'p{round(p * 100)}': r(q) for p, q in zip(C.PCTS, b['q']) if p != 0.5}}
-                     for n, b in pt['best'].items()},
+                     for n, b in {**pt['best'], 'tmp': bent(pt)}.items()},
             'ptype': {n: r(((typed >> k) & 1).mean(0)) for k, n in enumerate(('snow', 'rain', 'zr', 'ip'))}}
 
 
