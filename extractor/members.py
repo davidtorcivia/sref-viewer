@@ -276,7 +276,7 @@ def store_index(path):
     hit = _index_cache.get(path)
     if not hit or hit[0] != m:
         hit = _index_cache[path] = (m, read_index(path))
-        for k in [k for k in _index_cache if not os.path.exists(k)]:
+        for k in [k for k in list(_index_cache) if not os.path.exists(k)]:
             _index_cache.pop(k, None)
     return hit[1]
 
@@ -929,4 +929,4 @@ if __name__ == '__main__':
     if sys.argv[1] == 'mix':
         mix(*sys.argv[2:])
     else:
-        train(*sys.argv[2:], os.path.join(DIR, 'train'))
+        train(*sys.argv[2:], os.path.join(DIR, 'train', sys.argv[2]))      # a folder a period: learn() takes all it finds

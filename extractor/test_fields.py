@@ -402,6 +402,22 @@ X.members.amount = real_amount
 fall = 60 - np.arange(85) / 2
 flat = C.bend(t0 + 3600.0 * np.arange(85), fall, np.array([fall - 4, fall - 2, fall + 2, fall + 4]), t0 + 3600 * L3, -74)
 assert np.allclose(flat[0], fall)
+# The hourly line and the 3-hourly one bend the same extremes: here only the hours between turn
+t1, wob = t0 + 3600.0 * np.arange(61), 60 - np.arange(61) / 2
+wob[13:15] = 40, 39
+sides = lambda x: np.array([x - 4, x - 2, x + 2, x + 4])
+assert np.allclose(C.bend(t1, wob, sides(wob), t1[::3], -74)[0], wob) and np.allclose(C.bend(t1[::3], wob[::3], sides(wob[::3]), t1[::3], -74)[0], wob[::3])
+# The ensemble ends at 12z on the 30th with the line still falling: the low goes on down with it to 15z, and a
+# high left from NBM that ends up under the low takes NBM's low back
+cold = {'start': t0, 'tmp': [round(x, 1) for x in fall], 'range': {'tmp': {k: [round(x + z, 1) if n <= 60 else None for n, x in enumerate(fall)] for k, z in (('p10', -4), ('p90', 4))}}}
+lo = X.day_extremes(cold, [pt], '2026-09-30', X.DAILY_TZ)
+assert list(lo) == ['lo'] and np.allclose(lo['lo'], (28.5, 24.5, 32.5)), lo
+X.members.amount = lambda *a: None
+one = lambda hi, lo_: X.with_line([{'date': '2026-09-30', 'hi': hi, 'lo': lo_, 'lo_range': [1, 2]}], cold, [pt], now=t0)[0]
+assert one(40, 20) == {'date': '2026-09-30', 'hi': 40, 'lo': 29, 'lo_range': [25, 33], 'freeze': one(40, 20)['freeze']}
+back = one(27, 20)
+assert (back['hi'], back['lo'], back['lo_range'], back['hi_range']) == (27, 20, [1, 2], None) and back['freeze'] > 85, back
+X.members.amount = real_amount
 # Days start where their 6-hourly windows do: 06z in the lower 48 all year, 12z in Hawaii
 z = lambda day, name: [X.time.strftime('%d%H', X.time.gmtime(x)) for x in X.day_amounts(day, X.place_zone(name))]
 for day in ('2026-07-10', '2026-12-10', '2026-11-01'):
@@ -432,6 +448,8 @@ later = {r['date']: r for r in X.later_amounts([{'date': f'2026-10-0{k}', 'qpf':
 assert later['2026-10-01']['qpf'] == round((1.6 * share + 2) / 2, 2) and later['2026-10-01']['qpf_range'][0] < later['2026-10-01']['qpf'] < later['2026-10-01']['qpf_range'][1]
 assert later['2026-10-03']['snow_range'] == [0, 6.0] and 'qpf_range' not in later['2026-10-03'], 'no range for a dry day'
 assert later['2026-10-02'] == {'date': '2026-10-02', 'qpf': None, 'snow': None} and later['2026-10-04']['qpf_range'] == [0, 1]
+for pop, has in ((4, False), (10, True)):
+    assert ('qpf_range' in X.later_amounts([{'date': '2026-10-01', 'qpf': 0.0, 'snow': 0, 'pop_day': pop, 'pop_night': None}], q, t0, X.DAILY_TZ)[0]) is has
 assert not {'qpf_range', 'snow_range'} & later['2026-10-09'].keys(), 'past day 7 nothing was tested'
 # Zone names: anything unusable falls back to New York
 assert str(X.place_zone('America/Denver')) == 'America/Denver'

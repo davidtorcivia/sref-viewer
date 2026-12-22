@@ -174,21 +174,21 @@ def windows(day, lon):
 def bend(t, line, q, knots, lon):
     """The temperature line and its ranges taken through each day's high and low, fading out 3 h either side.
     t: epochs an hour or three apart; line; q: (4, n) its p10 p25 p75 p90, NaN past the ensemble; knots: the
-    ensemble's own hours. Where the line only passes a window's edge, still rising or falling, it stays."""
-    n, off, k = len(t), np.zeros(len(t)), np.ones(len(t))
+    ensemble's own hours. Where they only pass a window's edge, still rising or falling, it stays: asked of those hours
+    alone, so the hourly page and the 3-hourly one bend the same extremes."""
+    n, off, k, g = len(t), np.zeros(len(t)), np.ones(len(t)), round(10800 / (t[1] - t[0]))
     ok, on = np.isfinite(line) & np.isfinite(q).all(0), np.isin(t, knots)
     for day in range(int(t[0] // 86400) * 86400, int(t[-1]), 86400):
         for s, a, b, early, o, wide in windows(day, lon):
             j = np.flatnonzero((t >= a) & (t <= b) & ok)
             if len(j) < 2 or t[j[-1]] < b - early:
                 continue
-            i = j[np.argmax(s * line[j])]
-            if not (0 < i < n - 1 and s * line[i - 1] <= s * line[i] >= s * line[i + 1]):
+            i, h = j[np.argmax(s * line[j])], j[on[j]]
+            m = h[np.argmax(s * line[h])] if len(h) else 0
+            if not (g <= m < n - g and s * line[m - g] <= s * line[m] >= s * line[m + g]):
                 continue
-            aim = (s * line[j[on[j]]]).max(initial=-np.inf)
-            aim = (aim if np.isfinite(aim) else s * line[i]) + o
             near = np.clip(1 - abs(t - t[i]) / 10800, 0, 1)
-            off += s * max(0, aim - s * line[i]) * near
+            off += s * max(0, s * line[m] + o - s * line[i]) * near
             k = np.maximum(k, 1 + (wide - 1) * near)
     return line + off, line + off + k * (q - line)
 

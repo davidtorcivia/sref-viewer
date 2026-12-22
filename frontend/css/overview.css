@@ -807,7 +807,7 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
     .sg-day-axis .sg-tick { display: none; }
     .sg-day-wet { padding-left: 0; text-align: right; }
     .sg-day-wet b { font-size: 20px; }
-    .sg-day-wet small { font-size: 12px; }
+    .sg-day-wet small { font-size: 12px; white-space: normal; }
     .sg-day-fill, .sg-day-pale { top: calc(50% - 7px); height: 14px; }
 
     .sg-cells { grid-template-columns: minmax(0, 1fr); }

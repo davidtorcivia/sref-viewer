@@ -322,16 +322,16 @@ const assert = require('node:assert/strict');
     assert.equal(u.span('-5°', '-3°'), '-5 to -3°');
     assert.equal(u.span('57°', '59°'), '57–59°');
     // Everyday odds: a freeze only where it thaws by day, nothing under 5%, NOAA's ice in joined windows
-    const T0 = 1797900000, day = (key, hi, freeze) => ({ key, hi, freeze });
+    const T0 = 1797900000, day = (key, hi, freeze, before) => ({ key, hi, freeze, before });
     const every = { gusts: [{ start: T0, chance: { 40: 0.02, 50: 0 } }, { start: T0 + 86400, chance: { 40: 0.6, 50: 0.1 } }],
         ice: [{ start: T0, end: T0 + 21600, pct: 8 }, { start: T0 + 21600, end: T0 + 43200, pct: 30 }, { start: T0 + 43200, end: T0 + 64800, pct: 22 }], to_snow: T0 + 7200 };
-    assert.deepEqual(f.likely([day('a', 45, 35), day('b', 38, 98), day('c', 30, 98)], every, T0 * 1000), [
+    assert.deepEqual(f.likely([day('a', 45, 35), day('b', 38, 98, 45), day('c', 30, 98, 38)], every, T0 * 1000), [
         { key: 'freeze', rows: [{ key: 'a', chance: 0.35 }, { key: 'b', chance: 0.98 }] },
         { key: 'gust', mph: 40, rows: [{ start: (T0 + 86400) * 1000, end: (T0 + 172800) * 1000, chance: 0.6 }] },
         { key: 'gust', mph: 50, rows: [{ start: (T0 + 86400) * 1000, end: (T0 + 172800) * 1000, chance: 0.1 }] },
         { key: 'ice', rows: [{ start: (T0 + 21600) * 1000, end: (T0 + 64800) * 1000, possible: true }] },
         { key: 'to_snow', rows: [{ at: (T0 + 7200) * 1000 }] }]);
-    assert.deepEqual(f.likely([day('a', 30, 98), day('b', 60, 2), day('c', 60, null)], null, T0 * 1000), []);
+    assert.deepEqual(f.likely([day('a', 30, 98, 33), day('b', 60, 2, 30), day('c', 60, null, 60)], null, T0 * 1000), []);
     assert.deepEqual(f.likely([], { ...every, gusts: [] }, (T0 + 90000) * 1000), [], 'over');
     console.log('Forecast checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

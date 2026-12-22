@@ -1154,7 +1154,9 @@ def later_amounts(daily, rain, now, tz):
         d, end = dict(d), day_amounts(d['date'], tz)[1]
         if 'qpf_range' not in d and d['qpf'] is not None and end in rain:
             low, p50, high = rain[end]
-            if high >= 0.1:
+            # the percentiles are up to 12 h older: not beside a chance under 10%, which has no such P90
+            pops = [d[k] for k in ('pop_day', 'pop_night') if d.get(k) is not None]
+            if high >= 0.1 and max(pops, default=100) >= 10:
                 mid = (p50 + d['qpf']) / 2          # the newest run's amount, the latest percentiles
                 d['qpf'], d['qpf_range'] = round(mid, 2), [round(min(low, mid), 2), round(max(high, mid), 2)]
         if 'snow_range' not in d and (d['snow'] or 0) >= 0.1 and end - now < 8 * 86400:
@@ -1262,6 +1264,9 @@ def day_extremes(hourly, pts, date, tz):
                 k = np.flatnonzero((t >= a) & (t <= b + 3 * 3600) & ok)
             i = k[np.argmax(s * line[k])]
             got, past = (line[i], ends[0][i], ends[1][i]), past and i == k[0]
+            if s < 0:                               # still falling where the ensemble ends: on with the line
+                more = max(0, line[i] - np.nanmin(line[(t >= a) & (t <= b)]))
+                got = tuple(x - more for x in got)
         if past:
             seen = next((p for p in pts if p['start'] <= a and p['start'] + members.LEADS[-1] * 3600 >= b), None)
             if not seen:
@@ -1284,14 +1289,16 @@ def with_line(daily, hourly, pts, tz=DAILY_TZ, now=None):
       qpf, snow, qpf_range, snow_range   the middle and the 8 in 10 of what the members add up to, in
     What the ensemble cannot tell stays NBM's."""
     now, out = now or time.time(), []
-    for d in daily:
-        d = dict(d)
+    for nbm in daily:
+        d = dict(nbm)
         for key, (v, p10, p90) in day_extremes(hourly, pts, d['date'], tz).items():
             d[key], d[key + '_range'] = nearest(v), [nearest(p10), nearest(p90)]
             if key == 'lo' and pts[0]['lon'] > -130 and now < calendar.timegm(time.strptime(d['date'], '%Y-%m-%d')) + 12 * 3600:
                 # 32.5: thermometers report whole degrees
                 z = (32.5 - v) / max((p90 - p10) / 2.563, 0.1)
                 d['freeze'] = round(100 * min(0.98, max(0.02, 0.5 * (1 + math.erf(z / 2 ** 0.5)))))
+        if None not in (d['hi'], d['lo']) and d['lo'] > d['hi']:      # one from each: NBM's pair is at least in order
+            d.update({k: nbm.get(k) for k in ('hi', 'lo', 'hi_range', 'lo_range')})
         a, b = day_amounts(d['date'], tz)
         run = next((p for p in pts if p['start'] <= a and p['start'] + members.LEADS[-1] * 3600 >= b), None)
         for key, name, n in (('qpf', 'rain', 2), ('snow', 'snow', 1)):
@@ -1443,12 +1450,22 @@ def forecast(lat, lon, tz=DAILY_TZ):
         if pts:
             daily = with_line(daily, hourly, pts, tz)
         if dom == 'conus':
-            qrun = serving_run('nbmq', tile)[0]
-            daily = later_amounts(daily, rain_quantiles(*qrun, lat, lon) if qrun else {}, time.time(), tz)
+            rain = {}
+            try:
+                qrun = serving_run('nbmq', tile)[0]
+                rain = rain_quantiles(*qrun, lat, lon) if qrun else {}
+            except Exception as err:  # noqa: BLE001 - nor one without these
+                print(f'[FORECAST] rain ranges {lat},{lon}: {err}', flush=True)
+            daily = later_amounts(daily, rain, time.time(), tz)
+    more = everyday(pts, drun, lat, lon, time.time()) if pts and dom == 'conus' else None
+    if more and daily:                              # the high before the first row's night: does a freeze follow a thaw?
+        before = datetime.strptime(daily[0]['date'], '%Y-%m-%d') - timedelta(days=1)
+        hi = day_extremes(hourly, pts, before.strftime('%Y-%m-%d'), tz).get('hi')
+        more['hi_before'] = hi and nearest(hi[0])
     return {'lat': lat, 'lon': lon, 'now': now, 'hourly': hourly, 'building': building,
             'daily': daily or None, 'daily_run': ''.join(drun) if daily else None, 'daily_building': daily_building,
             'odds': members.odds(pts[0], time.time()) if pts else None,
-            'everyday': everyday(pts, drun, lat, lon, time.time()) if pts and dom == 'conus' else None, 'station': nearest_station(lat, lon)}
+            'everyday': more, 'station': nearest_station(lat, lon)}
 
 
 # ============ MRMS radar (observed reflectivity, 2-minute scans) ============

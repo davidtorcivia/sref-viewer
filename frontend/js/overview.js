@@ -161,7 +161,7 @@ function shape(d, place) {
     const temp = obs.tmp ?? cur?.tmp;
     const dpt = obs.dpt ?? cur?.dpt;
     const wind = obs.wind?.mph ?? cur?.wind ?? 0;
-    const days = daysWithObserved(d.daily, temp, d.tz);
+    const days = daysWithObserved(d.daily, temp, d.tz, d.everyday?.hi_before);
     return {
         raw: d, rows, upcoming, night, sun, obs: d.now, nowRow, days,
         ranges: { tmp: rangeSeries(d.hourly, 'tmp'), wind: rangeSeries(d.hourly, 'wind') },
@@ -172,12 +172,12 @@ function shape(d, place) {
 }
 
 // NBM days, today's range widened by what has actually been observed
-function daysWithObserved(daily, temp, tz) {
+function daysWithObserved(daily, temp, tz, before) {
     // keyed by the NBM date itself, which is the place's calendar date
     // t: noon of that date in the place (UTC noon of a date is on that date in every US zone)
     const days = daily?.length ? nbmDays(daily).map((x, i) => {
         const [y, m, d] = daily[i].date.split('-').map(Number);
-        return { ...x, key: daily[i].date, t: Z.noon(Date.UTC(y, m - 1, d, 12), tz) };
+        return { ...x, key: daily[i].date, before: i ? daily[i - 1].hi : before, t: Z.noon(Date.UTC(y, m - 1, d, 12), tz) };
     }).filter(x => x.key >= zDay(Date.now(), tz)) : [];   // one saved before midnight still has yesterday
     const today = days.find(x => x.key === zDay(Date.now(), tz));
     if (today && temp != null) {
@@ -188,6 +188,9 @@ function daysWithObserved(daily, temp, tz) {
         today.hiRange = bound(today.hiRange, Math.max);
         today.loRange = bound(today.loRange, Math.min);
     }
+    // a night's window opens at 00z, the evening before in the US
+    const tonight = days.find(x => x.key === new Date().toISOString().slice(0, 10));
+    if (tonight?.freeze != null && temp != null && Math.round(temp) <= 32) tonight.freeze = 100;
     return days;
 }
 
@@ -547,7 +550,8 @@ async function renderPlace(place, quiet = false) {
     cells.head.after(spiralBox);
     if (land) top.append(land);
     const hours = hoursSection(place, f);
-    const oddsSec = oddsSection(f), also = likelySection(f);
+    const oddsSec = oddsSection(f);
+    let also = likelySection(f);
     const daysSec = daysSection(f);
     const more = el('div', 'sg-more');
     const radar = radarPanel(place);
@@ -583,9 +587,13 @@ async function renderPlace(place, quiet = false) {
                 try {
                     const d = await (await fetch(`/api/forecast?lat=${place.lat.toFixed(4)}&lon=${place.lon.toFixed(4)}`)).json();
                     if (d.daily?.length && !d.daily_building) {
-                        Object.assign(f.raw, { daily: d.daily, daily_run: d.daily_run, daily_building: false });
-                        f.days = daysWithObserved(d.daily, f.temp, f.raw.tz);
+                        Object.assign(f.raw, { daily: d.daily, daily_run: d.daily_run, daily_building: false, everyday: d.everyday });
+                        f.days = daysWithObserved(d.daily, f.temp, f.raw.tz, d.everyday?.hi_before);
                         if (seq !== renderSeq) return;
+                        const was = also;
+                        also = likelySection(f);
+                        if (was) was.replaceWith(...[also].filter(Boolean));
+                        else if (also) (hours || daysSec || cells.sec).before(also);
                         const d2 = daysSection(f);
                         if (d2) (daysSec ? daysSec.replaceWith(d2) : cells.sec.before(d2));
                         return;
@@ -793,9 +801,9 @@ function minuteBars(box, nc, now = Date.now()) {
 // The radar's next hour (nc) words the near part when it has rain.
 function story(f, nc = null) {
     const now = Date.now();
-    // dry on the radar: the model's hours count from where the radar ends
+    // dry on the radar: the model counts from the first hour the radar does not mostly cover
     const radarEnd = nc && !nc.rain ? (nc.time + (nc.dbz.length - 1) * 60) * 1000 : 0;
-    const soon = nextHour(nc, now, v => rain(v, true)) || nowcast(f.rows.map(r => (r.t < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText);
+    const soon = nextHour(nc, now, v => rain(v, true)) || nowcast(f.rows.map(r => (r.t + HOUR / 2 < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText);
     const wetSoon = !!soon && !soon.startsWith('Dry');
     // the weekday within six days, else the date
     const name = d => (Math.round((d.t - zNoon(now)) / 86400000) <= 6 ? zDate(d.t, { weekday: 'long' }) : zDate(d.t, { month: 'short', day: 'numeric' }));
@@ -1530,8 +1538,8 @@ function likelySection(f) {
     };
     // good to a part of the day either side
     const about = ms => {
-        const [a, b] = [ms - 3 * HOUR, ms + 3 * HOUR].map(zPart), [d1, p1] = a.split(' '), [d2, p2] = b.split(' ');
-        return a === b ? a : `${d1} ${p1} or ${d1 === d2 ? p2 : b}`;
+        const [a, b] = [Math.max(Date.now(), ms - 3 * HOUR), ms + 3 * HOUR].map(zPart), [d1] = a.split(' '), [d2, p2] = b.split(' ');
+        return a === b ? a : `${a} to ${d1 === d2 ? p2 : b}`;
     };
     const show = {
         freeze: () => ['Freeze', r => [percent(r.chance), night(r.key)]],
@@ -1667,7 +1675,8 @@ function dayMore(d, f) {
     const today = d.key === zDay(Date.now());
     const hrs = f.rows.filter(r => zDay(r.t) === d.key && (!today || r.t + HOUR > Date.now()));
     const snow = d.snowy;
-    const wetRange = amountRange(d, true), wetSay = wetRange.startsWith('up to') ? cap(wetRange) : rain((snow ? d.snow : d.qpf) ?? 0, snow);
+    let wetRange = amountRange(d, true);
+    const wetSay = wetRange.startsWith('up to') ? cap(wetRange) : rain((snow ? d.snow : d.qpf) ?? 0, snow);
     // hour by hour only where the hourly forecast reaches the day's end and (but today) starts at its start;
     // otherwise the day's overview
     if (hrs.length && (today || zDay(hrs[0].t - HOUR) !== d.key) && zDay(hrs[hrs.length - 1].t + HOUR) !== d.key) {
@@ -1716,8 +1725,9 @@ function dayMore(d, f) {
         if (d.wind != null) stat('Wind', windText(null, d.wind));
         if (gusty(d.wind, d.gust)) stat('Gusts', windStr(d.gust));
         if (d.pop != null) stat(`Chance of ${snow ? 'snow' : 'rain'}`, popText(d.pop), d.pop);
-        if (d.qpf >= 0.01 || snow) stat(snow ? 'Snow' : 'Rain', wetSay);
+        if (d.qpf >= 0.01 || snow || wetRange) stat(snow ? 'Snow' : 'Rain', wetSay);
         else if ((d.pop ?? 0) < 20) stat('Rain', 'Dry');
+        if (wetRange.startsWith('up to')) wetRange = '';   // said in full
         inner.append(stats);
     }
     if (d.hiRange || d.loRange || wetRange || (!snow && d.snow >= 0.1)) {
@@ -2068,7 +2078,7 @@ function renderDetail(body, key, place, f) {
             ? seriesChart(hrs, [], { fmt: v => rain(v), bars: { get: r => r.qpf, snow: r => r.snowy, text: r => precipText(r.qpf, r.snow, r.snowy) }, zero: true })
             : el('p', 'series-readout', 'Dry for the next 48 hours.'),
         rowsList(f.days.slice(0, 11).map(d => {
-            const amt = d.snowy ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : 'dry';
+            const amt = d.snowy ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : amountRange(d) || 'dry';
             return [weekday(d.t), d.pop != null ? `${popText(d.pop)} · ${amt}` : cap(amt)];
         }))],
     }[key];

@@ -254,11 +254,12 @@ export function dayPart(ms, weekday, hour) {
 
 /**
  * Freezes, strong gusts, ice and rain turning to snow, those worth a mention: [{key, mph?, rows}]. days: nbmDays()
- * with their keys, every: the forecast's `everyday`. A freeze counts where the days around it thaw.
+ * with their keys and `before`, the high of the day before; every: the forecast's `everyday`. A freeze counts
+ * where the days around it thaw.
  */
 export function likely(days, every, now) {
     const out = [];
-    const nights = days.map((d, i) => ({ key: d.key, chance: d.freeze / 100, warm: Math.max(d.hi ?? -99, days[i - 1]?.hi ?? -99) }))
+    const nights = days.map(d => ({ key: d.key, chance: d.freeze / 100, warm: Math.max(d.hi ?? -99, d.before ?? -99) }))
         .filter(n => n.chance >= 0.05 && n.warm >= 40).slice(0, 2);
     if (nights.length) out.push({ key: 'freeze', rows: nights.map(({ key, chance }) => ({ key, chance })) });
     for (const mph of [40, 50]) {

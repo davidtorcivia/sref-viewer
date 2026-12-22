@@ -1,6 +1,6 @@
 # WX-Plumes
 
-Self-hosted weather for any US address, from NOAA's public model data: an overview page, ensemble
+Self-hosted weather for any address in the lower 48 and Hawaii, from NOAA's public model data: an overview page, ensemble
 plumes, and a live radar map with a nowcast. It answers in odds that hold up ("93% chance of at least
 3" of snow by Wednesday night"), because every range is learned from how past forecasts turned out.
 
@@ -45,7 +45,7 @@ Daily rows and the other odds, against airport stations in the lower 48, October
 
 | | |
 |---|---|
-| Lows, highs to 60 h | the range held 80-83%, 82-86% |
+| Lows, highs to 60 h | the range held 79-83%, 77-84% by region and season (lowest: highs in the West in December) |
 | Freeze | what happened was within about 2 points of the odds |
 | Gusts over 40 and 50 mph, two days | from the members' and NBM's strongest gust; the same odds fit both |
 | Rain to snow, next 24 h | the part of the day was right 2 times in 3 |
@@ -66,7 +66,7 @@ Know the limits:
   odds of rain turning to snow were not tested in midwinter or spring.
 - Hawaii uses the mainland's spreads with no local correction, untested there, and has none of the odds in the
   second table.
-- Plumes and odds need the REFS grid: not Alaska or Puerto Rico.
+- No Alaska or Puerto Rico: the forecast models used here do not cover them.
 
 `curl extractor:3002/track` inside the network shows how often the ranges are holding now.
 
