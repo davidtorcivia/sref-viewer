@@ -37,7 +37,7 @@ global.Chart = class extends Chart {
     for (const mode of ['spaghetti', 'bands', 'both']) {
         window.innerWidth = mode === 'bands' ? 390 : 1200;
         window.matchMedia = () => ({ matches: mode === 'bands' });
-        const readout = { innerHTML: '', classList: { toggle() {} } };
+        const readout = { innerHTML: '', classList: { toggle() {} }, addEventListener(type, fn) { this[type] = fn; } };
         const canvas = { width: 600, height: 300, getContext: () => ctx };
         const ctx = new Proxy({ canvas, length: undefined, measureText: text => ({ width: String(text).length * 6 }) }, {
             get: (target, key) => key in target ? target[key] : () => {},
@@ -69,9 +69,10 @@ global.Chart = class extends Chart {
         readout.onmousedown({ preventDefault() { kept = true; } });
         assert.ok(kept, `${mode}: a press on the readout`);
         canvas.onblur({ relatedTarget: { closest: () => readout } });
-        readout.onfocusout({ relatedTarget: canvas });
+        const leaveLink = to => { document.activeElement = { closest: () => to }; readout.focusout(); return new Promise(r => setTimeout(r)); };
+        await leaveLink(canvas);
         assert.equal(when(), hour, `${mode}: between the chart and its link`);
-        readout.onfocusout({ relatedTarget: {} });
+        await leaveLink(null);
         assert.equal(when(), 'Now', `${mode}: past the link`);
         canvas.onkeydown({ key: 'ArrowRight', preventDefault() {} });
         canvas.onblur({ relatedTarget: null });

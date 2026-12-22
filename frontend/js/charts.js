@@ -376,8 +376,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
     if (readout) {
         // a press leaves the focus on the canvas: its blur would rebuild the link under the pointer, losing the click
         readout.onmousedown = e => e.preventDefault();
-        // (no relatedTarget: the window lost the focus, or a redraw replaced the link)
-        readout.onfocusout = e => { if (e.relatedTarget && e.relatedTarget !== canvas) scrubAll(null); };
+        readout.addEventListener('focusout', leaveReadout);   // (no onfocusout in browsers; the same function is added once)
     }
     if (card) card.onmouseleave = () => scrubAll(null);
 
@@ -516,6 +515,9 @@ function scrubAll(x) {
         chart.draw();
     }
 }
+
+/** Focus left a map link: back to now, unless it went to a chart (read once settled: the link keeps it when only the window lost it) */
+const leaveReadout = () => setTimeout(() => { if (!document.activeElement?.closest('.chart-readout, canvas')) scrubAll(null); });
 
 /** Each previous run named where its line ends */
 const runLabelPlugin = {

@@ -2402,11 +2402,12 @@ function route(keepScroll = false, restoreY = null, quiet = false) {
     // A shared link's ?at= names the place; a #p= that disagrees with it is someone else's list
     const at = atOf(location.search);
     // (the links of the GPS place and of alerts are rounded to 2 decimals, the others' to 3)
-    const near = p => { const tol = at?.dp <= 2 ? 0.006 : 0.002; return at && Math.abs(p.lat - at.lat) <= tol && Math.abs(p.lon - at.lon) <= tol; };
-    // (nav.js drops trailing zeros, so a 3-decimal address can look rounded: an exact match goes first)
-    const exact = p => Math.abs(p.lat - at.lat) < 0.00051 && Math.abs(p.lon - at.lon) < 0.00051;
+    const within = (p, tol) => at && Math.abs(p.lat - at.lat) <= tol && Math.abs(p.lon - at.lon) <= tol;
+    const near = p => within(p, at?.dp <= 2 ? 0.006 : 0.002);
     let place = m && ps.find(p => p.id === decodeURIComponent(m[1]));
-    if (at && !(place && near(place))) place = ps.find(exact) || ps.find(near) || sharedPlace(at);
+    // (nav.js drops trailing zeros, so a 3-decimal address can look rounded: an exact match goes first.
+    // The GPS place drifts up to 0.01° under links already made to it: locate())
+    if (at && !(place && near(place))) place = ps.find(p => within(p, 0.00051)) || ps.find(near) || ps.find(p => p.here && at.dp <= 2 && within(p, 0.0151)) || sharedPlace(at);
     place ||= ps[0];
     if (m && place && place.id !== decodeURIComponent(m[1])) history.replaceState(null, '', location.pathname + location.search);
     // the address bar names the shown place, so any page is a link to it
