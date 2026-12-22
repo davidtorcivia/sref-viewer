@@ -30,14 +30,16 @@ const assert = require('node:assert/strict');
     assert.match(f.nowcast(now, start + 30 * 60000), /^Snow ending around 2 AM$/);
     assert.equal(f.nowcast(later, start, () => '03:00'), 'Rain starting around 03:00', 'the clock comes from the caller');
 
-    // Totals of two runs, each from its own start: compared from the newer one's, at the last hour both have
-    const run = (from, ...ys) => ys.map((y, i) => ({ x: from + i * 3, y }));
-    assert.equal(f.interp(run(0, 0, 3), 1), 1);
-    assert.equal(f.interp(run(0, 0, 3), 4), null);
-    assert.deepEqual(f.rebase(run(0, 1, 2, 3, 4), run(6, 0.5, 1)), run(6, 0.5, 1.5));
-    assert.equal(f.rebase(run(0, 1, 2), run(6, 0)), null, 'it ends before the newer one starts');
-    assert.deepEqual(f.totalChange(run(6, 0.5, 1, 9), run(0, 1, 2, 3, 4), 0), { diff: -0.5, x: 9 });
-    assert.equal(f.totalChange(run(6, 0.5, 1, 9), run(0, 1, 2, 3, 4), 10), null, 'nothing ahead to compare');
+    // Totals of two runs, each from its own cycle with the first point 3 hours in: compared from the newer
+    // one's cycle, at the last hour both have
+    const run = (cycle, ...ys) => ys.map((y, i) => ({ x: (cycle + 3 + i * 3) * H, y }));
+    assert.equal(f.interp(run(0, 0, 3), 4 * H), 1);
+    assert.equal(f.interp(run(0, 0, 3), 7 * H), null);
+    assert.deepEqual(f.rebase(run(0, 1, 2, 3, 4), run(6, 0.5, 1)), run(6, 1, 2));
+    assert.equal(f.rebase(run(0, 1), run(6, 0)), null, 'it ends before the newer one starts');
+    assert.deepEqual(f.totalChange(run(6, 0.5, 1, 9), run(0, 1, 2, 3, 4), 0), { diff: -1, x: 12 * H });
+    assert.deepEqual(f.totalChange(run(6, 2, 2.5), run(0, 0, 0, 1, 2), 0), { diff: 0.5, x: 12 * H }, 'the first 3 hours count');
+    assert.equal(f.totalChange(run(6, 0.5, 1, 9), run(0, 1, 2, 3, 4), 13 * H), null, 'nothing ahead to compare');
     assert.equal(f.totalChange(run(6, 0), undefined, 0), null);
 
     // What changed since the last look, 3 hours ago or more
@@ -72,6 +74,14 @@ const assert = require('node:assert/strict');
     const mixed = f.nbmDays([{ date: '2026-12-18', hi: 49, lo: 43, pop_day: 90, qpf: 0.8, snow: 0.2, ptype: 'rain', wind: 5, gust: 9, cloud: 90, hi_range: [46, 52] },
         { date: '2026-12-19', hi: 33, lo: 25, pop_day: 90, qpf: 0.4, snow: 4, ptype: 'snow', wind: 5, gust: 9, cloud: 90 }]);
     assert.deepEqual(mixed.map(d => [d.snowy, d.cond.key, d.hiRange]), [[false, 'rain', [46, 52]], [true, 'snow', null]]);
+
+    // An amount the forecast does not give yet is not a dry day: no change to or from it
+    const last = o => f.nbmDays([{ date: '2027-01-01', hi: 47, lo: 39, pop_day: 8, cloud: 49, ptype: null, ...o }]);
+    assert.deepEqual([last({ qpf: null, snow: null })[0].qpf, last({})[0].snow, last({ qpf: 0 })[0].qpf], [null, null, 0]);
+    const amounts = [last({ qpf: null, snow: null }), last({ qpf: 0.6, snow: 3 })], change = (a, b) => f.whatChanged(f.rememberDays([], a, 0), b, '2026-12-22', 7 * H);
+    assert.equal(change(...amounts), null);
+    assert.equal(change(...amounts.reverse()), null);
+    assert.equal(change(last({ qpf: 0 }), last({ qpf: 0.6 })).what, 'rain');
 
     // The next hour from the radar
     const T = 1790000000, nc = (rain, snow) => ({ time: T, rain, ...(snow ? { snow } : {}) });

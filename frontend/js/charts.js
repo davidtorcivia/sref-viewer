@@ -370,15 +370,16 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
         e.preventDefault();
         scrubAll(clampTo((chart.$scrubX ?? restX(chart)) + by * 2 * STEP, dataRange(chart)));
     };
-    canvas.onblur = () => scrubAll(null);
-
-    // A mouse that went from the chart into the readout (for its map link)
-    // resets it on leaving, unless it heads back to the chart
-    const readout = document.getElementById(`readout-${param}`);
-    if (readout) readout.onmouseleave = (e) => {
-        if (e.relatedTarget === canvas || chart.$scrubX == null) return;
-        scrubAll(null);
-    };
+    // The readout keeps the hour while the mouse or the keyboard is on its way to its map link
+    canvas.onblur = e => { if (!e.relatedTarget?.closest?.('.chart-readout')) scrubAll(null); };
+    const readout = document.getElementById(`readout-${param}`), card = document.getElementById(`card-${param}`);
+    if (readout) {
+        // a press leaves the focus on the canvas: its blur would rebuild the link under the pointer, losing the click
+        readout.onmousedown = e => e.preventDefault();
+        // (no relatedTarget: the window lost the focus, or a redraw replaced the link)
+        readout.onfocusout = e => { if (e.relatedTarget && e.relatedTarget !== canvas) scrubAll(null); };
+    }
+    if (card) card.onmouseleave = () => scrubAll(null);
 
     // Lifting the finger returns the readout to "now" after a short hold
     canvas.ontouchstart = () => clearTimeout(chart.$hold);
@@ -499,9 +500,11 @@ function renderReadout(chart) {
 
     el.classList.toggle('live', live);
     const layer = MAP_LAYER[chart.$param] || 'radar';
-    el.innerHTML = `<div class="ro-time"><span class="ro-when">${when}</span><span class="ro-at">${fmtReadoutTime(x)}</span></div>
+    const html = `<div class="ro-time"><span class="ro-when">${when}</span><span class="ro-at">${fmtReadoutTime(x)}</span></div>
         <div class="ro-items">${items.join('')}</div>
         <a class="ro-map" href="/radar?layer=${layer}&t=${Math.round(x / 1000)}${zone ? `&tz=${encodeURIComponent(zone)}` : ''}${mapAt}" title="Open the map at this time">Map<span class="caret" data-dir="right"></span></a>`;
+    // drawn on every frame of an animation: the same link stays, or a click on it would be lost
+    if (html !== chart.$readout) el.innerHTML = chart.$readout = html;
 }
 
 /** Every chart follows the one being scrubbed: the same hour on all of them; null is back to now */
@@ -550,8 +553,8 @@ const crosshairPlugin = {
         const e = args.event;
         let x = chart.$scrubX;
         // Chart.js reports touchstart/touchmove as mousedown/mousemove
-        // Leaving for the readout (to click its map link) keeps the scrubbed time
-        if (e.type === 'mouseout') x = e.native?.relatedTarget?.closest?.('.chart-readout') ? x : null;
+        // Leaving for the readout (to click its map link), over the gap between, keeps the scrubbed time
+        if (e.type === 'mouseout') x = e.native?.relatedTarget?.closest?.('.chart-card') ? x : null;
         else if (e.type === 'mousemove' || e.type === 'mousedown') {
             x = clampTo(snap(chart.scales.x.getValueForPixel(e.x)), dataRange(chart));
         } else return;

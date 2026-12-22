@@ -22,7 +22,7 @@ import { store, getLatestRunWithDate, previousCycle } from './config.js?v=__V__'
 import { applySiteSettings } from './site.js?v=__V__';
 import {
     hourlyRows, condition, nowcast, sunAltitude, sunPosition, sunTimes, moonPhase, moonPath, humidity, feelsLike,
-    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, settled, interp, rebase, totalChange, rememberDays, whatChanged,
+    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, settled, interp, rebase, rememberDays, whatChanged,
 } from './forecast.js?v=__V__';
 import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldColor } from './signal.js?v=__V__';
 import * as U from './units.js?v=__V__';
@@ -178,7 +178,7 @@ function daysWithObserved(daily, temp, tz) {
     const days = daily?.length ? nbmDays(daily).map((x, i) => {
         const [y, m, d] = daily[i].date.split('-').map(Number);
         return { ...x, key: daily[i].date, t: Z.noon(Date.UTC(y, m - 1, d, 12), tz) };
-    }) : [];
+    }).filter(x => x.key >= zDay(Date.now(), tz)) : [];   // one saved before midnight still has yesterday
     const today = days.find(x => x.key === zDay(Date.now(), tz));
     if (today && temp != null) {
         today.hi = Math.max(today.hi ?? temp, temp);
@@ -203,7 +203,7 @@ function forecastFor(place) {
         let instant = null;
         // the same spot: GPS drifts a little between opens (locate() moves "here" past 0.01°)
         if (saved && Date.now() - saved.at < SAVED_MAX_AGE && Math.abs(saved.lat - place.lat) <= 0.01 && Math.abs(saved.lon - place.lon) <= 0.01) {
-            try { instant = Promise.resolve(shape(saved.d, place)); } catch { /* an older format: wait for the fresh one */ }
+            try { instant = Promise.resolve({ ...shape(saved.d, place), saved: true }); } catch { /* an older format: wait for the fresh one */ }
         }
         if (instant) {
             forecasts.set(place.id, instant);
@@ -793,7 +793,9 @@ function minuteBars(box, nc, now = Date.now()) {
 // The radar's next hour (nc) words the near part when it has rain.
 function story(f, nc = null) {
     const now = Date.now();
-    const soon = nextHour(nc, now, v => rain(v, true)) || nowcast(f.rows, now, hourText);
+    // dry on the radar: the model's hours count from where the radar ends
+    const radarEnd = nc && !nc.rain ? (nc.time + (nc.dbz.length - 1) * 60) * 1000 : 0;
+    const soon = nextHour(nc, now, v => rain(v, true)) || nowcast(f.rows.map(r => (r.t < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText);
     const wetSoon = !!soon && !soon.startsWith('Dry');
     // the weekday within six days, else the date
     const name = d => (Math.round((d.t - zNoon(now)) / 86400000) <= 6 ? zDate(d.t, { weekday: 'long' }) : zDate(d.t, { month: 'short', day: 'numeric' }));
@@ -822,7 +824,8 @@ function changeText(place, f) {
     // (a GPS place that moved has another place's forecasts behind it)
     const same = seen.filter(s => Math.abs(s.lat - place.lat) <= 0.05 && Math.abs(s.lon - place.lon) <= 0.05);
     const c = whatChanged(same, f.days, zDay(now), now);
-    store.set(SEEN_KEY + place.id, JSON.stringify(rememberDays(same, f.days, now).map(s => ({ lat: place.lat, lon: place.lon, ...s }))));
+    // (the saved copy is only on screen until the fresh one is in)
+    if (!f.saved) store.set(SEEN_KEY + place.id, JSON.stringify(rememberDays(same, f.days, now).map(s => ({ lat: place.lat, lon: place.lon, ...s }))));
     if (!c) return '';
     const day = f.days.find(d => d.key === c.key), snow = c.what === 'snow';
     const say = v => (c.what === 'hi' || c.what === 'lo' ? deg(v) : rain(v, snow));
@@ -1731,7 +1734,7 @@ function plumePanel(place, f) {
         chart.replaceChildren();
         trend.textContent = '';
         if (!d) { readout.textContent = 'Ensemble not available right now'; legend.replaceChildren(); return; }
-        // A total counts from each run's own start: older runs rebased to this run's first point, to compare
+        // A total counts from each run's own start: older runs counted from this run's, to compare
         const prevs = prev.map((p, k) => { const mean = p && (PLUMES[i].total ? rebase(p.Mean, d.Mean) : p.Mean); return mean && { label: `${cycles[k + 1].run}Z`, mean }; }).filter(Boolean);
         drawPlume(chart, readout, d, PLUMES[i], prevs);
         legend.replaceChildren(...[['mean', `${latest.run}Z best estimate`], ['mem', 'Members'], ['det', 'RRFS'], ...prevs.map((p, k) => [`prev prev${k}`, p.label])]
@@ -1741,9 +1744,8 @@ function plumePanel(place, f) {
             const spec = PLUMES[i];
             const ts = d.Mean.map(m => m.x).filter(t => t >= Date.now() && interp(prevs[0].mean, t) != null);
             if (ts.length) {
-                const diff = spec.total
-                    ? totalChange(d.Mean, prevs[0].mean, Date.now()).diff
-                    : ts.reduce((a, t) => a + interp(d.Mean, t) - interp(prevs[0].mean, t), 0) / ts.length;
+                const by = t => interp(d.Mean, t) - interp(prevs[0].mean, t);
+                const diff = spec.total ? by(ts.at(-1)) : ts.reduce((a, t) => a + by(t), 0) / ts.length;
                 trend.textContent = Math.abs(diff) < spec.flat ? `Little change from the ${prevs[0].label} run`
                     : `${spec.trend[diff > 0 ? 0 : 1]} than the ${prevs[0].label} run by ${spec.delta(diff)}`;
             }
@@ -1919,7 +1921,8 @@ function placeFooter(place, f) {
     foot.append(el('span', null, src.join(' · ')));
     const links = el('span', 'sg-foot-links');
     const a = el('a', null, 'Radar map');
-    a.href = `/radar?layer=radar#8.5/${place.lat.toFixed(4)}/${place.lon.toFixed(4)}`;
+    const dp = place.here ? 2 : 4;   // the map's address is made to be shared, as in plumePanel
+    a.href = `/radar?layer=radar#8.5/${place.lat.toFixed(dp)}/${place.lon.toFixed(dp)}`;
     links.append(a);
     foot.append(links);
     return foot;
@@ -2108,6 +2111,8 @@ function locate(prompted) {
         here = { lat, lon, name };
         store.set(HERE_KEY, JSON.stringify(here));
         store.set(GPS_KEY, '1');
+        // the address moves with it: route() would read the old one as someone else's place
+        if (shownId === 'here') history.replaceState(history.state, '', `${location.pathname}?at=${lat.toFixed(2)},${lon.toFixed(2)}${location.hash}`);
         if (moved) { forecasts.delete('here'); histories.delete('here'); airs.delete('here'); }
         if (prompted && dialog.open) dialog.close();
         if (prompted) navigate('#p=here');
@@ -2398,8 +2403,10 @@ function route(keepScroll = false, restoreY = null, quiet = false) {
     const at = atOf(location.search);
     // (the links of the GPS place and of alerts are rounded to 2 decimals, the others' to 3)
     const near = p => { const tol = at?.dp <= 2 ? 0.006 : 0.002; return at && Math.abs(p.lat - at.lat) <= tol && Math.abs(p.lon - at.lon) <= tol; };
+    // (nav.js drops trailing zeros, so a 3-decimal address can look rounded: an exact match goes first)
+    const exact = p => Math.abs(p.lat - at.lat) < 0.00051 && Math.abs(p.lon - at.lon) < 0.00051;
     let place = m && ps.find(p => p.id === decodeURIComponent(m[1]));
-    if (at && !(place && near(place))) place = ps.find(near) || sharedPlace(at);
+    if (at && !(place && near(place))) place = ps.find(exact) || ps.find(near) || sharedPlace(at);
     place ||= ps[0];
     if (m && place && place.id !== decodeURIComponent(m[1])) history.replaceState(null, '', location.pathname + location.search);
     // the address bar names the shown place, so any page is a link to it

@@ -60,6 +60,22 @@ global.Chart = class extends Chart {
         assert.match(readout.innerHTML, mode === 'spaghetti' ? /Members<\/span>\s*<span class="ro-value">44°–58°/ : /Range<\/span>\s*<span class="ro-value">40°–60°/, `${mode}: range matches the data`);
         const kinds = new Set(chart.data.datasets.map(d => d._core));
         assert.deepEqual([...kinds].sort(), mode === 'bands' ? ['Mean'] : ['MEM', 'Mean', 'RRFS'].sort(), `${mode}: the buttons' lines`);
+        // On its way to the map link the hour stays; a press there does not take the focus off the chart
+        let kept = false;
+        const when = () => /ro-when">([^<]*)/.exec(readout.innerHTML)[1];
+        canvas.onkeydown({ key: 'ArrowRight', preventDefault() {} });
+        const hour = when();
+        assert.match(hour, /^\+/, `${mode}: an arrow key steps the hour`);
+        readout.onmousedown({ preventDefault() { kept = true; } });
+        assert.ok(kept, `${mode}: a press on the readout`);
+        canvas.onblur({ relatedTarget: { closest: () => readout } });
+        readout.onfocusout({ relatedTarget: canvas });
+        assert.equal(when(), hour, `${mode}: between the chart and its link`);
+        readout.onfocusout({ relatedTarget: {} });
+        assert.equal(when(), 'Now', `${mode}: past the link`);
+        canvas.onkeydown({ key: 'ArrowRight', preventDefault() {} });
+        canvas.onblur({ relatedTarget: null });
+        assert.equal(when(), 'Now', `${mode}: away from the chart`);
         canvas.ontouchend();
         assert.match(readout.innerHTML, /50°/, `${mode}: touch release restores the readout`);
         toggleCore('3hrly-TMP', 'Mean');

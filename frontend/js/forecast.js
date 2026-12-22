@@ -176,10 +176,11 @@ export function interp(series, t, key = 'y') {
     return a[key] + (b[key] - a[key]) * (t - a.x) / (b.x - a.x);
 }
 
-/** An older run's total counted from `run`'s first point, as that run's own is; null when it does not reach it */
+/** An older run's total counted from `run`'s cycle, as that run's own is; null when it does not reach it */
 export function rebase(older, run) {
-    const [first] = run, at = first && interp(older, first.x);
-    return at == null ? null : older.filter(p => p.x >= first.x).map(p => ({ ...p, y: p.y - at + first.y }));
+    // (the first point is 3 hours in, and already holds what fell in them)
+    const [first] = run, at = first && interp(older, first.x - 3 * 3600000);
+    return at == null ? null : older.filter(p => p.x >= first.x).map(p => ({ ...p, y: p.y - at }));
 }
 
 /** How far `run` is from an older one at the last time both have, still ahead of `now`: {diff, x} or null */
@@ -462,7 +463,8 @@ export function moonPath(cx, cy, r, phase) {
  * {key, t (local noon), hi, lo, hiRange, loRange, pop, qpf, snow, snowy (the day's amount is mostly
  * snow: a trace on a rainy day does not make it one), gust, cond}. The condition
  * shows precipitation only when it is both likely (30% or more) and
- * measurable; otherwise the day's mean cloud cover.
+ * measurable; otherwise the day's mean cloud cover. An amount not given stays
+ * null: it is not a dry day (whatChanged()).
  */
 export function nbmDays(daily) {
     return daily.map(d => {
@@ -475,7 +477,7 @@ export function nbmDays(daily) {
         const snowy = (d.snow ?? 0) >= 0.1 && (d.ptype == null || d.ptype === 'snow');
         return { key: dayKey(t), t, hi: d.hi, lo: d.lo, hiRange: d.hi_range ?? null, loRange: d.lo_range ?? null,
             qpfRange: d.qpf_range ?? null, snowRange: d.snow_range ?? null,   // [low, high] inches, 8 in 10
-            pop: d.pop_day, qpf: d.qpf ?? 0, snow: d.snow ?? 0, snowy, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
+            pop: d.pop_day, qpf: d.qpf ?? null, snow: d.snow ?? null, snowy, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
     });
 }
 
