@@ -5,6 +5,7 @@
  *
  * An alert is { type: 'soon', lat, lon, name, within: 5-60 min }
  * or { type: 'odds', lat, lon, name, kind: 'rain' | 'snow', amount: inches, chance: 5-95 percent }.
+ * With them go { quiet, precip: 'in' | 'mm', clock: '12' | '24' }: when to stay silent, and the units of the messages.
  */
 
 const CACHE = 'wx-push';   // shared with sw.js: the endpoint the server has this device's alerts under
@@ -65,6 +66,26 @@ async function drop(sub) {
     await kept.clear();
 }
 
+// Places and names as the server keeps them: to about a kilometer, and tidied (server.js cleanAlert())
+export const near2 = v => Math.round(v * 100) / 100;
+export const isAt = p => a => a.lat === near2(p.lat) && a.lon === near2(p.lon);
+const nameOf = p => [...String(p.name ?? '').slice(0, 300).replace(/[\p{C}\p{Z}]+/gu, ' ').trim()].slice(0, 60).join('')
+    || `${near2(p.lat).toFixed(2)}, ${near2(p.lon).toFixed(2)}`;
+
+/**
+ * What the server has, made to fit the saved places and the units picked: alerts of a removed place go,
+ * those of a renamed one take its name. `saved` itself when there is nothing to change.
+ */
+export function fitAlerts(saved, places, { precip, clock }) {
+    const alerts = saved.alerts.flatMap(a => {
+        const names = places.filter(p => isAt(p)(a)).map(nameOf);
+        return !names.length ? [] : names.includes(a.name) ? [a] : [{ ...a, name: names[0] }];
+    });
+    const same = alerts.length === saved.alerts.length && alerts.every((a, i) => a === saved.alerts[i])
+        && (!alerts.length || (saved.precip === precip && saved.clock === clock));
+    return same ? saved : { ...saved, alerts, precip, clock };
+}
+
 const base64url = buffer => btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
 /**
@@ -85,7 +106,7 @@ export async function refreshAlerts() {
     try { if (pushPermission() === 'granted') await current(); } catch { /* next time */ }
 }
 
-/** This device's alerts: { alerts: [...], quiet: true }. Empty when there are none, or no permission. */
+/** This device's alerts: { alerts: [...], quiet: true, precip, clock }. Empty when there are none, or no permission. */
 export async function getAlerts() {
     const sub = pushPermission() === 'granted' && await current();
     return sub ? api('get', { endpoint: sub.endpoint }) : { alerts: [], quiet: true };
@@ -96,11 +117,12 @@ export async function getAlerts() {
  * click: the first time, the browser asks for permission, and a "Weather alerts are on" message arrives.
  * quiet: hold alerts from 10 PM to 7 AM at the place.
  */
-export async function saveAlerts({ alerts, quiet = true }) {
+export async function saveAlerts({ alerts, quiet = true, precip, clock }) {
     const support = pushSupport();
     if (!support.ok) throw fail(support.reason, support.message);
     if (!alerts.length) { await removeAlerts(); return { alerts: [], quiet }; }
-    if (await Notification.requestPermission() !== 'granted') {
+    // (asked only when needed: a save that follows a removed place may come long after the click)
+    if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') {
         throw fail('denied', 'Notifications are blocked for this site. Allow them in the browser\'s settings.');
     }
     const [pm, { key }] = await Promise.all([manager(), api('key')]);
@@ -115,7 +137,7 @@ export async function saveAlerts({ alerts, quiet = true }) {
             throw fail('server', 'The browser could not turn alerts on. Try again later.');
         }
         try {
-            const saved = await api('save', { subscription: sub, alerts, quiet });
+            const saved = await api('save', { subscription: sub, alerts, quiet, precip, clock });
             await kept.set(sub.endpoint);
             return saved;
         } catch (err) {

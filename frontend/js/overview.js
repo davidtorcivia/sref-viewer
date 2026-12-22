@@ -28,7 +28,7 @@ import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldCol
 import * as U from './units.js?v=__V__';
 import * as Z from './zone.js?v=__V__';
 import { setTabPlace } from './nav.js?v=__V__';
-import { pushSupport, getAlerts, saveAlerts, sendTest, refreshAlerts } from './push.js?v=__V__';
+import { pushSupport, getAlerts, saveAlerts, fitAlerts, near2, isAt, sendTest, refreshAlerts } from './push.js?v=__V__';
 
 const PLACES_KEY = 'wx-places';
 const UNITS_KEY = 'wx-units';
@@ -2219,7 +2219,7 @@ function renderSettings() {
         li.append(el('span', 'setting-place-name', p.name),
             btn('↑', 'Move up', () => move(-1), i === 0), btn('↓', 'Move down', () => move(1), i === places.length - 1),
             btn('Rename', 'Rename', () => { const n = prompt('Name this place', p.name)?.trim(); if (n) p.name = n.slice(0, 60); }),
-            btn('Remove', 'Remove', () => { places = places.filter(x => x.id !== p.id); try { for (const k of [SAVED_KEY, SEEN_KEY]) localStorage.removeItem(k + p.id); } catch { /* none kept */ } dropAlerts(p); }));
+            btn('Remove', 'Remove', () => { places = places.filter(x => x.id !== p.id); try { for (const k of [SAVED_KEY, SEEN_KEY]) localStorage.removeItem(k + p.id); } catch { /* none kept */ } }));
         list.append(li);
     });
     const gps = el('div', 'setting');
@@ -2231,47 +2231,49 @@ function renderSettings() {
     });
     gps.append(el('span', 'setting-label', 'My location'), gb);
     body.replaceChildren(...unitRows, el('h3', 'setting-h', 'Places'), gps, list, el('h3', 'setting-h', 'Alerts'), alertsBox);
-    renderAlerts();
+    settleAlerts();
 }
 
 // ---- Alerts: notifications on this device for the saved places (push.js) ----
 const alertsBox = el('div', 'setting-alerts');
 alertsBox.id = 'alerts';
-let mine = null;          // {alerts, quiet} as the server has them; null until asked for
-let alertsBusy = false;
-const near2 = v => Math.round(v * 100) / 100;   // the server keeps places to about a kilometer
-const isAt = p => a => a.lat === near2(p.lat) && a.lon === near2(p.lon);
+let mine = null;          // {alerts, quiet, precip, clock} as the server has them; null until asked for
+let alertsBusy = false, alertsStale = false;   // stale: places or units changed during a save
 const ALERT_CHANCE = 60;
 
-/** Save this list and show what came of it. From a click: the first one asks for permission. */
-async function keepAlerts(next, done) {
-    if (alertsBusy) return;
+// By the places and units as stored: another tab may have changed them
+const fitMine = a => fitAlerts(a, readJson(PLACES_KEY, places), U.parseUnits(store.get(UNITS_KEY) ?? JSON.stringify(units)));
+
+/** Change what the server has now: another tab may have saved since. From a click: the first alert asks for permission. */
+async function keepAlerts(change = a => a) {
     alertsBusy = true;
-    renderAlerts('Saving\u2026');
-    let note = done;
-    try { mine = await saveAlerts(next); } catch (err) { note = err.message; }
+    renderAlerts();
+    let note = '';
+    try {
+        mine = await getAlerts();
+        do {
+            alertsStale = false;
+            const next = fitMine(change(mine));
+            change = a => a;
+            if (next !== mine) mine = await saveAlerts(next);
+        } while (alertsStale);
+    } catch (err) { note = err.message; }
     alertsBusy = false;
     renderAlerts(note);
 }
 
-function dropAlerts(p) {
-    const at = isAt(p);
-    // (another saved place may round to the same spot)
-    if (mine?.alerts.some(at) && !places.some(x => isAt(x)(p) || (near2(x.lat) === near2(p.lat) && near2(x.lon) === near2(p.lon)))) {
-        keepAlerts({ ...mine, alerts: mine.alerts.filter(a => !at(a)) }, `Alerts for ${p.name} are off.`);
-    }
+/** After any change to the places or units: the server hears of it only when it has alerts that no longer fit */
+function settleAlerts() {
+    if (alertsBusy) alertsStale = true;
+    else if (pushSupport().ok && (!mine || fitMine(mine) !== mine)) return keepAlerts();
+    renderAlerts();
 }
 
-function renderAlerts(note = '') {
+function renderAlerts(note = !alertsBusy ? '' : mine ? 'Saving\u2026' : 'Loading\u2026') {
     const say = text => { const p = el('p', 'setting-note', text); p.setAttribute('role', 'status'); return p; };
     const support = pushSupport();
     if (!support.ok) return alertsBox.replaceChildren(say(support.message));
-    if (!places.length) return alertsBox.replaceChildren(say('Save a place to get alerts for it.'));
-    if (!mine) {
-        alertsBox.replaceChildren(say(note || 'Loading\u2026'));
-        if (!note) getAlerts().then(a => { mine = a; renderAlerts(); }, err => renderAlerts(err.message));
-        return;
-    }
+    if (!mine || !places.length) return alertsBox.replaceChildren(say(note || 'No saved places'));
     const choice = (label, options, picked, pick) => {
         const row = el('div', 'setting'), seg = el('div', 'seg');
         seg.setAttribute('role', 'group');
@@ -2290,7 +2292,7 @@ function renderAlerts(note = '') {
     const parts = [];
     for (const p of places) {
         const at = isAt(p), have = mine.alerts.filter(at);
-        const set = (is, alert) => keepAlerts({ ...mine, alerts: [...mine.alerts.filter(a => !(at(a) && is(a))), ...(alert ? [{ lat: near2(p.lat), lon: near2(p.lon), name: p.name, ...alert }] : [])] });
+        const set = (is, alert) => keepAlerts(now => ({ ...now, alerts: [...now.alerts.filter(a => !(at(a) && is(a))), ...(alert ? [{ lat: near2(p.lat), lon: near2(p.lon), name: p.name, ...alert }] : [])] }));
         const odds = (kind, label, amounts) => {
             const is = a => a.type === 'odds' && a.kind === kind;
             return choice(label, [[0, 'Off'], ...amounts.map(a => [a, amountText(a, kind === 'snow')])], have.find(is)?.amount ?? 0,
@@ -2304,7 +2306,7 @@ function renderAlerts(note = '') {
         parts.push(box);
     }
     if (mine.alerts.length) {
-        parts.push(choice('Quiet from 10 PM to 7 AM', [[false, 'Off'], [true, 'On']], mine.quiet, quiet => keepAlerts({ ...mine, quiet })));
+        parts.push(choice(units.clock === '24' ? 'Quiet from 22:00 to 07:00' : 'Quiet from 10 PM to 7 AM', [[false, 'Off'], [true, 'On']], mine.quiet, quiet => keepAlerts(now => ({ ...now, quiet }))));
         const test = el('button', 'seg-btn sg-test', 'Send a test');
         test.type = 'button';
         test.disabled = alertsBusy;
@@ -2317,7 +2319,13 @@ function renderAlerts(note = '') {
     alertsBox.replaceChildren(...parts);
     all()[focused]?.focus();
 }
-document.getElementById('settingsBtn').addEventListener('click', () => { renderSettings(); settingsDialog.showModal(); });
+document.getElementById('settingsBtn').addEventListener('click', () => {
+    // afresh: other tabs may have changed the places or alerts, or a removal may not have reached the server
+    places = readJson(PLACES_KEY, places);
+    mine = null;
+    renderSettings();
+    settingsDialog.showModal();
+});
 settingsDialog.querySelector('.settings-done').addEventListener('click', () => settingsDialog.close());
 settingsDialog.addEventListener('click', e => { if (e.target === settingsDialog) settingsDialog.close(); });
 document.getElementById('searchCancel').addEventListener('click', () => dialog.close());
