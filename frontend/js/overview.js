@@ -22,7 +22,7 @@ import { store, getLatestRunWithDate, previousCycle } from './config.js?v=__V__'
 import { applySiteSettings } from './site.js?v=__V__';
 import {
     hourlyRows, condition, nowcast, sunAltitude, sunPosition, sunTimes, moonPhase, moonPath, humidity, feelsLike,
-    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, settled, interp, rebase, rememberDays, whatChanged,
+    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, likely, settled, interp, rebase, rememberDays, whatChanged,
 } from './forecast.js?v=__V__';
 import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldColor } from './signal.js?v=__V__';
 import * as U from './units.js?v=__V__';
@@ -547,13 +547,13 @@ async function renderPlace(place, quiet = false) {
     cells.head.after(spiralBox);
     if (land) top.append(land);
     const hours = hoursSection(place, f);
-    const oddsSec = oddsSection(f);
+    const oddsSec = oddsSection(f), also = likelySection(f);
     const daysSec = daysSection(f);
     const more = el('div', 'sg-more');
     const radar = radarPanel(place);
     const plume = plumePanel(place, f);
     more.append(radar, ...(plume ? [plume] : []));
-    view.append(...[oddsSec, hours, daysSec, cells.sec, more, placeFooter(place, f)].filter(Boolean));
+    view.append(...[oddsSec, also, hours, daysSec, cells.sec, more, placeFooter(place, f)].filter(Boolean));
 
     let hist = null;
     // a redraw keeps keyboard focus on the spiral
@@ -1517,6 +1517,45 @@ function oddsSection(f) {
     return sec;
 }
 
+// Freezes, gusts, ice and rain turning to snow
+function likelySection(f) {
+    const things = likely(f.days, f.raw.everyday, Date.now());
+    if (!things.length) return null;
+    const day = ms => zDate(ms, { weekday: 'short' });
+    const at = ms => `${day(ms)} ${hourText(ms)}`;
+    const span = (a, b) => `${at(a)} to ${day(a) === day(b) ? hourText(b) : at(b)}`;
+    const night = key => {
+        const morning = f.days.find(d => d.key === key).t - 7 * HOUR;       // 5 AM of the low's date
+        return morning < Date.now() ? 'This morning' : morning - Date.now() < 24 * HOUR ? 'Tonight' : dayPart(morning - 4 * HOUR, t => zDate(t, { weekday: 'long' }), zHour);
+    };
+    // good to a part of the day either side
+    const about = ms => {
+        const [a, b] = [ms - 3 * HOUR, ms + 3 * HOUR].map(zPart), [d1, p1] = a.split(' '), [d2, p2] = b.split(' ');
+        return a === b ? a : `${d1} ${p1} or ${d1 === d2 ? p2 : b}`;
+    };
+    const show = {
+        freeze: () => ['Freeze', r => [percent(r.chance), night(r.key)]],
+        gust: t => [`Gusts over ${windStr(t.mph)}`, r => [percent(r.chance), r.start <= Date.now() ? `by ${at(r.end)}` : span(r.start, r.end)]],
+        ice: () => ['Ice (NOAA)', r => [r.possible ? 'Possible' : 'Slight chance', span(Math.max(r.start, Date.now()), r.end)]],
+        to_snow: () => ['Rain to snow', r => ['Possible', about(r.at)]],
+    };
+    const sec = el('section', 'sg-likely');
+    sec.setAttribute('aria-label', 'Freeze, wind and ice');
+    for (const t of things) {
+        const [name, say] = show[t.key](t);
+        const box = el('div', `sg-like is-${t.key}`);
+        box.append(el('h3', 'sg-h3', name));
+        for (const r of t.rows) {
+            const [value, when] = say(r);
+            const p = el('p');
+            p.append(el('b', null, value), el('span', null, when));
+            box.append(p);
+        }
+        sec.append(box);
+    }
+    return sec;
+}
+
 // ============ Days ============
 
 function daysSection(f) {
@@ -1611,12 +1650,12 @@ function inkOn(color) {
 
 // The day's rain or snow as its 8-in-10 range, "4\u20139\"" (whole inches of snow once it is 3 or more);
 // '' until the forecast carries one
-function amountRange(d, full = false) {
-    const r = d.snowy ? d.snowRange : d.qpfRange;
-    if (!r || r[0] == null || r[1] == null) return '';
-    const whole = d.snowy && units.precip !== 'mm' && r[1] >= 3 && !full;
-    const say = v => (whole ? `${Math.round(v)}"` : rain(v, d.snowy));
-    return U.span(say(r[0]), say(r[1]));
+function amountRange(d, full = false, snowy = d.snowy) {
+    const r = snowy ? d.snowRange : d.qpfRange;
+    if (!r || r[0] == null || !(r[1] >= (snowy ? 0.1 : 0.05))) return '';
+    const whole = snowy && units.precip !== 'mm' && r[1] >= 3 && !full;
+    const say = v => (whole ? `${Math.round(v)}"` : rain(v, snowy));
+    return r[0] < (snowy ? 0.1 : 0.01) ? `up to ${say(r[1])}` : U.span(say(r[0]), say(r[1]));
 }
 
 // The day opened: hour by hour where the hourly forecast reaches (temperature, cloud cover, rain),
@@ -1628,6 +1667,7 @@ function dayMore(d, f) {
     const today = d.key === zDay(Date.now());
     const hrs = f.rows.filter(r => zDay(r.t) === d.key && (!today || r.t + HOUR > Date.now()));
     const snow = d.snowy;
+    const wetRange = amountRange(d, true), wetSay = wetRange.startsWith('up to') ? cap(wetRange) : rain((snow ? d.snow : d.qpf) ?? 0, snow);
     // hour by hour only where the hourly forecast reaches the day's end and (but today) starts at its start;
     // otherwise the day's overview
     if (hrs.length && (today || zDay(hrs[0].t - HOUR) !== d.key) && zDay(hrs[hrs.length - 1].t + HOUR) !== d.key) {
@@ -1676,14 +1716,13 @@ function dayMore(d, f) {
         if (d.wind != null) stat('Wind', windText(null, d.wind));
         if (gusty(d.wind, d.gust)) stat('Gusts', windStr(d.gust));
         if (d.pop != null) stat(`Chance of ${snow ? 'snow' : 'rain'}`, popText(d.pop), d.pop);
-        if (d.qpf >= 0.01 || snow) stat(snow ? 'Snow' : 'Rain', rain(snow ? d.snow : d.qpf, snow));
+        if (d.qpf >= 0.01 || snow) stat(snow ? 'Snow' : 'Rain', wetSay);
         else if ((d.pop ?? 0) < 20) stat('Rain', 'Dry');
         inner.append(stats);
     }
-    const wetRange = amountRange(d, true);
     if (d.hiRange || d.loRange || wetRange || (!snow && d.snow >= 0.1)) {
         const say = (k, v, r) => (v == null || !r ? '' : `${k} ${deg(v)} (${U.span(deg(r[0]), deg(r[1]))}). `);
-        inner.append(el('p', 'sg-day-odds', `${say('High', d.hi, d.hiRange)}${say('Low', d.lo, d.loRange)}${wetRange ? `${snow ? 'Snow' : 'Rain'} ${rain(snow ? d.snow : d.qpf, snow)} (${wetRange}). ` : ''}${!snow && d.snow >= 0.1 ? `With ${rain(d.snow, true)} of snow in it.` : ''}`));
+        inner.append(el('p', 'sg-day-odds', `${say('High', d.hi, d.hiRange)}${say('Low', d.lo, d.loRange)}${wetRange ? `${snow ? 'Snow' : 'Rain'} ${wetRange.startsWith('up to') ? wetRange : `${wetSay} (${wetRange})`}. ` : ''}${!snow && d.snow >= 0.1 ? `Snow ${amountRange(d, true, true) || rain(d.snow, true)}.` : ''}`));
     }
     box.append(inner);
     return box;

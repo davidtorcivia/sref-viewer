@@ -252,6 +252,33 @@ export function dayPart(ms, weekday, hour) {
     return `${weekday(ms)} ${h < 12 ? 'morning' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night'}`;
 }
 
+/**
+ * Freezes, strong gusts, ice and rain turning to snow, those worth a mention: [{key, mph?, rows}]. days: nbmDays()
+ * with their keys, every: the forecast's `everyday`. A freeze counts where the days around it thaw.
+ */
+export function likely(days, every, now) {
+    const out = [];
+    const nights = days.map((d, i) => ({ key: d.key, chance: d.freeze / 100, warm: Math.max(d.hi ?? -99, days[i - 1]?.hi ?? -99) }))
+        .filter(n => n.chance >= 0.05 && n.warm >= 40).slice(0, 2);
+    if (nights.length) out.push({ key: 'freeze', rows: nights.map(({ key, chance }) => ({ key, chance })) });
+    for (const mph of [40, 50]) {
+        const rows = (every?.gusts || []).map(g => ({ start: g.start * 1000, end: (g.start + 86400) * 1000, chance: g.chance[mph] })).filter(g => g.chance >= 0.05 && g.end > now);
+        if (rows.length) out.push({ key: 'gust', mph, rows });
+    }
+    // NOAA's 6 h windows, neighbours joined; the likelier ones when there are any
+    const ice = (every?.ice || []).filter(w => w.end * 1000 > now), possible = ice.some(w => w.pct >= 20);
+    const spells = [];
+    for (const w of ice) {
+        if (possible && w.pct < 20) continue;
+        const last = spells[spells.length - 1];
+        if (last && last.end === w.start * 1000) last.end = w.end * 1000;
+        else spells.push({ start: w.start * 1000, end: w.end * 1000, possible });
+    }
+    if (spells.length) out.push({ key: 'ice', rows: spells.slice(0, 2) });
+    if (every?.to_snow * 1000 > now) out.push({ key: 'to_snow', rows: [{ at: every.to_snow * 1000 }] });
+    return out;
+}
+
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
 export const compass = deg => COMPASS[Math.round(deg / 22.5) % 16];
 
@@ -477,7 +504,7 @@ export function nbmDays(daily) {
         const snowy = (d.snow ?? 0) >= 0.1 && (d.ptype == null || d.ptype === 'snow');
         return { key: dayKey(t), t, hi: d.hi, lo: d.lo, hiRange: d.hi_range ?? null, loRange: d.lo_range ?? null,
             qpfRange: d.qpf_range ?? null, snowRange: d.snow_range ?? null,   // [low, high] inches, 8 in 10
-            pop: d.pop_day, qpf: d.qpf ?? null, snow: d.snow ?? null, snowy, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
+            pop: d.pop_day, qpf: d.qpf ?? null, snow: d.snow ?? null, snowy, freeze: d.freeze ?? null, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
     });
 }
 

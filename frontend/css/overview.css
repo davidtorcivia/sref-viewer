@@ -467,6 +467,11 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
 .sg-card-v { font-size: 52px; line-height: 1.05; font-variation-settings: 'wdth' 58; }
 .sg-card-sub { font-size: 13px; line-height: 1.4; }
 
+.sg-likely { display: flex; flex-wrap: wrap; gap: 24px clamp(32px, 5vw, 72px); margin: 36px var(--gut) 0; }
+.sg-like p { display: flex; align-items: baseline; gap: 10px; margin-top: 6px; }
+.sg-like b { min-width: 58px; font-size: 34px; line-height: 1; font-weight: 820; font-variation-settings: 'wdth' 56; white-space: nowrap; }
+.sg-like span { font-size: 14px; font-weight: 500; color: var(--ink-2); }
+
 /* ============ Odds: how much, how sure, and by when ============ */
 .sg-odds { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px clamp(40px, 5vw, 88px); }
 .sg-odds > .sg-head, .sg-odds-foot { grid-column: 1 / -1; }
