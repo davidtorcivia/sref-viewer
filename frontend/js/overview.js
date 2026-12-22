@@ -935,7 +935,7 @@ function spiralSvg(place, f, hist, sweep = true) {
     // Center: the day behind against the day ahead
     const { C } = SPIRAL, tb = sp.table;
     const cell = (x, y, cls, text, anchor = 'middle') => { svgEl('text', { x, y, class: cls, 'text-anchor': anchor }, s).textContent = text; };
-    const orDash = (v, fmt) => (v == null ? '—' : fmt(v));
+    const orDash = (v, fmt) => (v == null ? '--' : fmt(v));
     cell(C - 58, C - 56, 'sp-th', 'Last 24 h');
     cell(C + 58, C - 56, 'sp-th', 'Next 24 h');
     const rows3 = [
