@@ -94,7 +94,7 @@ function seriesPaint(type, theme) {
  * @param {string} param - Parameter name
  * @param {Object} data - Ensemble data
  * @param {Array} overlayData - Array of { label, data, color } for overlays
- * @param {string} viewMode - 'spaghetti' (default) or 'bands' for confidence bands
+ * @param {string} viewMode - 'spaghetti' (every run), 'bands' (the range) or 'both'
  * @returns {Chart} Chart instance
  */
 export function createChart(param, data, overlayData = [], viewMode = 'spaghetti') {
@@ -149,12 +149,6 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
         }
     }
 
-    // Which member families are present? SREF has ARW (AR*) + NMB (MB*)
-    // cores; REFS members (M01..) form a single group.
-    const memberLabels = Object.keys(data).filter(l => l !== 'Mean');
-    const hasARW = memberLabels.some(l => l.startsWith('AR'));
-    const hasNMB = memberLabels.some(l => l.startsWith('MB'));
-
     // 3. Add main datasets based on view mode
     // Add confidence bands (for 'bands' or 'both' mode)
     if (viewMode === 'bands' || viewMode === 'both') {
@@ -163,19 +157,8 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             ? points.map(p => ({ x: p.x, y: convertWind(p.y) }))
             : points;
 
-        const bandGroups = [];
-        // Both SREF cores in the same ink: where they agree the bands stack darker
-        if (hasARW) bandGroups.push({ name: 'ARW', core: 'ARW', filter: 'ARW' });
-        if (hasNMB) bandGroups.push({ name: 'NMB', core: 'NMB', filter: 'NMB' });
-        if (!hasARW && !hasNMB) {
-            // Single-family ensemble (REFS): one band set over all members
-            bandGroups.push({ name: 'ENS', core: 'Mean', filter: null });
-        }
-
-        for (const group of bandGroups) {
-            const bands = getPercentileBands(data, group.filter);
-            if (!bands) continue;
-
+        const bands = getPercentileBands(data);
+        if (bands) {
             // Outer band: P90 filling down to a hidden P10 boundary
             // Inner band: P75 filling down to a hidden P25 boundary (darker)
             const layers = [
@@ -184,7 +167,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             ];
             for (const layer of layers) {
                 datasets.push({
-                    label: `${group.name} ${layer.loName}`,
+                    label: layer.loName,
                     data: convertPoints(layer.lo),
                     borderColor: 'transparent',
                     borderWidth: 0,
@@ -195,10 +178,10 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
                     fill: false,
                     order: layer.order,
                     _band: true,
-                    _core: group.core
+                    _core: 'Mean'
                 });
                 datasets.push({
-                    label: `${group.name} ${layer.hiName}`,
+                    label: layer.hiName,
                     data: convertPoints(layer.hi),
                     borderColor: 'transparent',
                     borderWidth: 0,
@@ -211,7 +194,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
                     fill: { target: datasets.length - 1 },
                     order: layer.order,
                     _band: true,
-                    _core: group.core
+                    _core: 'Mean'
                 });
             }
         }
@@ -248,32 +231,28 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             if (points.length === 0) continue;
 
             const isMean = label === 'Mean';
-            const core = isMean ? 'Mean'
-                : label.startsWith('AR') ? 'ARW'
-                    : label.startsWith('MB') ? 'NMB'
-                        : 'MEM';  // REFS members (M01..M05)
+            const isRRFS = label === 'RRFS';
 
             const chartPoints = isWind
                 ? points.map(p => ({ x: p.x, y: convertWind(p.y) }))
                 : points;
 
-            // Ink throughout: mean heavy, RRFS (deterministic) dashed,
-            // members faint (NMB dashed so the two SREF cores stay apart)
-            const isRRFS = label === 'RRFS';
+            // Ink throughout: the best estimate heavy, RRFS (deterministic) dashed,
+            // members faint
             datasets.push({
                 label,
                 data: chartPoints,
                 borderColor: paint.stroke(isMean || isRRFS ? 1 : ALPHA.member),
                 _colorAt: y => paint.at(y),
                 borderWidth: isMean ? responsive.meanLineWidth : isRRFS ? 1.75 : responsive.memberLineWidth,
-                borderDash: isRRFS ? [6, 4] : core === 'NMB' ? [4, 3] : [],
+                borderDash: isRRFS ? [6, 4] : [],
                 pointRadius: 0,
                 pointHitRadius: 20,
                 pointHoverRadius: 0,
                 tension: 0.3,
                 fill: false,
                 order: isMean ? 0 : 1,
-                _core: core
+                _core: isMean ? 'Mean' : isRRFS ? 'RRFS' : 'MEM'
             });
         }
     }
@@ -402,24 +381,14 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
 }
 
 // ============ Scrub readout ============
-// Times read in the station's zone: the overview's place zone (?tz=) for the station it came with,
-// Hawaii for Hawaii's PH stations, else Eastern
-const URL_TZ = (() => {
-    const q = typeof location === 'undefined' ? null : new URLSearchParams(location.search);
-    const z = q?.get('tz');
-    try {
-        return z && /^[A-Za-z_]+\/[A-Za-z_\/+-]{1,40}$/.test(z)
-            ? (new Intl.DateTimeFormat('en-US', { timeZone: z }), { zone: z, station: (q.get('station') || '').toUpperCase() }) : null;
-    } catch { return null; }
-})();
+// Times read in the place's zone, set once it is known (app.js)
 export let zone = 'America/New_York';
-export function setStationZone(station) {
-    zone = URL_TZ && URL_TZ.station === (station || '').toUpperCase() ? URL_TZ.zone
-        : /^PH/i.test(station || '') ? 'Pacific/Honolulu' : 'America/New_York';
-    return zone;
+export function setZone(tz) {
+    try {
+        new Intl.DateTimeFormat('en-US', { timeZone: tz });
+        zone = tz;
+    } catch { /* keep the last one */ }
 }
-// The URL's zone, for share links of the station it came with
-export const urlZone = station => (URL_TZ && URL_TZ.station === (station || '').toUpperCase() ? URL_TZ.zone : null);
 const fmtTime = x => new Date(x).toLocaleString('en-US', {
     weekday: 'short', hour: 'numeric', timeZone: zone
 });
@@ -443,7 +412,7 @@ function valuesAt(chart, x) {
     const members = [], band = [];
     chart.data.datasets.forEach((ds, i) => {
         if (!chart.isDatasetVisible(i)) return;
-        if (ds._band && !/P(10|90)$/.test(ds.label)) return;
+        if (ds._band && !/^P(10|90)$/.test(ds.label)) return;
         const p = valueAt(chart, i, x);
         if (!p) return;
         if (ds._overlay) out.overlays.push({ label: ds.label.replace(' Mean', ''), color: ds._colorAt(p.y), p });
@@ -452,9 +421,9 @@ function valuesAt(chart, x) {
         else if (ds._band) band.push(p.y);
         else members.push(p.y);
     });
-    // Member min/max when lines are shown, else the outer P10-P90 band
-    const range = members.length ? members : band;
-    if (range.length) Object.assign(out, { lo: Math.min(...range), hi: Math.max(...range), bands: !members.length });
+    // The learned range when it is drawn, else what the runs span
+    const range = band.length ? band : members;
+    if (range.length) Object.assign(out, { lo: Math.min(...range), hi: Math.max(...range), bands: band.length > 0 });
     return out;
 }
 
@@ -492,8 +461,8 @@ function renderReadout(chart) {
         <span class="ro-label">${color ? `<i style="background:${color}"></i>` : ''}${label}</span>
         <span class="ro-value">${value}</span></div>`;
     const items = [];
-    if (v.mean) items.push(item('Mean', f(v.mean.y)));
-    if (v.lo !== null) items.push(item(v.bands ? 'P10\u2013P90' : 'Range', `${f(v.lo)}\u2013${f(v.hi)}`));
+    if (v.mean) items.push(item('Best estimate', f(v.mean.y)));
+    if (v.lo !== null) items.push(item(v.bands ? '8 in 10' : 'Members', `${f(v.lo)}\u2013${f(v.hi)}`));
     if (v.rrfs) items.push(item('RRFS', f(v.rrfs.y)));
     for (const o of v.overlays) items.push(item(o.label, f(o.p.y), o.color));
 
@@ -557,9 +526,9 @@ const crosshairPlugin = {
 };
 
 /**
- * Toggle visibility of ensemble core (ARW, NMB, or Mean)
+ * Toggle visibility of a kind of line
  * @param {string} param - Parameter name
- * @param {string} core - Core to toggle ('ARW', 'NMB', or 'Mean')
+ * @param {string} core - 'MEM', 'RRFS' or 'Mean' (with its range)
  */
 export function toggleCore(param, core) {
     const chart = chartInstances[param];

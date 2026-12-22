@@ -5,7 +5,8 @@
  *             one sentence, and the 48-hour spiral (last 24 h observed inside,
  *             next 24 h forecast outside)
  *   readouts  eight values at the cursor time; a card slides its detail open below
- *   hours     48 hours: NBM-then-RRFS line, the ensemble spread as a band, cloud cover, wind
+ *   hours     48 hours: the forecast line in its 8-in-10 range, cloud cover, wind
+ *   odds      the chance of rain and snow amounts by the end of the ensemble (hidden when dry)
  *   days      the NBM days on one temperature axis, the chance of rain as 20 squares
  *   radar, ensemble plumes
  * One cursor time drives the hero number, the readouts, the chart and the
@@ -18,7 +19,7 @@ import { store, getLatestRunWithDate, previousCycle } from './config.js?v=__V__'
 import { applySiteSettings } from './site.js?v=__V__';
 import {
     hourlyRows, condition, nowcast, sunAltitude, sunPosition, sunTimes, moonPhase, moonPath, humidity, feelsLike,
-    comfort, compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH,
+    comfort, compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, settled,
 } from './forecast.js?v=__V__';
 import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldColor } from './signal.js?v=__V__';
 import * as U from './units.js?v=__V__';
@@ -34,7 +35,6 @@ const POLL_TRIES = 10;
 const HOURS_SHOWN = 48;
 const HOLD_MS = 180;                   // a touch held this long scrubs instead of scrolling
 const HOUR = 3600000;
-const ENSEMBLE_MAX_KM = 40;            // farther than this, the station's spread says little about the place
 const NS = 'http://www.w3.org/2000/svg';
 const PAPER = '#f3f0e8';
 const SAVED_KEY = 'wx-fc:';            // + place id: the last forecast, drawn at once on the next visit
@@ -158,6 +158,7 @@ function shape(d, place) {
     const days = daysWithObserved(d.daily, temp, d.tz);
     return {
         raw: d, rows, upcoming, night, sun, obs: d.now, nowRow, days,
+        ranges: { tmp: rangeSeries(d.hourly, 'tmp'), wind: rangeSeries(d.hourly, 'wind') },
         cond: nowRow ? condition(nowRow, night) : { key: night ? 'clear-night' : 'clear', label: '' },
         temp, dpt, wind, gust: obs.gust ?? cur?.gust, dir: obs.wind?.from ?? cur?.dir,
         feels: temp != null && dpt != null ? feelsLike(temp, dpt, wind) : null,
@@ -255,24 +256,34 @@ async function alertsFor(place) {
     }
 }
 
-// REFS plume series at the nearest plume station: {RRFS: [{x, y}], Mean:
-// [{x, y, p10, p25, p75, p90}] every 3 hours to 60 h}, or null
-const refsCache = new Map();   // station|param -> Promise
-function refsSeries(st, param, cycle = getLatestRunWithDate('refs')) {
-    if (!st || st.km > ENSEMBLE_MAX_KM) return Promise.resolve(null);
-    const { run, date } = cycle;
-    const key = `${st.id}|${param}|${date}${run}`;
-    if (!refsCache.has(key)) {
-        refsCache.set(key, fetch(`/api/refs/${encodeURIComponent(st.id)}/${run}/${param}?date=${date}`)
-            .then(r => (r.ok ? r.json() : null))
-            .then(d => (d?.Mean?.some(m => m.p10 != null && m.p90 != null)
-                ? { RRFS: d.RRFS || [], Mean: d.Mean.filter(m => m.p10 != null && m.p90 != null) } : null))
-            .catch(() => null)
-            .then(d => { if (!d) refsCache.delete(key); return d; }));
+// One plume at a place: {members: [[{x, y}]], RRFS: [{x, y}], Mean: [{x, y, p10, p25, p75, p90}]}
+// every 3 hours to 60 h, or null
+const runCache = new Map();   // place|run -> Promise<{param: ...} | null>
+async function refsSeries(place, param, { run, date }) {
+    const at = `${place.lat.toFixed(3)},${place.lon.toFixed(3)}`;
+    const key = `${at}|${date}${run}`;
+    if (!runCache.has(key)) {
+        runCache.set(key, fetch(`/api/refs/${at}/${run}/all?date=${date}`)
+            .then(r => (r.status === 200 ? r.json() : null)).catch(() => null)
+            .then(d => { if (!d) runCache.delete(key); return d; }));
     }
-    return refsCache.get(key);
+    const d = (await runCache.get(key))?.[param];
+    const Mean = d?.Mean?.filter(m => m.p10 != null && m.p90 != null);
+    return Mean?.length ? { members: Object.keys(d).filter(k => /^M\d+$/.test(k)).map(k => d[k]), RRFS: d.RRFS || [], Mean } : null;
 }
-const ensembleFor = f => refsSeries(f.raw.station, '3hrly-TMP').then(d => d?.Mean || null);
+
+// The run behind the forecast's ranges, else the one that should be out
+function ensembleRun(f) {
+    const r = f.raw.hourly?.range_run;
+    return r ? { run: r.slice(8), date: `${r.slice(0, 4)}-${r.slice(4, 6)}-${r.slice(6, 8)}` } : getLatestRunWithDate();
+}
+
+// The forecast's own hourly range for tmp or wind: [{x, p10, p25, p75, p90}], null when it has none
+function rangeSeries(h, key) {
+    const r = h?.range?.[key];
+    const out = r ? r.p10.map((p10, i) => ({ x: (h.start + i * h.step) * 1000, p10, p25: r.p25[i], p75: r.p75[i], p90: r.p90[i] })).filter(m => m.p10 != null) : [];
+    return out.length > 1 ? out : null;
+}
 
 // Linear value of a series' key at time t; null outside it
 function interp(series, t, key = 'y') {
@@ -284,7 +295,7 @@ function interp(series, t, key = 'y') {
     return a[key] + (b[key] - a[key]) * (t - a.x) / (b.x - a.x);
 }
 
-// Ensemble p10..p90 at time t, or null
+// The 8-in-10 range at time t, or null
 function rangeAt(ens, t) {
     if (!ens) return null;
     const lo = interp(ens, t, 'p10'), hi = interp(ens, t, 'p90');
@@ -459,6 +470,14 @@ async function renderPlace(place, quiet = false) {
     view.append(top);
     document.title = `${place.name} · WX-Plumes`;
 
+    // a place nobody has asked for before takes a while: say so instead of an empty page
+    const waiting = el('p', 'sg-sentence');
+    waiting.setAttribute('role', 'status');
+    const slow = setTimeout(() => {
+        if (seq !== renderSeq) return;
+        waiting.textContent = 'First look at this area. Cutting its forecast from the national grids, about 15 seconds.';
+        heroText.append(waiting);
+    }, 2500);
     let f;
     try {
         f = await forecastFor(place);
@@ -466,6 +485,7 @@ async function renderPlace(place, quiet = false) {
         if (seq === renderSeq) heroText.append(el('p', 'sg-sentence', 'Forecast unavailable. Try again in a moment.'));
         return;
     }
+    finally { clearTimeout(slow); waiting.remove(); }
     if (seq !== renderSeq) return;   // another render started meanwhile (navigation, refresh)
     zone = f.raw.tz || undefined;
     num.classList.remove('sg-skeleton');
@@ -493,7 +513,7 @@ async function renderPlace(place, quiet = false) {
     alerts.setAttribute('aria-label', 'Weather alerts');
     top.after(alerts);
     const hero = { label, num, place, f };
-    showHero(hero, null, null);
+    showHero(hero, null);
 
     const spiralBox = el('div', 'sg-spiral');
     placeSpiral = () => {
@@ -501,15 +521,16 @@ async function renderPlace(place, quiet = false) {
     };
     placeSpiral();
     const cells = readouts(place, f);
-    const hours = hoursSection(place, f, null);
+    const hours = hoursSection(place, f);
+    const oddsSec = oddsSection(f);
     const daysSec = daysSection(f);
     const more = el('div', 'sg-more');
     const radar = radarPanel(place);
-    const plume = plumePanel(f);
+    const plume = plumePanel(place, f);
     more.append(radar, ...(plume ? [plume] : []));
-    view.append(cells.sec, ...(hours ? [hours.sec] : []), ...(daysSec ? [daysSec] : []), more, placeFooter(place, f));
+    view.append(cells.sec, ...(hours ? [hours] : []), ...(oddsSec ? [oddsSec] : []), ...(daysSec ? [daysSec] : []), more, placeFooter(place, f));
 
-    let ens = null, hist = null;
+    let hist = null;
     // a redraw keeps keyboard focus on the spiral
     // only the first drawing sweeps in; a redraw when the history lands appears in place
     const drawSpiral = () => {
@@ -526,16 +547,9 @@ async function renderPlace(place, quiet = false) {
         drawSpiral();
         history.then(h => { if (h && seq === renderSeq && !spiralBox.firstChild?.hasHistory) drawSpiral(); });
     });
-    onCursor(top, t => { showHero(hero, t, ens); });
-    onCursor(cells.sec, t => cells.update(t, ens));
+    onCursor(top, t => { showHero(hero, t); });
+    onCursor(cells.sec, t => cells.update(t));
     alertsFor(place).then(al => { if (seq === renderSeq) alerts.replaceChildren(...al.map(alertRow)); });
-    ensembleFor(f).then(e => {
-        if (!e || seq !== renderSeq) return;
-        ens = e;
-        cells.update(cursor.t, ens);
-        cells.lock();   // the ensemble's ranges lengthen the later cards' lines
-        hours?.setEnsemble(ens);
-    });
     // A new region's days are cut after its hourly series: ask again until they land
     if (f.raw.daily_building) {
         (async () => {
@@ -610,7 +624,7 @@ function hourStrip(rows) {
 }
 
 // The hero number: the observation at rest, the forecast at the cursor
-function showHero({ label, num, place, f }, t, ens) {
+function showHero({ label, num, place, f }, t) {
     if (t == null) {
         const age = f.obs?.time ? Math.round((Date.now() - f.obs.time * 1000) / 60000) : null;
         label.textContent = f.obs?.time
@@ -670,8 +684,20 @@ function headline(f, nc = null) {
     // the radar knows better than the model's hour whether it is raining now
     const radarSays = nc && (f.cond.key === 'rain' || f.cond.key === 'snow');
     const cond = radarSays ? (nc.rain ? '' : sky(f.nowRow?.cloud ?? 0, f.night)) : f.cond.label;
-    const parts = [cond, days.startsWith('No rain') ? '' : soon, days].filter(Boolean);
+    const pick = oddsPick(f.raw.odds);
+    const odds = pick && pick.by > now ? oddsText(pick) : '';
+    const parts = [cond, days.startsWith('No rain') ? '' : soon, days, odds].filter(Boolean);
     return parts.length ? `${parts.join('. ')}.` : '';
+}
+
+// "70% chance of at least 1" by Thursday night"
+const percent = p => (p > 0.99 ? 'Over 99%' : p < 0.01 ? 'Under 1%' : `${Math.round(p * 100)}%`);
+const zPart = ms => dayPart(ms, t => zDate(t, { weekday: 'long' }), zHour);
+const oddsText = o => `${percent(o.chance)} chance of at least ${amountText(o.amount, o.kind === 'snow')}${o.kind === 'snow' ? ' of snow' : ''} by ${zPart(o.by)}`;
+// A round threshold in the reader's units: 1" / 25 mm, 6" / 15 cm
+function amountText(inches, snow) {
+    if (units.precip === 'mm') return snow ? `${Math.round(inches * 2.54)} cm` : `${+(inches * 25.4).toFixed(inches < 0.3 ? 1 : 0)} mm`;
+    return `${inches}"`;
 }
 
 // NWS text in its parts: "* WHAT...", "* WHERE..." paragraphs as [label, text], others unlabeled
@@ -885,7 +911,7 @@ function windGlyph(dir, mph, gust) {
     if (gusty(mph, gust)) svgEl('line', { x1: X(gust), x2: X(gust), y1: 6, y2: 24, class: 'mini-mark' }, s);
     return s;
 }
-// The ensemble's 8-in-10 range around the forecast, its ends labeled
+// The 8-in-10 range around the forecast, its ends labeled
 function band(lo, hi, v) {
     const s = svgEl('svg', { viewBox: '0 0 140 30', class: 'mini', 'aria-hidden': 'true' });
     if (lo == null) {
@@ -978,7 +1004,7 @@ function readouts(place, f) {
         c.sub.textContent = sub;
         c.mini.replaceChildren(...(mini ? [mini] : []));
     };
-    const draw = (t, ens) => {
+    const draw = t => {
         const now = t == null;
         const tt = t ?? Date.now();
         const r = rowAt(f, tt) || {};
@@ -990,9 +1016,10 @@ function readouts(place, f) {
         const rh = tmp != null && dpt != null ? Math.round(humidity(tmp, dpt)) : null;
         put('dew', 'Dew point', deg(dpt), dpt != null ? `Feels ${comfort(dpt).toLowerCase()}.${rh != null ? ` Relative humidity ${rh}%.` : ''}` : '', dpt != null ? gauge(dpt, 30, 80, [55, 65]) : null);
         const gustN = gusty(wind, gust) ? `gusts ${Math.round(U.toWind(gust, units))}` : '';
+        const windR = now ? null : rangeAt(f.ranges.wind, r.t);   // now is measured, not forecast
         if (Math.round(U.toWind(wind ?? 0, units)) === 0) put('wind', 'Wind', 'Calm', gustN ? `${gustN} ${U.windUnit(units)}` : '', null);
         else put('wind', dir != null ? `Wind, from ${compass(dir)}` : 'Wind', String(Math.round(U.toWind(wind, units))),
-            `${U.windUnit(units)}${gustN ? `, ${gustN}` : ''}`, dir != null ? windGlyph(dir, wind, gust) : null);
+            `${U.windUnit(units)}${gustN ? `, ${gustN}` : ''}${windR ? `. 8 in 10: ${U.span(String(Math.round(U.toWind(windR.lo, units))), String(Math.round(U.toWind(windR.hi, units))))}` : ''}`, dir != null ? windGlyph(dir, wind, gust) : null);
         const cloud = now ? f.nowRow?.cloud : r.cloud;
         const dark = now ? f.night : sunAltitude(tt, place.lat, place.lon) < -0.8;
         put('sky', 'Sky', cloud == null ? '--' : `${Math.round(cloud)}%`, cloud == null ? '' : sky(cloud, dark), cloud != null ? coverBar(cloud) : null);
@@ -1002,7 +1029,7 @@ function readouts(place, f) {
             // the day's hours still ahead of the cursor, where the hourly forecast reaches
             const left = f.rows.filter(x => zDay(x.t) === day.key && x.t + HOUR > tt);
             const wet = left.filter(x => x.qpf >= 0.01);
-            const snowy = day.snow >= 0.1;
+            const snowy = day.snowy;
             const sub = wet.length
                 ? `About ${snowy ? rain(wet.reduce((a, x) => a + x.snow, 0), true) : rain(wet.reduce((a, x) => a + x.qpf, 0))}.`
                 : day.pop === 0 ? `No ${snowy ? 'snow' : 'rain'} expected.`
@@ -1012,11 +1039,11 @@ function readouts(place, f) {
                 `${day.pop}%`, sub, squares(Math.round(day.pop / 5)));
         } else put('rain', 'Rain this hour', precipText(r.qpf, r.snow, r.snowy), '', null);
         const ahead = (h, key) => {
-            const at = tt + h * HOUR, rr = rowAt(f, at), rg = rangeAt(ens, at);
+            const at = tt + h * HOUR, rr = rowAt(f, at), rg = rr && rangeAt(f.ranges.tmp, rr.t);
             const title = now ? `In ${h} hours` : `${h} hours later`;
             if (!rr || rr.t + HOUR < at) { put(key, title, '--', '', null); return; }
             const when = `${zDay(at) === zDay(Date.now()) ? '' : `${zDate(at, { weekday: 'short' })} `}${hourText(at)}`;
-            put(key, title, deg(rr.tmp), rg ? `${when} · ensemble ${U.span(deg(rg.lo), deg(rg.hi))}` : when, band(rg?.lo, rg?.hi, rr.tmp));
+            put(key, title, deg(rr.tmp), rg ? `${when} · 8 in 10: ${U.span(deg(rg.lo), deg(rg.hi))}` : when, band(rg?.lo, rg?.hi, rr.tmp));
         };
         ahead(3, 'later3');
         ahead(12, 'later12');
@@ -1043,8 +1070,8 @@ function readouts(place, f) {
                 pollenBar(worst));
         } else put('pollen', 'Pollen', '--', '', null);
     };
-    let shownT = null, shownEns = null, air = null;
-    const update = (t, ens) => { shownT = t; shownEns = ens; draw(t, ens); };
+    let shownT = null, air = null;
+    const update = t => { shownT = t; draw(t); };
     airFor(place).then(a => { if (a && sec.isConnected) { air = a; lock(); } });
     // Scrubbing must not move the page: every card holds the height of the tallest reading over
     // the hours the cursor reaches, measured once in place and again when the width changes
@@ -1054,10 +1081,10 @@ function readouts(place, f) {
         const cards = [...sec.querySelectorAll('.sg-cell')];
         let tall = 0;
         for (const t of [null, ...f.upcoming.slice(0, HOURS_SHOWN + 1).map(x => x.t)]) {
-            draw(t, shownEns);
+            draw(t);
             for (const c of cards) tall = Math.max(tall, c.offsetHeight);
         }
-        draw(shownT, shownEns);
+        draw(shownT);
         sec.style.setProperty('--cell-h', `${tall}px`);
     };
     // measured again once the width settles (a window drag would redraw every hour each frame)
@@ -1072,25 +1099,25 @@ function readouts(place, f) {
     }).observe(sec);
     // the display font wraps lines differently than the fallback
     if (document.fonts && document.fonts.status !== 'loaded') document.fonts.ready.then(lock);
-    update(null, null);
+    update(null);
     sec.append(detail);
     return { sec, update, lock };
 }
 
 // ============ 48 hours ============
 
-function hoursSection(place, f, ens0) {
+function hoursSection(place, f) {
     const rows = f.upcoming.slice(0, HOURS_SHOWN);
     if (rows.length < 2) return null;
     const sec = el('section', 'sg-hours');
     sec.setAttribute('aria-label', 'Next 48 hours');
     const wrap = el('div', 'sg-chart');
-    wrap.title = 'Line: the NBM blend for the first 36 hours, then the RRFS forecast. Band: where 8 in 10 REFS ensemble runs fall, the middle half darker. Columns: cloud cover. Arrows point the way the wind blows; longer is stronger.';
+    wrap.title = 'Line: the best estimate from the NBM blend and the REFS ensemble. Band: where the temperature lands 8 times in 10, the middle half darker, learned from how recent forecasts turned out. Columns: cloud cover. Arrows point the way the wind blows; longer is stronger.';
     const card = el('div', 'sg-card');
     card.hidden = true;
     wrap.append(card);
     sec.append(wrap);
-    let ens = ens0;
+    const ens = f.ranges.tmp;
     let redraw = () => {};
 
     const draw = () => {
@@ -1129,7 +1156,7 @@ function hoursSection(place, f, ens0) {
             const rect = svgEl('rect', { x: X(r.t) - bw / 2, y: HT, width: bw + 0.5, height: STRIP, fill: rampColor(r.tmp) }, s);
             svgTitle(rect, `${weekday(r.t)} ${hourText(r.t)} · ${deg(r.tmp)}`);
         }
-        // the ensemble's spread as a band: 8 in 10 runs, and the middle half darker
+        // the range as a band: 8 in 10, and the middle half darker
         if (ensIn.length > 1) {
             const clipId = `hc${Math.random().toString(36).slice(2, 8)}`;
             svgEl('rect', { x: L, y: 0, width: W - L - Rm, height: HT }, svgEl('clipPath', { id: clipId }, svgEl('defs', {}, s)));
@@ -1208,7 +1235,7 @@ function hoursSection(place, f, ens0) {
             const w = windText(r.dir, r.wind, r.gust);
             card.replaceChildren(el('div', 'sg-card-k', `${weekday(r.t)} ${hourText(r.t)}`),
                 el('div', 'sg-card-v', deg(r.tmp)),
-                el('div', 'sg-card-sub', [rg ? `${U.span(deg(rg.lo), deg(rg.hi))}, 8 in 10 runs.` : null,
+                el('div', 'sg-card-sub', [rg ? `8 in 10: ${U.span(deg(rg.lo), deg(rg.hi))}.` : null,
                     `${condition(r, sunAltitude(r.t, place.lat, place.lon) < -0.8).label}, ${w.startsWith('Calm') ? w.toLowerCase() : `wind ${w}`}.`].filter(Boolean).join(' ')));
             const cw = Math.min(260, W * 0.45);
             card.style.width = `${cw}px`;
@@ -1230,7 +1257,48 @@ function hoursSection(place, f, ens0) {
         const w = Math.round(e.contentRect.width);
         if (w && w !== lastW) { const first = !lastW; lastW = w; clearTimeout(timer); timer = setTimeout(draw, first ? 0 : 120); }
     }).observe(wrap);
-    return { sec, setEnsemble: e => { ens = e; if (wrap.isConnected && wrap.clientWidth) draw(); } };
+    return sec;
+}
+
+// ============ Odds ============
+// The chance of each amount by the end of the ensemble, as the days show theirs: 20 squares
+function oddsSection(f) {
+    const odds = f.raw.odds;
+    const end = odds?.times?.[odds.times.length - 1] * 1000;
+    if (!(end > Date.now() + 6 * HOUR)) return null;   // a saved forecast from long ago
+    const snowing = (odds.snow?.chance[1]?.at(-1) ?? 0) >= 0.1;
+    const blocks = [['snow', 1], ['rain', 0.1]].map(([kind, least]) => {
+        const chance = odds[kind]?.chance || {};
+        const last = a => a[a.length - 1];
+        if (!(last(chance[least] || [0]) >= 0.1)) return null;
+        const snow = kind === 'snow';
+        const box = el('div', `sg-odds-block${snow ? ' is-snow' : ''}`);
+        box.append(el('h2', 'sg-odds-h', `${snow ? 'Snow' : snowing ? 'Rain and melted snow' : 'Rain'} by ${zPart(end)}`));
+        const [lo, mid, hi] = odds[kind].range;
+        const say = v => rain(v, snow);
+        const none = lo < (snow ? 0.1 : 0.01);
+        box.append(el('p', 'sg-odds-sub', `Most likely ${mid < (snow ? 0.1 : 0.01) ? 'none' : `about ${say(mid)}`}. 8 in 10: ${none ? `up to ${say(hi)}` : U.span(say(lo), say(hi))}.`));
+        const table = el('div', 'sg-odds-rows');
+        for (const [a, by] of Object.entries(chance).sort((x, y) => x[0] - y[0])) {
+            const p = last(by);
+            if (p < 0.03 && Number(a) > least) break;
+            const n = Math.round(p * 20);
+            const sq = el('div', 'sg-squares');
+            sq.setAttribute('aria-hidden', 'true');
+            for (let i = 0; i < 20; i++) sq.append(el('i', i < n ? 'on' : ''));
+            const row = el('div', 'sg-odds-row');
+            row.append(el('span', 'sg-odds-a', `${amountText(Number(a), snow)} or more`), sq, el('b', null, percent(p)),
+                el('span', 'sg-odds-by', p >= 0.1 ? `by ${zDate(odds.times[settled(by)] * 1000, { weekday: 'short' })} ${hourText(odds.times[settled(by)] * 1000)}` : ''));
+            table.append(row);
+        }
+        box.append(table);
+        return box;
+    }).filter(Boolean);
+    if (!blocks.length) return null;
+    const sec = el('section', 'sg-odds');
+    sec.setAttribute('aria-label', 'Odds of rain and snow amounts');
+    sec.append(...blocks);
+    return sec;
 }
 
 // ============ Days ============
@@ -1241,7 +1309,7 @@ function daysSection(f) {
     const sec = el('section', 'sg-days');
     sec.setAttribute('aria-label', `${days.length} days`);
     const lowOf = d => d.lo ?? (d.key === zDay(Date.now()) ? f.temp : null) ?? d.hi;
-    const his = days.map(d => d.hi).filter(v => v != null), los = days.map(lowOf).filter(v => v != null);
+    const his = days.flatMap(d => [d.hi, d.hiRange?.[1]]).filter(v => v != null), los = days.flatMap(d => [lowOf(d), d.loRange?.[0]]).filter(v => v != null);
     const lo = Math.min(...los) - 2, hi = Math.max(...his) + 2;
     const pos = v => `${((v - lo) / (hi - lo) * 100).toFixed(2)}%`;
     const table = el('div', 'sg-daylist');
@@ -1253,7 +1321,7 @@ function daysSection(f) {
         tick.style.left = pos(v);
         scale.append(tick);
     }
-    const anySnow = days.some(d => d.snow >= 0.1);
+    const anySnow = days.some(d => d.snowy);
     axis.append(el('span'), el('span', 'sg-day-date'), el('span'), scale, el('span', 'sg-day-colh', anySnow ? 'Chance of rain or snow' : 'Chance of rain'), el('span', 'sg-day-colh sg-right', 'Amount'));
     table.append(axis);
     for (const d of days) {
@@ -1275,13 +1343,22 @@ function daysSection(f) {
             lt.style.left = pos(l);
             const ht = el('span', 'sg-day-hi', deg(d.hi));
             ht.style.left = pos(d.hi);
+            // where the low and the high land 8 times in 10
+            for (const r of [low == null ? null : d.loRange, d.hiRange]) {
+                if (!r) continue;
+                const w = el('div', `sg-day-range${r === d.hiRange ? ' is-high' : ''}`);
+                w.style.left = pos(r[0]);
+                w.style.width = `${((r[1] - r[0]) / (hi - lo) * 100).toFixed(2)}%`;
+                w.title = `${r === d.hiRange ? 'High' : 'Low'}, 8 in 10: ${U.span(deg(r[0]), deg(r[1]))}`;
+                barBox.append(w);
+            }
             barBox.append(bar, lt, ht);
         }
         const n = d.pop != null ? Math.round(d.pop / 5) : 0;
         const sq = el('div', 'sg-squares');
         sq.title = d.pop != null ? `${d.pop}% chance of ${anySnow ? 'rain or snow' : 'rain'}` : 'No chance given';
         for (let i = 0; i < 20; i++) sq.append(el('i', i < n ? 'on' : ''));
-        const snow = d.snow >= 0.1;
+        const snow = d.snowy;
         const amt = el('span', 'sg-day-amt sg-right', (d.pop ?? 0) >= 30 && (snow || d.qpf >= 0.01) ? `${rain(snow ? d.snow : d.qpf, snow)}${snow ? ' snow' : ''}` : '');
         row.append(name, date, look, barBox, sq, amt, dayMore(d, f));
         row.tabIndex = 0;
@@ -1293,6 +1370,7 @@ function daysSection(f) {
         table.append(row);
     }
     sec.append(table);
+    if (days.some(d => d.hiRange)) sec.append(el('p', 'sg-days-key', 'Thin lines: where the high (above the bar) and the low (below it) land 8 times in 10.'));
     return sec;
 }
 
@@ -1304,7 +1382,7 @@ function dayMore(d, f) {
     // today: the hours still ahead
     const today = d.key === zDay(Date.now());
     const hrs = f.rows.filter(r => zDay(r.t) === d.key && (!today || r.t + HOUR > Date.now()));
-    const snow = d.snow >= 0.1;
+    const snow = d.snowy;
     // hour by hour only where the hourly forecast reaches the day's end and (but today) starts at its start;
     // otherwise the day's overview
     if (hrs.length && (today || zDay(hrs[0].t - HOUR) !== d.key) && zDay(hrs[hrs.length - 1].t + HOUR) !== d.key) {
@@ -1356,6 +1434,10 @@ function dayMore(d, f) {
         else if ((d.pop ?? 0) < 20) stat('Rain', 'Dry');
         inner.append(stats);
     }
+    if (d.hiRange || d.loRange || (!snow && d.snow >= 0.1)) {
+        const say = (k, v, r) => (v == null || !r ? '' : `${k} ${deg(v)}, 8 in 10: ${U.span(deg(r[0]), deg(r[1]))}. `);
+        inner.append(el('p', 'sg-day-odds', `${say('High', d.hi, d.hiRange)}${say('Low', d.lo, d.loRange)}${!snow && d.snow >= 0.1 ? `With ${rain(d.snow, true)} of snow in it.` : ''}`));
+    }
     box.append(inner);
     return box;
 }
@@ -1376,9 +1458,8 @@ const PLUMES = [
 ];
 const HALF_HOUR = 1800000;
 
-function plumePanel(f) {
-    const st = f.raw.station;
-    if (!st || st.km > ENSEMBLE_MAX_KM) return null;
+function plumePanel(place, f) {
+    if (!f.raw.hourly?.range_run) return null;   // the ensemble does not reach here, or is not in yet
     const sec = el('section', 'plume-panel');
     sec.setAttribute('aria-label', 'Ensemble plumes');
     const head = el('div', 'panel-head');
@@ -1389,18 +1470,18 @@ function plumePanel(f) {
     const chart = el('div', 'plume-chart');
     const legend = el('div', 'plume-legend');
     const foot = el('div', 'panel-foot');
-    const more = el('a', 'text-link', `Full plumes for ${st.id}`);
-    more.href = `/plumes?station=${encodeURIComponent(st.id)}&model=refs${zone ? `&tz=${encodeURIComponent(zone)}` : ''}`;
-    foot.append(el('span', null, `REFS ensemble at ${st.id}, ${st.km} km away`), more);
+    const more = el('a', 'text-link', 'Full plumes');
+    more.href = `/plumes?${new URLSearchParams({ at: `${place.lat.toFixed(3)},${place.lon.toFixed(3)}`, name: place.here ? 'My location' : place.name, ...(zone ? { tz: zone } : {}) })}`;
+    foot.append(el('span', null, 'Every REFS member at this spot'), more);
     sec.append(head, trend, readout, chart, legend, foot);
 
-    const latest = getLatestRunWithDate('refs');
-    const cycles = [latest, previousCycle('refs', latest.date, latest.run, 1), previousCycle('refs', latest.date, latest.run, 2)];
+    const latest = ensembleRun(f);
+    const cycles = [latest, previousCycle(latest.date, latest.run, 1), previousCycle(latest.date, latest.run, 2)];
     let active = -1;
     const show = async i => {
         active = i;
         [...tabs.children].forEach((b, k) => b.setAttribute('aria-pressed', String(k === i)));
-        const [d, ...prev] = await Promise.all(cycles.map(c => refsSeries(st, PLUMES[i].param, c)));
+        const [d, ...prev] = await Promise.all(cycles.map(c => refsSeries(place, PLUMES[i].param, c)));
         if (active !== i || !sec.isConnected) return;
         chart.replaceChildren();
         trend.textContent = '';
@@ -1413,7 +1494,7 @@ function plumePanel(f) {
         };
         const prevs = prev.map((p, k) => { const mean = p && since(p); return mean && { label: `${cycles[k + 1].run}Z`, mean }; }).filter(Boolean);
         drawPlume(chart, readout, d, PLUMES[i], prevs);
-        legend.replaceChildren(...[['mean', `${latest.run}Z mean`], ['det', 'RRFS'], ...prevs.map((p, k) => [`prev prev${k}`, p.label])]
+        legend.replaceChildren(...[['mean', `${latest.run}Z best estimate`], ['mem', 'Members'], ['det', 'RRFS'], ...prevs.map((p, k) => [`prev prev${k}`, p.label])]
             .map(([cls, text]) => { const e = el('span', `key key-${cls.split(' ')[0]} ${cls}`); e.append(el('i'), el('span', null, text)); return e; }));
         // Trend: the mean against the previous run over the hours both cover
         if (prevs[0]) {
@@ -1445,7 +1526,7 @@ function plumePanel(f) {
         if (lastW && w !== lastW && active >= 0) { clearTimeout(timer); timer = setTimeout(() => show(active), 150); }
         lastW = w;
     }).observe(chart);
-    refsSeries(st, 'Total-SNO').then(d => {
+    refsSeries(place, 'Total-SNO', latest).then(d => {
         if (!d || !sec.isConnected) return;
         const most = Math.max(...d.Mean.map(m => m.p90), ...d.RRFS.map(p => p.y ?? 0));
         if (most >= 0.1) snowBtn.hidden = false;
@@ -1463,7 +1544,8 @@ function drawPlume(box, readout, d, spec, prevs) {
     const x0 = mean[0].x, x1 = mean[mean.length - 1].x;
     const det = d.RRFS.filter(p => p.x >= x0 - HOUR && p.x <= x1 + HOUR && p.y != null);
     const c = v => spec.conv(v);
-    const vals = [...mean.flatMap(m => [c(m.p10), c(m.p90)]), ...det.map(p => c(p.y)),
+    const mem = d.members.map(m => m.filter(p => p.x >= x0 && p.x <= x1));
+    const vals = [...mean.flatMap(m => [c(m.p10), c(m.p90)]), ...det.map(p => c(p.y)), ...mem.flat().map(p => c(p.y)),
         ...prevs.flatMap(p => p.mean.filter(m => m.x >= x0 && m.x <= x1).map(m => c(m.y)))];
     let lo = Math.min(...vals), hi = Math.max(...vals);
     const pad = (hi - lo) * 0.12 || 1;
@@ -1491,6 +1573,11 @@ function drawPlume(box, readout, d, spec, prevs) {
     area('p10', 'p90', 'plume-outer');
     area('p25', 'p75', 'plume-inner');
     if (paint) s.querySelectorAll('.plume-outer, .plume-inner').forEach(b => { b.style.fill = paint; });
+    for (const m of mem) {
+        if (m.length < 2) continue;
+        const line = svgEl('path', { d: monotonePath(m.map(p => [X(p.x), Y(c(p.y))])), class: 'plume-mem' }, s);
+        if (paint) line.style.stroke = paint;
+    }
     const clipT = p => p.x >= x0 && p.x <= x1;
     prevs.slice().reverse().forEach((p, k) => {
         const pts = p.mean.filter(clipT).map(m => [X(m.x), Y(c(m.y))]);
@@ -1515,7 +1602,7 @@ function drawPlume(box, readout, d, spec, prevs) {
         dot.setAttribute('cy', Y(c(m)));
         const r = interp(det, t);
         const when = `${zDate(t, { weekday: 'short' })} ${timeOf(t)}`;
-        readout.replaceChildren(el('b', null, when), el('span', null, `Mean ${spec.fmt(c(m))}`),
+        readout.replaceChildren(el('b', null, when), el('span', null, `Best estimate ${spec.fmt(c(m))}`),
             el('span', null, `8 in 10: ${U.span(spec.fmt(c(interp(mean, t, 'p10'))), spec.fmt(c(interp(mean, t, 'p90'))))}`),
             ...(r != null ? [el('span', 'det', `RRFS ${spec.fmt(c(r))}`)] : []),
             ...prevs.map(p => { const v = interp(p.mean, t); return v == null ? null : el('span', 'prev', `${p.label} ${spec.fmt(c(v))}`); }).filter(Boolean));
@@ -1585,8 +1672,8 @@ function placeFooter(place, f) {
     const foot = el('footer', 'sg-foot');
     const src = [];
     if (f.obs) src.push(`Observed ${timeOf(f.obs.time * 1000)}, NOAA RTMA`);
-    if (f.raw.hourly) src.push(`Hours: ${f.raw.hourly.blend_run ? `NBM ${f.raw.hourly.blend_run.slice(8)}Z, then ` : ''}RRFS ${f.raw.hourly.run.slice(8)}Z`);
-    if (f.raw.station) src.push(`Ensemble: REFS at ${f.raw.station.id}`);
+    if (f.raw.hourly) src.push(`Hours: ${f.raw.hourly.blend_run ? `NBM ${f.raw.hourly.blend_run.slice(8)}Z, ` : ''}RRFS ${f.raw.hourly.run.slice(8)}Z`);
+    if (f.raw.hourly?.range_run) src.push(`Ranges and odds: REFS ${f.raw.hourly.range_run.slice(8)}Z`);
     if (f.raw.daily_run) src.push(`Days: NBM ${f.raw.daily_run.slice(8)}Z`);
     foot.append(el('span', null, src.join(' · ')));
     const links = el('span', 'sg-foot-links');
@@ -1698,7 +1785,7 @@ function renderDetail(body, key, place, f) {
             ? seriesChart(hrs, [], { fmt: v => rain(v), bars: { get: r => r.qpf, snow: r => r.snowy, text: r => precipText(r.qpf, r.snow, r.snowy) }, zero: true })
             : el('p', 'series-readout', 'Dry for the next 48 hours.'),
         rowsList(f.days.slice(0, 11).map(d => {
-            const amt = d.snow >= 0.1 ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : 'dry';
+            const amt = d.snowy ? `${rain(d.snow, true)} snow` : d.qpf >= 0.01 ? rain(d.qpf) : 'dry';
             return [weekday(d.t), d.pop != null ? `${d.pop}% · ${amt}` : cap(amt)];
         }))],
     }[key];

@@ -3,23 +3,28 @@
  */
 
 import {
-    CONFIG, MODELS, store, isRetired, getLatestRunWithDate, previousCycle,
+    CONFIG, RUNS, READY_LAG_HOURS, store, getLatestRunWithDate, previousCycle,
     isMobile, setWindUnit, getWindUnit, convertWind, formatValue, cycleEpoch
 } from './config.js?v=__V__';
-import { fetchModelData, hasSnowForecast, getEnsembleStats } from './api.js?v=__V__';
-import { createChart, toggleCore, destroyAllCharts, exportChartPng, setStationZone, zone, urlZone } from './charts.js?v=__V__';
+import { fetchRun, hasSnowForecast, getEnsembleStats } from './api.js?v=__V__';
+import { createChart, toggleCore, destroyAllCharts, exportChartPng, setZone, zone } from './charts.js?v=__V__';
 import { applySiteSettings } from './site.js?v=__V__';
 
 // ============ State ============
-function initialModel() {
-    const saved = store.get('sref-model');
-    if (MODELS[saved] && !isRetired(saved)) return saved;
-    return isRetired('sref') ? 'refs' : 'sref';
+// A place is an airport or any spot: {path: 'JFK' | '40.713,-74.006', label, tz (once known)}
+const PLACE_KEY = 'wx-plume-place';
+const airport = code => ({ path: code, label: code });
+const spot = (lat, lon, name) => ({ path: `${lat.toFixed(3)},${lon.toFixed(3)}`, label: name || `${lat.toFixed(2)}, ${lon.toFixed(2)}` });
+function savedPlace() {
+    try {
+        const p = JSON.parse(store.get(PLACE_KEY));
+        if (p?.path && p.label) return p;
+    } catch { /* none saved */ }
+    return airport(store.get('sref-last-station') || 'JFK');
 }
 
 const state = {
-    model: initialModel(),
-    station: store.get('sref-last-station') || 'JFK',
+    place: savedPlace(),
     date: null,
     run: null,
     data: {},                      // param -> ensemble data for the shown run
@@ -28,9 +33,10 @@ const state = {
     previousRuns: {},              // run hour -> { param: data } for the preceding cycles
     visibleRuns: {},               // run hour -> overlay shown (default: shown)
     // Bands are the only legible default at phone widths
-    chartViewMode: store.get('sref-chart-view-mode') || (isMobile() ? 'bands' : 'spaghetti'),
+    chartViewMode: store.get('wx-plume-mode') || (isMobile() ? 'bands' : 'both'),
     load: null,                    // AbortController of the load in progress
     following: true,               // showing the latest run: auto-advance to new ones
+    behind: false,                 // the latest run was not out yet: showing the one before it
 };
 
 const COMPARE_CYCLES = 3;
@@ -53,37 +59,42 @@ function setPressed(buttons, isOn) {
 
 // ============ Initialization ============
 function init() {
-    for (const id of ['pageTitle', 'mainContent', 'stationBtns', 'customStation', 'dateInput', 'runSelect',
+    for (const id of ['pageTitle', 'mainContent', 'stationBtns', 'placeInput', 'placeResults', 'dateInput', 'runSelect',
         'timeDisplay', 'reloadBtn', 'weatherSummary', 'trendText', 'status', 'lastUpdate', 'nextRun', 'helpDialog']) {
         elements[id] = $(id);
     }
     elements.defaultTitle = elements.pageTitle.textContent.trim();
 
-    // Share links carry model/station and, when pinned, run/date
+    // Share links carry the place (?at=lat,lon&name= or ?station=) and, when pinned, run/date
     const url = new URLSearchParams(location.search);
-    if (MODELS[url.get('model')]) state.model = url.get('model');
-    if (/^[A-Za-z]{3,4}$/.test(url.get('station') || '')) state.station = url.get('station').toUpperCase();
-    const latest = getLatestRunWithDate(state.model);
-    state.run = MODELS[state.model].runs.includes(url.get('run')) ? url.get('run') : latest.run;
-    state.date = /^\d{4}-\d{2}-\d{2}$/.test(url.get('date') || '') ? url.get('date') : latest.date;
+    const at = /^(-?\d{1,2}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)$/.exec(url.get('at') || '');
+    if (at) state.place = { ...spot(Number(at[1]), Number(at[2]), (url.get('name') || '').slice(0, 60)), tz: url.get('tz') };
+    else if (/^[A-Za-z]{3,4}$/.test(url.get('station') || '')) state.place = airport(url.get('station').toUpperCase());
+    Object.assign(state, getLatestRunWithDate());
+    // (a link from the SREF days names one of its runs, at 03, 09, 15 or 21Z: the latest instead)
+    if (RUNS.includes(url.get('run')) && /^\d{4}-\d{2}-\d{2}$/.test(url.get('date') || '')) {
+        Object.assign(state, { run: url.get('run'), date: url.get('date') });
+    }
 
-    elements.customStation.value = store.get('sref-custom-station') || '';
     elements.dateInput.max = new Date().toISOString().slice(0, 10);
 
-    document.querySelectorAll('#modelBtns button').forEach(b =>
-        b.addEventListener('click', () => handleModelChange(b.dataset.model)));
     elements.stationBtns.addEventListener('click', e => {
-        if (e.target.dataset.val) selectStation(e.target.dataset.val);
+        if (e.target.dataset.val) selectPlace(airport(e.target.dataset.val));
     });
-    elements.customStation.addEventListener('keydown', e => { if (e.key === 'Enter') handleCustomStation(); });
-    $('customStationBtn').addEventListener('click', handleCustomStation);
+    $('placeForm').addEventListener('submit', e => { e.preventDefault(); searchPlace(); });
+    elements.placeInput.addEventListener('input', () => { elements.placeResults.hidden = true; });
+    elements.placeInput.addEventListener('focus', () => elements.placeInput.select());
+    document.addEventListener('click', e => { if (!e.target.closest('#placeForm')) elements.placeResults.hidden = true; });
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') elements.placeResults.hidden = true; });
     elements.dateInput.addEventListener('change', e => {
         if (!e.target.value) return;
         state.date = e.target.value;
+        state.behind = false;
         loadAllCharts();
     });
     elements.runSelect.addEventListener('change', e => {
         state.run = e.target.value;
+        state.behind = false;
         loadAllCharts();
     });
     elements.reloadBtn.addEventListener('click', loadAllCharts);
@@ -146,81 +157,74 @@ function renderStationButtons(stations) {
     for (const s of stations) {
         const b = Object.assign(document.createElement('button'), { textContent: s });
         b.dataset.val = s;
-        elements.stationBtns.insertBefore(b, elements.customStation);
+        elements.stationBtns.append(b);
     }
     syncControls();
 }
 
 /** Reflect state in the header controls and the address bar. */
 function syncControls() {
-    const model = MODELS[state.model];
-    setPressed(document.querySelectorAll('#modelBtns button'), b => b.dataset.model === state.model);
-    setPressed(elements.stationBtns.querySelectorAll('button[data-val]'), b => b.dataset.val === state.station);
-    elements.runSelect.replaceChildren(...model.runs.map(r => new Option(`${r}Z`, r)));
+    setPressed(elements.stationBtns.querySelectorAll('button[data-val]'), b => b.dataset.val === state.place.path);
+    if (document.activeElement !== elements.placeInput) elements.placeInput.value = state.place.label;
+    elements.runSelect.replaceChildren(...RUNS.map(r => new Option(`${r}Z`, r)));
     elements.runSelect.value = state.run;
     elements.dateInput.value = state.date;
 
     // The address bar pins run/date only when they aren't the latest, so a
     // reload or bookmark keeps following new runs
-    const latest = getLatestRunWithDate(state.model);
-    state.following = latest.run === state.run && latest.date === state.date;
+    const latest = getLatestRunWithDate();
+    state.following = state.behind || (latest.run === state.run && latest.date === state.date);
     history.replaceState(null, '', shareUrl(!state.following));
 }
 
 // ============ New runs ============
 let probing = false;
 let lastProbe = 0;
-const PROBE_INTERVAL = 5 * 60000;  // REFS probes can start a server-side build
+const PROBE_INTERVAL = 5 * 60000;  // a probe can start a server-side build
 
 /**
  * While the latest run is on screen, move to the next one once it's out.
- * "Ready" is an estimate, so probe one param first: never swap a good run
- * for an empty one.
+ * "Ready" is an estimate, so ask for it first: never swap a good run for an
+ * empty one.
  */
 async function checkForNewRun() {
     elements.dateInput.max = new Date().toISOString().slice(0, 10);
     if (document.hidden || !state.following || probing || Date.now() - lastProbe < PROBE_INTERVAL) return;
-    const { model, station } = state;
-    const latest = getLatestRunWithDate(model);
+    const { place } = state;
+    const latest = getLatestRunWithDate();
     if (latest.run === state.run && latest.date === state.date) return;
     probing = true;
     lastProbe = Date.now();
     try {
-        const data = await fetchModelData(MODELS[model].apiBase, station, latest.run, 'Total-QPF', latest.date);
+        await fetchRun(place.path, latest.run, latest.date);
         // The user may have moved on while the probe ran
-        if (!data || !state.following || state.model !== model || state.station !== station) return;
-        Object.assign(state, latest);
+        if (!state.following || state.place !== place) return;
+        Object.assign(state, latest, { behind: false });
         loadAllCharts();
     } catch { /* not published yet: try again next minute */ }
     finally { probing = false; }
 }
 
-/** "Next run 21Z ~8:20 PM" from the model's cycle spacing and ready lag */
+/** "Next run 18Z ~5:00 PM" from the cycle spacing and ready lag */
 function renderNextRun() {
-    const model = MODELS[state.model];
-    const latest = getLatestRunWithDate(state.model);
-    const next = previousCycle(state.model, latest.date, latest.run, -1);
+    const latest = getLatestRunWithDate();
+    const next = previousCycle(latest.date, latest.run, -1);
     const cycle = cycleEpoch(next.date, next.run);
-    if (model.retiredAt && cycle >= model.retiredAt) {
-        elements.nextRun.textContent = `${model.label} retired`;
-        return;
-    }
     // Rounded to 5 min: the lag is an estimate, not a schedule
-    const readyAt = new Date(Math.round((cycle + model.readyLagHours * 3600000) / 300000) * 300000);
+    const readyAt = new Date(Math.round((cycle + READY_LAG_HOURS * 3600000) / 300000) * 300000);
     elements.nextRun.textContent = `Next ${next.run}Z ~${readyAt.toLocaleTimeString('en-US', {
         hour: 'numeric', minute: '2-digit', timeZone: zone, timeZoneName: 'short'
     })}`;
 }
 
 function shareUrl(pinRun = true) {
-    const p = new URLSearchParams({ model: state.model, station: state.station });
-    const tz = urlZone(state.station);
-    if (tz) p.set('tz', tz);
+    const { path, label, tz } = state.place;
+    const p = new URLSearchParams(path.includes(',') ? { at: path, name: label, ...(tz ? { tz } : {}) } : { station: path });
     if (pinRun) {
         p.set('run', state.run);
         p.set('date', state.date);
     }
-    return `${location.pathname}?${p}`;
+    return `${location.pathname}?${p}`.replace(/%2C/g, ',');
 }
 
 async function shareLink() {
@@ -237,26 +241,42 @@ async function shareLink() {
 }
 
 // ============ Event Handlers ============
-function handleModelChange(model) {
-    if (!MODELS[model] || model === state.model) return;
-    state.model = model;
-    store.set('sref-model', model);
-    Object.assign(state, getLatestRunWithDate(model));
+function selectPlace(place) {
+    elements.placeResults.hidden = true;
+    elements.placeInput.blur();
+    state.place = place;
+    store.set(PLACE_KEY, JSON.stringify(place));
     loadAllCharts();
 }
 
-function selectStation(station) {
-    state.station = station;
-    store.set('sref-last-station', station);
-    loadAllCharts();
-}
-
-function handleCustomStation() {
-    const input = elements.customStation;
-    input.value = input.value.trim().toUpperCase();
-    if (!input.value || !input.reportValidity()) return;
-    store.set('sref-custom-station', input.value);
-    selectStation(input.value);
+/** An airport code goes straight there; anything else is looked up, and asked about when it is not one place */
+async function searchPlace() {
+    const text = elements.placeInput.value.trim();
+    if (text.length < 2 || text === state.place.label) return;
+    const show = (...nodes) => { elements.placeResults.replaceChildren(...nodes); elements.placeResults.hidden = false; };
+    const note = t => Object.assign(document.createElement('p'), { textContent: t });
+    show(note('Searching…'));
+    try {
+        const at = /^(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)$/.exec(text);
+        if (at) return selectPlace(spot(Number(at[1]), Number(at[2])));
+        if (/^[A-Za-z]{3,4}$/.test(text) && (await fetch(`/api/place/${text}`)).ok) return selectPlace(airport(text.toUpperCase()));
+        const res = await fetch(`/api/geocode?q=${encodeURIComponent(text)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const found = (await res.json()).slice(0, 6);
+        if (elements.placeInput.value.trim() !== text) return;
+        if (!found.length) return show(note('Nothing found. Try a city and state, a ZIP code or an airport code.'));
+        const go = r => selectPlace(spot(r.lat, r.lon, r.name));
+        if (found.length === 1) return go(found[0]);
+        show(...found.map(r => {
+            const b = Object.assign(document.createElement('button'), { type: 'button', textContent: r.name, title: r.detail || r.name });
+            b.append(Object.assign(document.createElement('small'), { textContent: r.detail || '' }));
+            b.addEventListener('click', () => go(r));
+            return b;
+        }));
+        elements.placeResults.querySelector('button').focus();
+    } catch {
+        show(note('Place search is unavailable. Airport codes and "lat,lon" still work.'));
+    }
 }
 
 // ============ Header ============
@@ -280,6 +300,15 @@ function setStatus(text, busy = false) {
 }
 
 // ============ Layout ============
+const LINES = [
+    { key: 'MEM', label: 'Members', tooltip: 'The five REFS members, each its own forecast' },
+    { key: 'RRFS', label: 'RRFS', tooltip: 'The deterministic RRFS run (dashed)' },
+    { key: 'Mean', label: 'Best', tooltip: 'Best estimate, and the range it lands in 8 times in 10' },
+];
+
+const zoneName = () => new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'longGeneric' }).formatToParts(new Date())
+    .find(p => p.type === 'timeZoneName').value;
+
 function buildLayout() {
     destroyAllCharts();
     pendingRenders.clear();
@@ -292,10 +321,6 @@ function buildLayout() {
     sections.push({ id: 'temp-section', title: 'Temperature', params: ['3hrly-TMP'] });
     sections.push({ id: 'precip-section', title: 'Precipitation', params: ['Total-QPF', '3hrly-QPF'], viewType: 'precip' });
     sections.push({ id: 'wind-section', title: 'Wind', params: ['3h-10mWND'] });
-
-    const model = MODELS[state.model];
-    // REFS stats come from the mean +/- spread band, not member extremes
-    const [hiLabel, loLabel] = state.model === 'refs' ? ['P90', 'P10'] : ['Max', 'Min'];
 
     elements.mainContent.innerHTML = sections.map(section => {
         const view = state.currentView[section.viewType];
@@ -311,11 +336,14 @@ function buildLayout() {
                             <button class="${view === '3h' ? 'active' : ''}" aria-pressed="${view === '3h'}" data-view="3h">3-Hour</button>
                         </div>
                     ` : ''}
-                    <div class="mean-legend"><div class="mean-line"></div> Ensemble Mean</div>
+                    <div class="mean-legend"><div class="mean-line"></div> Best estimate</div>
                 </div>
                 ${section.params.map((param, idx) => {
             const info = CONFIG.params[param];
             const isWind = info.type === 'wind';
+            // 3-hour snow has no learned range: what the runs say instead
+            const ranged = param !== '3hrly-SNO';
+            const [loLabel, hiLabel, midLabel] = ranged ? ['1 in 10 below', '1 in 10 above', 'Best estimate'] : ['Lowest run', 'Highest run', 'Average'];
             return `
                         <div class="chart-card ${section.featured && idx === 0 ? 'featured' : ''}"
                              id="card-${param}" data-param="${param}" data-type="${info.type}" ${param !== activeParam ? 'hidden' : ''}>
@@ -328,8 +356,8 @@ function buildLayout() {
                                         </div>` : `<div class="chart-subtitle">${info.unit}</div>`}
                                 </div>
                                 <div class="chart-actions">
-                                    ${model.cores.map(core => `
-                                        <button class="active tooltip-trigger" aria-pressed="true" data-core="${core.key}" data-param="${param}" data-tooltip="${core.tooltip.replace('red lines', 'solid lines').replace('blue lines', 'dashed lines')}">${core.label || core.key}</button>
+                                    ${LINES.map(line => `
+                                        <button class="active tooltip-trigger" aria-pressed="true" data-core="${line.key}" data-param="${param}" data-tooltip="${line.tooltip}">${line.label}</button>
                                     `).join('')}
                                 </div>
                             </div>
@@ -340,9 +368,9 @@ function buildLayout() {
                                 </div>
                                 <canvas id="chart-${param}" role="img" aria-label="${info.name} ensemble plume"></canvas>
                             </div>
-                            <div class="axis-label">Forecast Time (Eastern)</div>
+                            <div class="axis-label">Forecast time (${zoneName()})</div>
                             <div class="summary-row" id="summary-${param}" hidden>
-                                ${[['mean', `Mean ${param.startsWith('Total') ? 'Total' : 'Peak'}`], ['max', hiLabel], ['min', loLabel], ['spread', 'Spread']]
+                                ${[['mean', `${midLabel}${param.startsWith('Total') ? '' : ', peak'}`], ['min', loLabel], ['max', hiLabel], ['spread', 'Spread']]
                     .map(([key, label]) => `
                                     <div class="summary-item">
                                         <span class="summary-label">${label}</span>
@@ -382,10 +410,9 @@ function attachEventHandlers() {
 
     document.querySelectorAll('.download-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-            const label = MODELS[state.model].label;
             exportChartPng(btn.dataset.param,
-                `${label} • ${state.station} • ${state.run}Z ${state.date}`,
-                `${label}_${state.station}_${state.date}_${state.run}Z_${btn.dataset.param}`);
+                `REFS • ${state.place.label} • ${state.run}Z ${state.date}`,
+                `REFS_${state.place.label.replace(/[^\w-]+/g, '-')}_${state.date}_${state.run}Z_${btn.dataset.param}`);
         });
     });
 
@@ -403,7 +430,7 @@ function attachEventHandlers() {
 }
 
 // ============ Lazy Chart Rendering ============
-// Fetching is cheap (cached JSON) but instantiating 26-line charts is not:
+// Fetching is cheap (cached JSON) but instantiating the charts is not:
 // charts below the fold render when they scroll near the viewport.
 const pendingRenders = new Map(); // param -> data
 let chartObserver = null;
@@ -455,39 +482,43 @@ async function loadAllCharts() {
     state.load?.abort();
     const load = state.load = new AbortController();
     const { signal } = load;
-    const { model, station, run, date } = state;
-    setStationZone(station);
+    const { place, run, date } = state;
+    if (place.tz) setZone(place.tz);
     updateTimeDisplay();
-    const label = MODELS[model].label;
-    const fetchParam = param => fetchModelData(MODELS[model].apiBase, station, run, param, date, signal);
+    // The place's own time zone, needed before anything is drawn with a time on it
+    const located = place.tz ? null : fetch(`/api/place/${place.path}`, { signal }).then(r => (r.ok ? r.json() : null)).catch(() => null);
 
     syncControls();
     state.data = {};
     state.previousRuns = {};
     elements.trendText.textContent = '';
     setStatus('Loading…', true);
-    const stopProgress = model === 'refs' ? watchRefsProgress(run, date, signal) : () => {};
-
-    // Request everything at once: the snow check decides the layout and the
-    // rest are usually cache hits by then
-    const requests = Object.fromEntries(CONFIG.snowOrder.map(p => [p, fetchParam(p)]));
-    Object.values(requests).forEach(r => r.catch(() => {}));  // unused ones may fail quietly
+    const stopProgress = watchProgress(run, date, signal);
 
     try {
-        const snow = await requests['Total-SNO'].catch(() => null);
+        let failure = null;
+        const [all, where] = await Promise.all([fetchRun(place.path, run, date, signal).catch(err => { failure = err; return null; }), located]);
         if (signal.aborted) return;
-        state.hasSnow = hasSnowForecast(snow);
+        if (where?.tz) {
+            place.tz = where.tz;
+            setZone(where.tz);
+            updateTimeDisplay();
+        }
+        // The newest run can be later than usual: the one before it until it is out
+        const latest = getLatestRunWithDate();
+        if (!all && !state.behind && run === latest.run && date === latest.date) {
+            Object.assign(state, previousCycle(date, run), { behind: true });
+            return loadAllCharts();
+        }
+        state.hasSnow = hasSnowForecast(all?.['Total-SNO']);
         renderTitle();
         buildLayout();
         renderComparisonControls();
 
         const params = state.hasSnow ? CONFIG.snowOrder : CONFIG.defaultOrder;
-        const results = await Promise.all(params.map(p => loadChart(p, requests[p], signal)));
-        if (signal.aborted) return;
-
-        const ok = results.some(Boolean);
-        setStatus(ok ? `${label} • ${station} • ${run}Z ${date}`
-            : `No ${label} data for ${station} ${run}Z ${date}. The run may not be published yet.`);
+        const ok = params.map(p => showChart(p, all?.[p], failure)).some(Boolean);
+        setStatus(ok ? `REFS • ${place.label} • ${run}Z ${date}`
+            : `No REFS data for ${place.label}, ${run}Z ${date}. REFS covers the lower 48 and Hawaii; this run may not be out, or be too old to fetch.`);
         renderNextRun();
         elements.lastUpdate.textContent = `Updated ${new Date().toLocaleTimeString('en-US', {
             hour: 'numeric', minute: '2-digit', timeZone: zone, timeZoneName: 'short'
@@ -495,28 +526,23 @@ async function loadAllCharts() {
         updateWeatherSummary(ok);
         if (!ok) return $('ptypeStrip')?.remove();
 
-        loadPtypeStrip(model === 'refs' ? fetchParam('ptype') : null, signal);
-        fetchPreviousRuns(signal);
+        showPtypeStrip(all.ptype);
+        fetchPreviousRuns(place, signal);
     } finally {
         stopProgress();
     }
 }
 
-async function loadChart(param, request, signal) {
-    try {
-        const data = await request;
-        if (signal.aborted) return null;
-        if (!data || Object.keys(data).length === 0) throw new Error('No data available');
+function showChart(param, data, failure) {
+    if (data && Object.keys(data).length > 0) {
         state.data[param] = data;
         renderChart(param, data);
-        return data;
-    } catch (err) {
-        if (signal.aborted) return null;
-        const label = Object.assign(document.createElement('span'), { className: 'error', textContent: 'No data' });
-        const detail = Object.assign(document.createElement('small'), { className: 'error-detail', textContent: err.message });
-        $(`loading-${param}`)?.replaceChildren(label, detail);
-        return null;
+        return true;
     }
+    const label = Object.assign(document.createElement('span'), { className: 'error', textContent: 'No data' });
+    const detail = Object.assign(document.createElement('small'), { className: 'error-detail', textContent: failure?.message || 'Nothing for this place' });
+    $(`loading-${param}`)?.replaceChildren(label, detail);
+    return false;
 }
 
 function updateSummary(param, data) {
@@ -533,21 +559,15 @@ function updateSummary(param, data) {
     summaryEl.hidden = false;
 }
 
-/**
- * While a REFS cycle is being built server-side (a cold cycle streams
- * ~350MB upstream), show what the extractor is doing. Returns a stop fn.
- */
-function watchRefsProgress(run, date, signal) {
+/** While a run is being built server-side, show how far along it is. Returns a stop fn. */
+function watchProgress(run, date, signal) {
     let stopped = false;
     const timer = setInterval(async () => {
         try {
             const p = await (await fetch(`/api/refs/status/${run}?date=${date}`, { signal })).json();
             // A response landing after loading finished must not repaint the final status
             if (stopped || signal.aborted || !p.busy) return;
-            const parts = [];
-            if (p.soundings && p.soundings !== 'done') parts.push(`soundings ${p.soundings}`);
-            if (p.ensemble && p.ensemble !== 'done') parts.push(`ensemble ${p.ensemble}`);
-            setStatus(`Building REFS ${run}Z: ${parts.join(' · ') || 'finishing'} (${p.elapsed}s)`, true);
+            setStatus(`Fetching the ${run}Z run: ${p.of ? `${Math.round(p.done / p.of * 100)}%` : 'starting'} (${p.elapsed}s)`, true);
         } catch { /* status is best-effort */ }
     }, 1000);
     return () => { stopped = true; clearInterval(timer); };
@@ -556,7 +576,7 @@ function watchRefsProgress(run, date, signal) {
 // ============ Run Comparison ============
 /** The cycles before the one shown, most recent first */
 function comparisonCycles() {
-    return Array.from({ length: COMPARE_CYCLES }, (_, i) => previousCycle(state.model, state.date, state.run, i + 1));
+    return Array.from({ length: COMPARE_CYCLES }, (_, i) => previousCycle(state.date, state.run, i + 1));
 }
 
 function getOverlayData(param) {
@@ -578,8 +598,8 @@ function renderComparisonControls() {
     }
 
     const modes = [
-        ['spaghetti', 'Lines', 'Show individual ensemble member lines'],
-        ['bands', 'Bands', 'Show confidence bands (P10-P90)'],
+        ['spaghetti', 'Lines', 'Show every run as a line'],
+        ['bands', 'Bands', 'Show the range it lands in 8 times in 10'],
         ['both', 'Both', 'Show both lines and bands'],
     ];
     controls.innerHTML = `
@@ -602,16 +622,8 @@ function renderComparisonControls() {
     `;
 
     controls.querySelectorAll('input').forEach(input => {
-        input.addEventListener('change', async () => {
+        input.addEventListener('change', () => {
             state.visibleRuns[input.value] = input.checked;
-            const { signal } = state.load;
-            if (input.checked) {
-                // Only the trend param is prefetched while every overlay is off
-                const cycle = comparisonCycles().find(c => c.run === input.value);
-                if (!cycle) return;  // control from a superseded model/run
-                await ensureRunData(cycle, Object.keys(state.data), signal);
-                if (signal.aborted) return;
-            }
             rebuildCharts();
         });
     });
@@ -620,23 +632,11 @@ function renderComparisonControls() {
         btn.addEventListener('click', () => {
             if (btn.dataset.mode === state.chartViewMode) return;
             state.chartViewMode = btn.dataset.mode;
-            store.set('sref-chart-view-mode', state.chartViewMode);
+            store.set('wx-plume-mode', state.chartViewMode);
             setPressed(controls.querySelectorAll('.mode-btn'), b => b === btn);
             rebuildCharts();
         });
     });
-}
-
-async function ensureRunData({ run, date }, params, signal) {
-    // Bound to this load's object: a superseded load can't write into the next one's
-    const bucket = state.previousRuns[run] ??= {};
-    const api = MODELS[state.model].apiBase;
-    await Promise.all(params.filter(p => !bucket[p]).map(async (param) => {
-        try {
-            const data = await fetchModelData(api, state.station, run, param, date, signal);
-            if (data && Object.keys(data).length > 0) bucket[param] = data;
-        } catch { /* that cycle/param isn't available */ }
-    }));
 }
 
 function caret(dir) {
@@ -648,27 +648,26 @@ function caret(dir) {
 
 const trendParam = () => state.hasSnow ? 'Total-SNO' : 'Total-QPF';
 
-async function fetchPreviousRuns(signal) {
+async function fetchPreviousRuns(place, signal) {
     const cycles = comparisonCycles();
-    // With every overlay turned off only the summary trend
-    // needs previous-run data: one param instead of six per run
-    const anyVisible = cycles.some(c => isRunVisible(c.run));
-    const params = anyVisible ? Object.keys(state.data) : [trendParam()];
-    await Promise.all(cycles.map(c => ensureRunData(c, params, signal)));
+    await Promise.all(cycles.map(async ({ run, date }) => {
+        const all = await fetchRun(place.path, run, date, signal).catch(() => null);   // that one isn't available
+        if (all && !signal.aborted) state.previousRuns[run] = all;
+    }));
     if (signal.aborted) return;
     updateTrendText();
-    if (anyVisible) rebuildCharts();
+    if (cycles.some(c => isRunVisible(c.run))) rebuildCharts();
 }
 
 // ============ Weather Summary ============
-// Spread (inches) below which the ensemble counts as agreeing
+// Range widths (inches) that count as narrow and moderate
 const CONFIDENCE = { snow: [1, 3], precip: [0.25, 0.75] };
 
 function confidence(type, spread) {
     const [high, moderate] = CONFIDENCE[type];
-    if (spread < high) return { text: 'high confidence', cls: 'high-confidence' };
-    if (spread < moderate) return { text: 'moderate spread', cls: 'moderate-confidence' };
-    return { text: 'low agreement', cls: 'low-confidence' };
+    if (spread < high) return { text: 'narrow range', cls: 'high-confidence' };
+    if (spread < moderate) return { text: 'moderate range', cls: 'moderate-confidence' };
+    return { text: 'wide range', cls: 'low-confidence' };
 }
 
 function updateWeatherSummary(hasData) {
@@ -680,20 +679,23 @@ function updateWeatherSummary(hasData) {
     const snow = getEnsembleStats(state.data['Total-SNO'], false);
     const rain = getEnsembleStats(state.data['Total-QPF'], false);
     let lead, stats, type, digits;
-    if (snow && snow.max > 0.5) [lead, stats, type, digits] = ['Snow likely:', snow, 'snow', 1];
-    else if (rain && rain.max > 0.1) [lead, stats, type, digits] = ['Rain likely:', rain, 'precip', 2];
+    // Likely: even the low end of the range has some
+    if (snow && snow.max >= 0.5) [lead, stats, type, digits] = [snow.min >= 0.1 ? 'Snow likely:' : 'Snow possible:', snow, 'snow', 1];
+    else if (rain && rain.max > 0.1) [lead, stats, type, digits] = [rain.min >= 0.01 ? 'Rain likely:' : 'Rain possible:', rain, 'precip', 2];
     else {
-        el.textContent = 'Dry conditions expected';
+        el.textContent = 'Little or no rain or snow expected';
         return;
     }
     const c = confidence(type, stats.spread);
-    el.innerHTML = `<strong>${lead}</strong> ${stats.min.toFixed(digits)}-${stats.max.toFixed(digits)} in expected
+    const span = lead.includes('likely') ? `${stats.min.toFixed(digits)}\u2013${stats.max.toFixed(digits)} in, 8 times in 10`
+        : `best estimate ${stats.mean.toFixed(digits)} in, up to ${stats.max.toFixed(digits)}`;
+    el.innerHTML = `<strong>${lead}</strong> ${span}
         <span class="${c.cls}">${c.text}</span>`;
 }
 
 function updateTrendText() {
     const param = trendParam();
-    const prev = previousCycle(state.model, state.date, state.run);
+    const prev = previousCycle(state.date, state.run);
     const now = getEnsembleStats(state.data[param], false);
     const before = getEnsembleStats(state.previousRuns[prev.run]?.[param], false);
     if (!now || !before || now.mean === null || before.mean === null) return;
@@ -705,7 +707,7 @@ function updateTrendText() {
         `Trending ${delta > 0 ? 'higher' : 'lower'} vs ${prev.run}Z (${sign}${delta.toFixed(state.hasSnow ? 1 : 2)} in)`);
 }
 
-// ============ Precip Type (REFS) ============
+// ============ Precip type ============
 const PTYPE_DEFS = [
     // Same hues as the precipitation and snow charts (styles.css tokens)
     { key: 'snow', label: 'Snow', color: 'var(--c-snow)' },
@@ -715,42 +717,33 @@ const PTYPE_DEFS = [
 ];
 
 /**
- * Timeline strip of the dominant precip type per hour (>=40% of members)
+ * Timeline strip of the dominant precip type per step (>=40% of the runs)
  * plus transition text like "Rain Tue 7 PM > snow Tue 11 PM" (caret-joined).
  */
-async function loadPtypeStrip(request, signal) {
+function showPtypeStrip(data) {
     const remove = () => $('ptypeStrip')?.remove();
-    if (!request) return remove();
-
-    let data;
-    try {
-        data = await request;
-    } catch {
-        data = null;
-    }
-    if (signal.aborted) return;
     if (!Array.isArray(data)) return remove();
 
-    const hours = data.map(pt => {
+    const steps = data.map(pt => {
         const best = PTYPE_DEFS.reduce((a, t) => (pt[t.key] > (pt[a?.key] ?? 0) ? t : a), null);
         return { x: pt.x, type: best && pt[best.key] >= 0.4 ? best : null };
     });
-    if (!hours.some(h => h.type)) return remove();
+    if (!steps.some(h => h.type)) return remove();
 
-    // Merge consecutive hours into segments
+    // Merge consecutive steps into segments
     const segments = [];
-    for (const h of hours) {
+    for (const h of steps) {
         const last = segments[segments.length - 1];
         if (last && last.type === h.type) last.count++;
         else segments.push({ type: h.type, count: 1, startX: h.x });
     }
 
-    // Onset and type changes, ignoring blips shorter than 2h
+    // Onset and type changes
     const fmtTime = x => new Date(x).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', timeZone: zone });
     const events = [];
     let prevType = null;
     for (const seg of segments) {
-        if (!seg.type || seg.count < 2 || seg.type === prevType) continue;
+        if (!seg.type || seg.type === prevType) continue;
         events.push(`${prevType ? seg.type.label.toLowerCase() : seg.type.label} ${fmtTime(seg.startX)}`);
         prevType = seg.type;
     }

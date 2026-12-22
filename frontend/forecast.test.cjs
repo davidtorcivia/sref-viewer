@@ -1,4 +1,5 @@
-// Run: TZ=America/New_York node frontend/forecast.test.cjs
+// Run: node frontend/forecast.test.cjs
+process.env.TZ = 'America/New_York';   // the times below are Eastern, wherever this runs
 const assert = require('node:assert/strict');
 
 (async () => {
@@ -28,6 +29,23 @@ const assert = require('node:assert/strict');
     const now = dry.map((r, i) => (i < 2 ? { ...r, qpf: 0.05, snowy: true } : r));
     assert.match(f.nowcast(now, start + 30 * 60000), /^Snow ending around 2 AM$/);
     assert.equal(f.nowcast(later, start, () => '03:00'), 'Rain starting around 03:00', 'the clock comes from the caller');
+
+    // Odds: the largest even-or-better amount, else the smallest with one in five; nothing small
+    const od2 = (rain, snow) => ({ times: [1, 2, 3], rain: { chance: rain }, ...(snow ? { snow: { chance: snow } } : {}) });
+    assert.equal(f.settled([0.1, 0.55, 0.6]), 1);
+    assert.deepEqual(f.oddsPick(od2({ 0.1: [0.5, 0.9, 0.95], 0.5: [0.1, 0.6, 0.62], 1: [0, 0.2, 0.4] })), { kind: 'rain', amount: 0.5, chance: 0.62, by: 2000 });
+    assert.deepEqual(f.oddsPick(od2({ 0.1: [0, 0.4, 0.4], 0.25: [0, 0, 0.21], 1: [0, 0, 0.02] })), { kind: 'rain', amount: 0.25, chance: 0.21, by: 3000 });
+    assert.equal(f.oddsPick(od2({ 0.1: [0.9, 0.9, 0.9], 0.25: [0, 0.1, 0.1] })), null, 'a tenth of an inch is not news');
+    assert.equal(f.oddsPick(od2({ 0.5: [0.9, 0.9, 0.9] }, { 1: [0, 0.7, 0.8], 3: [0, 0.3, 0.55], 6: [0, 0, 0.1] })).amount, 3, 'snow goes first');
+    assert.equal(f.oddsPick(null), null);
+    const wd = ms => new Date(ms).toLocaleDateString('en-US', { weekday: 'long' }), hr = ms => new Date(ms).getHours();
+    assert.deepEqual([2, 8, 14, 18, 23].map(h => f.dayPart(start + h * H, wd, hr)),
+        ['Sunday night', 'Monday morning', 'Monday afternoon', 'Monday evening', 'Monday night'], 'the small hours are the night before');
+
+    // A rainy day with a trace of snow is a rainy day
+    const mixed = f.nbmDays([{ date: '2026-12-18', hi: 49, lo: 43, pop_day: 90, qpf: 0.8, snow: 0.2, ptype: 'rain', wind: 5, gust: 9, cloud: 90, hi_range: [46, 52] },
+        { date: '2026-12-19', hi: 33, lo: 25, pop_day: 90, qpf: 0.4, snow: 4, ptype: 'snow', wind: 5, gust: 9, cloud: 90 }]);
+    assert.deepEqual(mixed.map(d => [d.snowy, d.cond.key, d.hiRange]), [[false, 'rain', [46, 52]], [true, 'snow', null]]);
 
     // The next hour from the radar
     const T = 1790000000, nc = (rain, snow) => ({ time: T, rain, ...(snow ? { snow } : {}) });

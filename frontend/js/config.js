@@ -1,5 +1,5 @@
 /**
- * Configuration: parameters, models, preferences
+ * Configuration: parameters, runs, preferences
  */
 
 export const CONFIG = {
@@ -14,57 +14,15 @@ export const CONFIG = {
 
     defaultOrder: ['3hrly-TMP', 'Total-QPF', '3hrly-QPF', '3h-10mWND'],
     snowOrder: ['Total-SNO', '3hrly-SNO', '3hrly-TMP', 'Total-QPF', '3hrly-QPF', '3h-10mWND'],
-
-    memberColors: {
-        // REFS: deterministic RRFS line (bands come from ensemble mean/spread)
-        RRFS: '#4dabf7',
-        // SREF members
-        ARWC: '#ff4444',
-        ARN1: '#cc3333', ARN2: '#bb2222', ARN3: '#aa1111',
-        ARN4: '#991111', ARN5: '#881111', ARN6: '#771111',
-        ARP1: '#ff6644', ARP2: '#ff7755', ARP3: '#ff8866',
-        ARP4: '#ff9977', ARP5: '#ffaa88', ARP6: '#ffbb99',
-        MBCN: '#4488ff',
-        MBN1: '#3377ee', MBN2: '#2266dd', MBN3: '#1155cc',
-        MBN4: '#0044bb', MBN5: '#0033aa', MBN6: '#002299',
-        MBP1: '#55aaff', MBP2: '#66bbff', MBP3: '#77ccff',
-        MBP4: '#88ddff', MBP5: '#99eeff', MBP6: '#aaffff',
-    },
 };
 
 /**
- * Forecast models. SREF retires 2026-10-06 12Z; REFS (RRFS ensemble) is its
- * successor. NOAA publishes no REFS members, so the REFS view is the
- * deterministic RRFS run (hourly) over the REFS mean +/- spread band
- * (3-hourly to 60h), cycles at 00/06/12/18Z.
- * readyLagHours: how long after cycle time the data is typically complete.
+ * REFS, the RRFS ensemble: five members and the deterministic RRFS at 3 km, every
+ * 3 hours to 60. A run is typically complete READY_LAG_HOURS after its cycle time.
  */
-export const MODELS = {
-    sref: {
-        label: 'SREF',
-        apiBase: '/api/sref',
-        runs: ['03', '09', '15', '21'],
-        readyLagHours: 5.33,
-        retiredAt: Date.UTC(2026, 9, 6, 12),
-        cores: [
-            { key: 'ARW', tooltip: 'Advanced Research WRF core (red lines)' },
-            { key: 'NMB', tooltip: 'NEMS-NMMB core (blue lines)' },
-            { key: 'Mean', tooltip: 'Average of all 26 ensemble members' },
-        ]
-    },
-    refs: {
-        label: 'REFS',
-        apiBase: '/api/refs',
-        runs: ['00', '06', '12', '18'],
-        readyLagHours: 3.6,
-        cores: [
-            { key: 'MEM', label: 'RRFS', tooltip: 'Deterministic RRFS run (hourly to 84h)' },
-            { key: 'Mean', tooltip: 'REFS ensemble mean; band = mean ± spread' },
-        ]
-    }
-};
-
-export const isRetired = key => Boolean(MODELS[key].retiredAt && Date.now() >= MODELS[key].retiredAt);
+export const RUNS = ['00', '06', '12', '18'];
+const RUN_STEP = 6;
+export const READY_LAG_HOURS = 4;
 
 // localStorage throws in some privacy modes: preferences are best-effort
 export const store = {
@@ -106,29 +64,16 @@ export function cycleEpoch(date, run) {
     return Date.parse(`${date}T${run}:00:00Z`);
 }
 
-/**
- * The cycle `k` steps before (date, run) for a model: its runs are evenly
- * spaced, so stepping back is plain epoch arithmetic across day boundaries.
- */
-export function previousCycle(modelKey, date, run, k = 1) {
-    const step = 24 / MODELS[modelKey].runs.length;
-    const epoch = cycleEpoch(date, run) - k * step * HOUR;
+/** The cycle `k` steps before (date, run), across day boundaries */
+export function previousCycle(date, run, k = 1) {
+    const epoch = cycleEpoch(date, run) - k * RUN_STEP * HOUR;
     return { run: new Date(epoch).toISOString().slice(11, 13), date: isoDate(epoch) };
 }
 
-/**
- * The most recent run whose data should be out, with its UTC date: a run
- * is "ready" readyLagHours after its cycle time. A retired model's latest
- * run is its last one before retirement.
- */
-export function getLatestRunWithDate(modelKey) {
-    const model = MODELS[modelKey];
-    const now = Math.min(Date.now(), (model.retiredAt || Infinity) + model.readyLagHours * HOUR);
-    const step = 24 / model.runs.length;
-    const first = Number(model.runs[0]);
-    // Latest cycle hour at or before (now - lag), on the model's cycle grid
-    const ready = now - model.readyLagHours * HOUR;
-    const epoch = Math.floor((ready - first * HOUR) / (step * HOUR)) * step * HOUR + first * HOUR;
+/** The most recent run whose data should be out, with its UTC date */
+export function getLatestRunWithDate() {
+    const step = RUN_STEP * HOUR;
+    const epoch = Math.floor((Date.now() - READY_LAG_HOURS * HOUR) / step) * step;
     return { run: new Date(epoch).toISOString().slice(11, 13), date: isoDate(epoch) };
 }
 

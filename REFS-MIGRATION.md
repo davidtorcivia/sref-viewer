@@ -1,63 +1,40 @@
-# REFS Migration
+# From SREF to REFS
 
-## Why
-
-**SREF is retired on October 6, 2026 at 12Z** (SCN 26-47, date moved from Aug 31
-by the updated SCN 26-48). NCEP discontinues NAM, SREF, HREF, HiresW and NAM MOS
-that day, so the SPC plume endpoint this app reads
-(`spc.noaa.gov/exper/sref/srefplumes/returndata.php`) stops getting new runs.
-
-The successor is **REFS**, the ensemble of the Rapid Refresh Forecast System (RRFS).
+NCEP retired SREF on October 6, 2026 at 12Z, together with NAM, HREF, HiresW and NAM MOS. The app now
+runs on its successor, **REFS**, the ensemble of the Rapid Refresh Forecast System (RRFS).
 
 - SCN 26-47 (retirements): https://www.weather.gov/media/notification/pdf_2026/scn26-47_Retirement_of_NAM_SREF_HREF_HiresW_NAM_MOS.pdf
 - SCN 26-48 (RRFS/REFS): https://www.weather.gov/media/notification/pdf_2026/scn26-048_RRFS_and_REFS_Implementation.aab.pdf
 
 | | SREF | REFS |
 |---|---|---|
-| Cycles | 03Z / 09Z / 15Z / 21Z, ready ~5h20m later | 00Z / 06Z / 12Z / 18Z, ready ~3.5h later |
-| Range | 87 h | 60 h ensemble products; deterministic RRFS to 84 h |
-| Members | 26 (ARW + NMB cores) | not published: only ensemble products |
-| Point data | SPC plume JSON | none: extracted by `extractor/` |
+| Cycles | 03Z / 09Z / 15Z / 21Z, ready ~5h20m later | 00Z / 06Z / 12Z / 18Z, ready ~4h later |
+| Range | 87 h | 60 h |
+| Members | 26 (ARW + NMB cores), 16 km | 5, plus the deterministic RRFS, 3 km |
+| Where | SPC's list of airports | any point in the lower 48 and Hawaii |
 
-## What the app does
+## What the app reads
 
-NOAA publishes **no per-member REFS files** (neither on S3 nor NOMADS), so the
-REFS view combines two public products from the `noaa-rrfs-ops-pds` bucket:
+From the `noaa-rrfs-ops-pds` bucket, by byte range through the `.idx` files, every 3 hours to 60:
 
-- `rrfs.YYYYMMDD/CC/rrfs.tCCz.bufrsnd.tar.gz` (~117MB, ~1900 stations): the
-  deterministic RRFS station sounding, decoded with NCEPLIBS-bufr's `debufr`
-  and shown as the single `RRFS` line (hourly to 84h, with precip-type flags
-  for the p-type strip). ecCodes cannot decode these files.
-- `refs.YYYYMMDD/CC/ensprod/refs.tCCz.{mean,sprd}.fHH.conus.grib2`: 2m
-  temperature, 10m wind, 3h APCP and 3h ASNOW, pulled by byte range via the
-  `.idx` sidecars for f03..f60 and read at the nearest grid point with ecCodes.
-  The backend turns mean and spread into `Mean` points carrying p10/p25/p75/p90
-  (mean +/- 1.28 and 0.67 spread; accumulations sum the 3h buckets and their
-  spreads).
+- `rrfsens.YYYYMMDD/CC/mNNN/...2dfldnomads...grib2`: the members (001-005)
+- `rrfs.YYYYMMDD/CC/...2dfld...grib2`: the deterministic run
 
-Nothing raw is stored: the tarball is streamed and only the requested station
-plus the default airports (`REFS_HOT_SIDS`) are decoded; each grib field is
-decoded in memory at every indexed station. A cycle leaves a ~5MB point store
-(3 days) and small per-station plume JSON (14 days). A custom station on a
-cycle up to 3 days old re-streams the tarball (~10s) and reads the store.
+and NBM's hourly core files, which the best estimate is half made of. `REFS_MEMBER_URL`, `REFS_DET_URL`
+and `REFS_NBM_URL` (see `extractor/members.py`) move them if NOAA does.
 
-## Open items
+## Upgrading from a version with SREF
 
-- **Operational source**: the extractor reads the pre-operational
-  `noaa-rrfs-ops-pds` bucket. If NOAA moves REFS elsewhere at or after the
-  cutover, point `RRFS_TAR_URL` / `REFS_GRIB_URL` (see `extractor/extractor.py`)
-  at the new location in `docker-compose.yml`.
-- **Snow ratio**: RRFS snow depth is SNFL (liquid equivalent) x SNRA (10:1
-  fallback when missing or implausible). Unverified against real snow; revisit
-  on the first winter event.
-- **Retiring SREF entirely**: once its last cached runs age out (~Oct 20, 2026)
-  the SREF model, its route and the ARW/NMB UI can be removed.
+- Old links (`/plumes?model=sref&station=JFK&run=03`) open the latest REFS run at that airport.
+- `/api/sref/...` is gone, and so is the station sounding tarball: no Fortran in the image any more.
+- `data/cache.json` is no longer used and can be deleted.
+- Airports in Alaska and Puerto Rico no longer have plumes: the member grids stop short of them.
+- The first run is ready a minute or two after the start.
 
 ## History
 
-- July 2026: first REFS support read per-member BUFR soundings from the
-  experimental `noaa-rrfs-pds/rrfs_a/rrfsens.*` feed.
-- ~Aug 12 2026: that feed was withdrawn; the parallel feed moved to
-  `noaa-rrfs-ops-pds` with ensemble products only.
-- Sep 3 2026: rebuilt as the deterministic RRFS line + REFS mean/spread band
-  described above.
+- July 2026: first REFS support, on the experimental `noaa-rrfs-pds/rrfs_a/rrfsens.*` feed.
+- ~Aug 12 2026: that feed was withdrawn; the new one had ensemble products only.
+- Sep 3 2026: a deterministic RRFS line from station soundings, with a band of mean +/- spread.
+- Dec 2026: the members are published again, so the plumes are the members, and the band is learned
+  from verification.

@@ -1,0 +1,44 @@
+name: Test
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+        working-directory: backend
+      - run: npm test
+        working-directory: backend
+      - run: node frontend/forecast.test.cjs
+      - run: node frontend/charts.test.cjs
+      - run: node frontend/radar-gl.test.cjs
+
+  # In the image it ships in: Debian's own Python, numpy and ecCodes
+  extractor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t extractor extractor
+      - run: |
+          for t in test_members test_fields test_forecast_crops; do
+            docker run --rm -v "$PWD/extractor:/src:ro" -e PYTHONDONTWRITEBYTECODE=1 extractor python3 /src/$t.py
+          done
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose build backend frontend

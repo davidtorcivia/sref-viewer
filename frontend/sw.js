@@ -28,6 +28,7 @@ const PRECACHE_URLS = [
     '/js/overview.js?v=__V__',
     '/js/forecast.js?v=__V__',
     '/js/signal.js?v=__V__',
+    '/js/zone.js?v=__V__',
     '/fonts/anybody-latin.woff2',
     '/js/units.js?v=__V__',
     '/js/site.js?v=__V__',
@@ -71,7 +72,7 @@ self.addEventListener('fetch', (event) => {
     // Forecast data: network-first with a bounded offline fallback.
     // Other API calls (status polls, radar, admin) go straight to the network.
     if (url.pathname.startsWith('/api/')) {
-        if (/^\/api\/(sref|refs)\//.test(url.pathname) && !url.pathname.startsWith('/api/refs/status/')) {
+        if (/^\/api\/(refs|place)\//.test(url.pathname) && !url.pathname.startsWith('/api/refs/status/')) {
             event.respondWith(networkFirstApi(event.request));
         }
         return;
@@ -100,7 +101,7 @@ async function networkFirstApi(request) {
 
     try {
         const networkResponse = await fetch(request);
-        if (networkResponse.ok) {
+        if (networkResponse.status === 200) {   // a 202 is a run still being built
             const headers = new Headers(networkResponse.headers);
             headers.set('sw-cached-at', String(Date.now()));
             const body = await networkResponse.clone().blob();

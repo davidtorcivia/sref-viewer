@@ -11,8 +11,8 @@ import tempfile
 
 # Always a scratch dir: the purge test below deletes cycle directories
 os.environ['CACHE_DIR'] = tempfile.mkdtemp()
-os.environ.setdefault('STATIONS_FILE', os.path.join(os.environ['CACHE_DIR'], 's.json'))
-os.environ.setdefault('GRID_INDEX_FILE', os.path.join(os.environ['CACHE_DIR'], 'g.json'))
+os.environ['MEMBERS_DIR'] = os.path.join(os.environ['CACHE_DIR'], 'members')
+os.environ['CALIBRATION_FILE'] = os.path.join(os.environ['CACHE_DIR'], 'c.npz')
 os.environ.setdefault('NOWCAST_SCORE_FILE', os.path.join(os.environ['CACHE_DIR'], 'n.json'))
 os.environ.setdefault('NOWCAST_PENDING_FILE', os.path.join(os.environ['CACHE_DIR'], 'p.json'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eccodes as ec
 import numpy as np
 import extractor as X
+import grib
 
 g = ec.codes_grib_new_from_samples('GRIB2')
 ec.codes_set(g, 'gridDefinitionTemplateNumber', 30)   # Lambert conformal
@@ -61,7 +62,6 @@ assert X.crop_box(p, (40, -74)) and not X.crop_box(mp, (40, -74)), 'New York bel
 assert [X.place_domain(*ll) for ll in ((40.71, -74.0), (21.31, -157.86), (19.72, -155.08), (61.2, -149.9))] \
     == ['conus', 'hi', 'hi', None]
 assert 'ASNOW' not in X.CROPS['nbmhi'][0] and 'TMAX' in X.CROPS['nbmhi'][0], 'NBM Hawaii has no snow messages'
-assert X.ens_dom(21.31, -157.86) == 'hi' and X.ens_dom(40.71, -74.0) == 'conus'
 
 # NBM scans every other row east to west: grid_values must agree with
 # ecCodes' own nearest-point lookup (which honours the scan) on odd and even rows
@@ -252,7 +252,8 @@ X.field_arrays = real_arrays
 # NBM .idx step text, as published: hours throughout, the probability descriptor after the step
 assert [X.nbm_step(m, 24) for m in X.DAILY_MSGS] == \
     ['24 hour fcst', '24 hour fcst', '24 hour fcst', '18-24 hour acc fcst', '18-24 hour acc fcst',
-     '18-24 hour acc fcst', '12-24 hour max fcst', '12-24 hour min fcst', '12-24 hour acc fcst:prob >0.254']
+     '18-24 hour acc fcst', '12-24 hour max fcst', '12-24 hour min fcst', '12-24 hour acc fcst:prob >0.254',
+     '12-24 hour max fcst:ens std dev', '12-24 hour min fcst:ens std dev']
 assert X.nbm_step('APCP', 6) == '0-6 hour acc fcst' and X.nbm_step('TMAX', 264) == '252-264 hour max fcst'
 # 12 h windows end at 00z (TMAX, day PoP) and 12z (TMIN, night PoP), never before the run
 has = lambda c, m: [fh for fh in range(6, 49, 6) if X.nbm_has(c, m, fh)]
@@ -280,18 +281,18 @@ def fake_get(url, headers=None, timeout=None):
     return b''
 
 
-real_get, X.http_get = X.http_get, fake_get
+real_get, grib.http_get = grib.http_get, fake_get
 X.fetch_idx_fields('u', [('APCP', 'surface')], X.nbm_step('APCP', 24))
 X.fetch_idx_fields('u', [('APCP', 'surface')], X.nbm_step('POP12', 24))
 X.fetch_idx_fields('u', [('TMP', '2 m above ground'), ('WIND', '10 m above ground')], '24 hour fcst')
-X.http_get = real_get
+grib.http_get = real_get
 assert ranges == ['bytes=400-499', 'bytes=200-299', 'bytes=600-699', 'bytes=700-'], ranges
 
 # Daily rows from a 00z run on 2026-09-28 (EDT, UTC-4), every message every 6 h where published
 hours = list(X.CROPS['nbm'][1])
 value = {'TMAX': lambda fh: 300 + fh / 12, 'TMIN': lambda fh: 280 + fh / 12, 'POP12': lambda fh: fh,
          'APCP': lambda fh: 2.54, 'ASNOW': lambda fh: 0.3 if fh == 42 else 0, 'FICEAC': lambda fh: 0,
-         'TCDC': lambda fh: fh % 24 * 4, 'WIND': lambda fh: fh / 6, 'GUST': lambda fh: fh / 3}
+         'TMAXSD': lambda fh: 2, 'TMINSD': lambda fh: 1.5, 'TCDC': lambda fh: fh % 24 * 4, 'WIND': lambda fh: fh / 6, 'GUST': lambda fh: fh / 3}
 series = lambda cycle, msgs: {m: np.array([value[m](fh) if X.nbm_has(cycle, m, fh) else np.nan for fh in hours])
                               for m in msgs}
 rows = X.daily_rows(X.frame_time('nbm', '20260928', '00', 0), hours, series('00', X.DAILY_MSGS))
@@ -300,6 +301,9 @@ assert [r['date'] for r in rows] == [f'2026-09-{d}' for d in (28, 29, 30)] + [f'
 d = by['2026-09-28']
 # TMAX 12z-00z ends at f024, TMIN 00z-12z at f012; day PoP ends at f024, night PoP at f012
 assert (d['hi'], d['lo'], d['pop_day'], d['pop_night']) == (round(X.K_TO_F(302)), round(X.K_TO_F(281)), 24, 12), d
+# 8 in 10 around the high: 1.28 of the NBM's own 2 K spread each way
+assert d['hi_range'] == [round(X.K_TO_F(302 + s * 1.2816 * 2)) for s in (-1, 1)], d['hi_range']
+assert d['lo_range'] == [round(X.K_TO_F(281 + s * 1.2816 * 1.5)) for s in (-1, 1)], d['lo_range']
 # 6 h amounts 06z-06z: f012..f030. The 00z-06z bucket (f006, middle 11pm on the 27th)
 # makes a 27th with no hi or lo, which is left out
 assert d['qpf'] == 0.4 and d['snow'] == 0 and d['ptype'] == 'rain', d
@@ -339,7 +343,7 @@ assert lb['2026-09-29']['snow'] == 11.8
 # 3-hourly temperatures; day PoP is the 6 h windows whose middle is 6am-6pm HST
 hh = list(X.CROPS['nbmhi'][1])
 hv = {'TMAX': lambda fh: 302, 'TMIN': lambda fh: 293, 'TMP': lambda fh: 290 if fh % 24 == 15 else 300,
-      'POP06': lambda fh: fh, 'APCP': lambda fh: 0, 'TCDC': lambda fh: 50, 'WIND': lambda fh: 3, 'GUST': lambda fh: 6}
+      'POP06': lambda fh: fh, 'TMAXSD': lambda fh: 2, 'TMINSD': lambda fh: 1.5, 'APCP': lambda fh: 0, 'TCDC': lambda fh: 50, 'WIND': lambda fh: 3, 'GUST': lambda fh: 6}
 hs = {m: np.array([hv[m](fh) if X.nbm_hi_has('00', m, fh) else np.nan for fh in hh]) for m in X.CROPS['nbmhi'][0]}
 assert not X.nbm_hi_has('00', 'APCP', 3) and X.nbm_hi_has('00', 'TMP', 3) and not X.nbm_hi_has('00', 'TMP', 195)
 hb = {r['date']: r for r in X.daily_rows(X.frame_time('nbmhi', '20260928', '00', 0), hh, hs, X.place_zone('Pacific/Honolulu'))}

@@ -422,6 +422,17 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
 .sg-card-v { font-size: 52px; line-height: 1.05; font-variation-settings: 'wdth' 58; }
 .sg-card-sub { font-size: 13px; line-height: 1.4; }
 
+/* ============ Odds ============ */
+.sg-odds { display: flex; flex-wrap: wrap; gap: 32px 72px; margin: 48px var(--gut) 0; }
+.sg-odds-h { margin: 0; font-size: 34px; line-height: 1.1; font-weight: 800; font-variation-settings: 'wdth' 58; }
+.sg-odds-sub { margin: 4px 0 14px; font-size: 14px; }
+.sg-odds-rows { display: grid; grid-template-columns: max-content max-content max-content max-content; gap: 12px 20px; align-items: center; }
+.sg-odds-row { display: contents; }
+.sg-odds-a { font-size: 15px; font-weight: 600; }
+.sg-odds-row b { font-size: 26px; font-weight: 820; font-variation-settings: 'wdth' 60; text-align: right; }
+.sg-odds-by { font-size: 13px; color: var(--ink-2); }
+.is-snow .sg-squares i.on { background: var(--c-snow); }
+
 /* ============ Days ============ */
 .sg-days { margin: 48px var(--gut) 0; }
 .sg-day {
@@ -470,6 +481,10 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
     min-width: 6px;
     border-radius: 10px;
 }
+.sg-day-range { position: absolute; top: 42px; height: 3px; border-radius: 2px; background: var(--ink); opacity: 0.4; }
+.sg-day-range.is-high { top: 11px; }
+.sg-days-key { margin: 10px 10px 0; font-size: 13px; color: var(--ink-2); }
+.sg-day-odds { margin: 10px 0 0; font-size: 13px; }
 .sg-day-lo, .sg-day-hi { position: absolute; top: 14px; font-variation-settings: 'wdth' 64; white-space: nowrap; }
 .sg-day-lo { transform: translateX(calc(-100% - 10px)); font-size: 22px; font-weight: 500; }
 .sg-day-hi { top: 10px; padding-left: 10px; font-size: 30px; font-weight: 800; font-variation-settings: 'wdth' 58; }
@@ -518,6 +533,7 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
 .plume-outer { fill: var(--plume); opacity: 0.16; }
 .plume-inner { fill: var(--plume); opacity: 0.24; }
 .plume-mean { fill: none; stroke: var(--plume); stroke-width: 3; }
+.plume-mem { fill: none; stroke: var(--plume); stroke-width: 1; opacity: 0.45; }
 .plume-det { fill: none; stroke: var(--plume); stroke-width: 1.5; stroke-dasharray: 5 4; }
 .plume-prev { fill: none; stroke-width: 2; }
 .plume-prev.prev0 { stroke: var(--run-1); }
@@ -534,6 +550,7 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
 .plume-legend .key { display: inline-flex; align-items: center; gap: 6px; }
 .plume-legend .key i { width: 18px; height: 2.5px; background: var(--ink); }
 .plume-legend .key-det i { height: 1.5px; background: repeating-linear-gradient(90deg, var(--ink) 0 4px, transparent 4px 7px); }
+.plume-legend .key-mem i { height: 1px; opacity: 0.6; }
 .plume-legend .key-prev i { height: 2px; }
 .plume-legend .prev0 i { background: var(--run-1); }
 .plume-legend .prev1 i { background: var(--run-2); }
@@ -667,6 +684,12 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
     .sg-squares { grid-template-columns: repeat(10, 6px); gap: 2px; justify-content: end; padding-right: 8px; }
     .sg-squares i { width: 6px; height: 6px; }
     .sg-day-axis { display: none; }
+    .sg-day-range { height: 2px; }
+    .sg-odds-rows { gap: 10px 12px; }
+    .sg-odds .sg-squares { padding-right: 0; }
+    .sg-odds-a { font-size: 14px; }
+    .sg-odds-by { font-size: 12px; }
+    .sg-odds-row b { font-size: 22px; }
     .sg-find span { display: none; }
     .sg-find { width: 40px; padding: 0; justify-content: center; border-radius: 50%; }
 }
@@ -677,7 +700,7 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
     .sg-spiral { margin-top: 8px; }
     .sg-cells { margin-top: 24px; gap: 4px; }
     .sg-cell { padding: 12px 10px 10px; }
-    .sg-hours, .sg-days { margin-top: 32px; }
+    .sg-hours, .sg-days, .sg-odds { margin-top: 32px; }
     .sg-more { margin-top: 36px; gap: 28px; }
     .sg-detail.open .sg-detail-inner { padding: 14px; }
     .sg-detail-inner .detail-rows { columns: 1; }

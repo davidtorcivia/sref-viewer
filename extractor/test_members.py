@@ -1,0 +1,174 @@
+# Run: python3 test_members.py (needs ecCodes, no network)
+# The learned ranges on made-up weather whose errors are known, and the member store's round trip.
+import json
+import os
+import tempfile
+import time
+
+os.environ['MEMBERS_DIR'] = tempfile.mkdtemp()
+os.environ['CALIBRATION_FILE'] = os.path.join(os.environ['MEMBERS_DIR'], 'c.npz')
+
+import numpy as np
+
+import calibrate as C
+import members as M
+from grib import grid_ij
+
+rng = np.random.default_rng(1)
+
+# ---- Temperature: a place's constant error is found, and 80% ranges hold 80% where members' own would not
+ny, nx = 20, 30
+s = C.new_state(ny, nx)
+wrong = np.where(np.arange(nx) < 15, 3.0, -1.0) * np.ones((ny, 1))     # too warm in the west, too cold in the east
+
+
+def day(t, lead=24):
+    truth = 50 + rng.normal(0, 10, (ny, nx))
+    var = rng.uniform(0.2, 1, (ny, nx))                                # members agree far more than they should
+    return truth + wrong + rng.normal(0, 2.5, (ny, nx)), var, truth
+
+
+t0 = 1_790_000_000 // 10800 * 10800
+for k in range(60):
+    C.age(s, t0 + k * 86400)
+    C.learn_smooth(s, 'tmp', t0 + k * 86400, 24, *day(t0))
+b = C.bias(s, 'tmp', t0 // 3600 % 24)
+# two weeks' memory against four forecasts' worth of doubt: about 14/18 of the error is taken off
+assert abs(b[:, :15].mean() - 3 * 14 / 18) < 0.2 and abs(b[:, 15:].mean() + 14 / 18) < 0.2, (b[:, :15].mean(), b[:, 15:].mean())
+held, raw = [], []
+for k in range(40):
+    mean, var, truth = day(t0)
+    c, q = C.smooth_quantiles(s, 'tmp', t0, 24, mean, var)
+    assert all((q[i] <= q[i + 1]).all() for i in range(4))
+    held.append(np.mean((truth >= q[0]) & (truth <= q[4])))
+    raw.append(np.mean(abs(truth - mean) < 1.28 * np.sqrt(var)))
+assert 0.77 < np.mean(held) < 0.83 and np.mean(raw) < 0.45, (np.mean(held), np.mean(raw))
+assert abs(C.track(s)['tmp']['inside'] - 0.8) < 0.05
+# A given center carries the same width
+c, q = C.smooth_quantiles(s, 'tmp', t0, 24, None, 0.5, center=70.0)
+assert c == 70 and 5 < q[4] - q[0] < 9, q
+assert min(C.smooth_quantiles(s, 'wnd', t0, 24, None, 0.5, center=1.0)[1]) == 0, 'no wind below calm'
+
+# ---- Rain: chances and ranges from one table, in order, and as often right as they say
+w = C.new_state(1, 1)
+g = np.random.default_rng(2)
+
+
+def storm(n=4000):
+    m = g.uniform(0, 1.2, n)                                           # square root of inches
+    return m, m * g.uniform(0, 0.8, n), np.maximum(0, m * 0.8 + g.normal(0, 0.2, n)) ** 2    # forecasts run a fifth too wet
+
+
+assert C.wet_quantiles(w, 'total', 24, 0.7, 0.1) is None, 'nothing learned, nothing claimed'
+for _ in range(30):
+    C.learn_wet(w, 'total', 24, *storm())
+m, sd, o = storm(3000)
+q = np.array([C.wet_quantiles(w, 'total', 24, *x) for x in zip(m, sd)])
+assert (np.diff(q, axis=1) >= 0).all() and q.min() >= 0
+inside = np.mean((o >= q[:, 0] - 0.01) & (o <= q[:, 4] + 0.01))
+assert 0.77 < inside < 0.86, inside
+p = np.array([C.wet_chance(w, 'total', 24, *x, 0.5) for x in zip(m, sd)])
+for lo, hi in ((0.1, 0.4), (0.4, 0.7), (0.7, 1)):
+    k = (p >= lo) & (p < hi)
+    assert abs(p[k].mean() - np.mean(o[k] >= 0.5)) < 0.08, (lo, p[k].mean(), np.mean(o[k] >= 0.5))
+levels = [C.wet_chance(w, 'total', 24, 0.8, 0.2, a) for a in M.RAIN_IN]
+assert levels == sorted(levels, reverse=True)
+
+# ---- Memory: local errors fade over a gap, the spreads two days' worth, snow (no live truth) never
+w['wet'][C.KINDS.index('snow')] += 1
+w['err'] += 1
+w['t'] = np.array(float(t0))
+before = {k: v.copy() for k, v in w.items()}
+C.age(w, t0 + 28 * 86400)
+assert np.allclose(w['err'], before['err'] * np.exp(-2))
+i, j = C.KINDS.index('total'), C.KINDS.index('snow')
+assert np.allclose(w['wet'][i], before['wet'][i] * np.exp(-2 / 14), rtol=1e-5) and (w['wet'][j] == before['wet'][j]).all()
+
+# ---- Saved and loaded; a damaged or differently shaped file is no calibration
+path = os.path.join(M.DIR, 'x.npz')
+C.save(path, w)
+assert all((C.load(path)[k] == w[k]).all() for k in w)
+np.savez(path, **{k: v for k, v in w.items() if k != 'z'})
+assert C.load(path) is None
+open(path, 'wb').write(b'PK\x03\x04 not a zip')
+assert C.load(path) is None and C.load(path + '.none') is None
+os.remove(path)
+
+# ---- Grid math both ways, on both projections
+grid = {'gridType': 'lambert', 'Nx': 200, 'Ny': 150, 'latitudeOfFirstGridPointInDegrees': 35.0, 'longitudeOfFirstGridPointInDegrees': 262.0,
+        'LoVInDegrees': 262.5, 'LaDInDegrees': 38.5, 'Latin1InDegrees': 38.5, 'Latin2InDegrees': 38.5,
+        'DxInMetres': 3000, 'DyInMetres': 3000, 'radius': 6371229}
+merc = {**grid, 'gridType': 'mercator', 'latitudeOfFirstGridPointInDegrees': 18.07, 'longitudeOfFirstGridPointInDegrees': 198.47,
+        'LaDInDegrees': 20.0, 'DxInMetres': 2500, 'DyInMetres': 2500}
+for p in (grid, merc):
+    ii, jj = np.meshgrid([0, 7, 199], [0, 80, 149])
+    fi, fj = grid_ij(p, *M.lat_lon(p, ii, jj))
+    assert abs(fi - ii).max() < 0.01 and abs(fj - jj).max() < 0.01, p['gridType']
+
+# ---- The store: chunks overlap, so a point between two of them reads like any other
+R, L, sy, sx = M.RUNS, len(M.LEADS), 75, 100                           # every 2nd cell of the grid
+x, y, k, r = np.arange(sx), np.arange(sy)[:, None], np.arange(L)[:, None, None], np.arange(R)[:, None, None, None]
+vals = np.zeros((4, R, L, sy, sx), np.int16)
+real = {'tmp': 20 + 0.3 * x + 0.2 * y + k + r, 'wnd': 5 + 0.1 * x + 0 * k * r * y, 'qpf': 0.05 * (k + 1) * (1 + 0.1 * r) + 0 * x * y, 'sno': 0 * k * r * x * y}
+for n, v in enumerate(M.VALS):
+    vals[n] = np.round(np.broadcast_to(real[v], vals[n].shape) * M.SCALE[n])
+vals[M.VALS.index('qpf'), M.NBM] = vals[M.VALS.index('sno'), M.NBM] = M.GONE
+vals[:, 3] = M.GONE                                                    # a member that never arrived
+bits = np.full((R, L, sy, sx), 2, np.uint8)
+start = int(time.time()) // 21600 * 21600 - 6 * 3600
+run = M.run_name(start)
+M.write_store(M.store_path(*run, 'conus'), vals, bits, {'grid': grid, 'step': 2, 'members': [0, 1, 2, 4]})
+for gi, gj in ((20, 30), (63, 63), (64.7, 63.3), (141, 99), (197, 147)):
+    pt = M.read_point(*run, *(float(v) for v in M.lat_lon(grid, gi, gj)), 'conus')
+    want = 20 + 0.3 * gi / 2 + 0.2 * gj / 2 + 5 + 2
+    assert abs(pt['vals'][0, 2, 5] - want) < 0.06, (gi, gj, pt['vals'][0, 2, 5], want)
+    assert np.isnan(pt['vals'][:, 3]).all() and (pt['bits'][0] == 2).all()
+assert M.read_point(*run, 48.0, -98.0, 'conus') is None, 'off the grid'
+
+# ---- One place's answers, as JSON
+wet = C.new_state(1, 1)
+for lead in M.LEADS:
+    for kind in ('total', 'step'):
+        C.learn_wet(wet, kind, lead, *storm(1500))
+wet['wet'][C.KINDS.index('snow')] = wet['wet'][C.KINDS.index('total')]
+M._state = wet
+lat, lon = (float(v) for v in M.lat_lon(grid, 64.7, 63.3))
+pt = M.point(*run, lat, lon, 'conus')
+out = json.loads(json.dumps(M.plume(pt), allow_nan=False))
+assert sorted(out['runs']) == ['M01', 'M02', 'M03', 'M05', 'NBM', 'RRFS'] and 'qpf' not in out['runs']['NBM']
+b = out['best']['tmp']
+assert len(b['mid']) == L and all(b['p10'][h] < b['p25'][h] < b['mid'][h] < b['p75'][h] < b['p90'][h] for h in range(L))
+tot = out['best']['total']
+assert tot['p90'] == sorted(tot['p90']) and tot['mid'] == sorted(tot['mid']), 'a running total never falls'
+assert out['ptype']['rain'] == [1.0] * L and out['ptype']['snow'] == [0.0] * L
+
+odds = M.odds(pt, start + 7 * 3600)
+assert odds['from'] == start + 6 * 3600 and odds['times'][0] == start + 9 * 3600 and len(odds['times']) == L - 2
+ch = odds['rain']['chance']
+assert list(ch) == ['0.1', '0.25', '0.5', '1', '2', '3']
+for a in ch.values():
+    assert a == sorted(a) and all(0 <= v <= 1 for v in a), 'a chance only grows as the hours add up'
+assert all(x >= y for a, b in zip(list(ch.values()), list(ch.values())[1:]) for x, y in zip(a, b)), 'more is never likelier'
+assert odds['rain']['range'] == sorted(odds['rain']['range'])
+assert M.odds(pt, start + 58 * 3600) is None, 'nothing left to say at the end of the run'
+
+# ---- Housekeeping: old runs go, the learning copies and the outcomes they are scored on stay longer
+day_ago, two, five = (M.run_name(start - h * 3600) for h in (12, 48, 120))
+files = {n: os.path.join(M.DIR, n) for n in (
+    f'{"".join(day_ago)}.conus.v1.bin', f'{"".join(two)}.conus.v1.bin', f'{"".join(two)}.coarse.v1.npz',
+    f'{"".join(two)}.truth.v1.npz', f'{"".join(five)}.truth.v1.npz', f'{"".join(day_ago)}.conus.v0.bin')}
+for f in files.values():
+    open(f, 'wb').close()
+    os.utime(f, (time.time() - 86400,) * 2)
+M.prune(time.time())
+assert [os.path.exists(f) for f in files.values()] == [True, False, True, True, False, False]
+# Runs visitors asked for: only the last few stay, however many they ask for
+for n in range(M.ASKED_KEPT + 3):
+    f = M.store_path(*M.run_name(start - (100 + 6 * n) // 6 * 6 * 3600), 'conus')
+    open(f, 'wb').close()
+    os.utime(f, (time.time() - n,) * 2)
+M.trim_asked(time.time())
+old = [r for r in M.built() if time.time() - M.run_time(*r) > M.KEEP_H * 3600]
+assert len(old) == M.ASKED_KEPT and M.built()[0] == run, old
+
+print('members: all checks passed')

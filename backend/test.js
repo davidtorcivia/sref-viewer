@@ -1,43 +1,54 @@
 // Run: node test.js
 const assert = require('assert');
-const { app, shapeNotify, oklchHex, shapeRadarFrames, mrmsCropQuery, latestReadyRun, snowInches, shapeMemberSeries, shapeEnsembleMean, processSref, pickSettings, takeToken, bucketObservations, zoneByLongitude, validZone } = require('./server');
+const { app, shapeNotify, oklchHex, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, chanceOf, shapeOddsNotify, pickSettings, takeToken, bucketObservations, zoneByLongitude, validZone } = require('./server');
 
-// Latest ready run rolls back to yesterday before the first cycle is out
-const at = (iso) => Date.parse(iso);
-assert.deepStrictEqual(latestReadyRun(['00', '06', '12', '18'], 3.6, at('2026-09-24T03:00Z')),
-    { runEpoch: at('2026-09-23T18:00Z'), run: '18', date: '2026-09-23' });
-assert.strictEqual(latestReadyRun(['03', '09', '15', '21'], 5.33, at('2026-09-24T14:30Z')).run, '09');
+const at = iso => Date.parse(iso);
 
-// Snow: 10:1 fallback, model ratio when plausible, percent-style ratio scaled
-const r2 = v => Math.round(v * 100) / 100;
-assert.strictEqual(r2(snowInches(25.4, null)), 10);
-assert.strictEqual(r2(snowInches(25.4, 15)), 15);
-assert.strictEqual(r2(snowInches(25.4, 1500)), 15);
-assert.strictEqual(snowInches(null, 10), 0);
+// Plumes: members and RRFS as lines, NBM left out, the best line carries its range, 3-hour amounts
+// from the running total, mph -> kts
+{
+    const plume = {
+        start: 0, leads: [3, 6, 9],
+        runs: {
+            M01: { tmp: [30, 31, 32], qpf: [0.1, 0.1, 0.4], wnd: [10, 10, 10], sno: [0, 1, 3] },
+            M02: { tmp: [32, null, 34], qpf: [0, 0.2, 0.2], wnd: [20, 20, 20], sno: [0, 3, 3] },
+            RRFS: { tmp: [31, 31, 31], qpf: [0, 0, 0], wnd: [0, 0, 0], sno: [0, 0, 0] }, NBM: { tmp: [40, 40, 40] },
+        },
+        best: {
+            tmp: { mid: [31, 32, null], p10: [28, 29, null], p25: [30, 31, null], p75: [32, 33, null], p90: [34, 35, null] },
+            wnd: { mid: [10, 10, 10], p10: [5, 5, 5], p25: [8, 8, 8], p75: [12, 12, 12], p90: [15, 15, 15] },
+        },
+        ptype: { snow: [0, 0.5, 1], rain: [1, 0.5, 0], zr: [0, 0, 0], ip: [0, 0, 0] },
+    };
+    const tmp = shapePlume(plume, '3hrly-TMP');
+    assert.deepStrictEqual(Object.keys(tmp), ['M01', 'M02', 'RRFS', 'Mean']);
+    assert.deepStrictEqual(tmp.M02, [{ x: 3 * 3600e3, y: 32 }, { x: 9 * 3600e3, y: 34 }], 'a missing hour is a gap, not a zero');
+    assert.deepStrictEqual(tmp.Mean[0], { x: 3 * 3600e3, y: 31, p10: 28, p25: 30, p75: 32, p90: 34 });
+    assert.strictEqual(tmp.Mean.length, 2);
+    assert.deepStrictEqual(shapePlume(plume, '3hrly-QPF').M01.map(p => p.y), [0.1, 0, 0.3]);
+    assert.strictEqual(shapePlume(plume, '3h-10mWND').Mean[0].p90, 13.03);
+    const sno = shapePlume(plume, '3hrly-SNO');
+    assert.deepStrictEqual(sno.Mean.map(p => p.y), [0, 2, 1], 'no learned range: the plain member mean');
+    assert.strictEqual(sno.Mean[0].p10, undefined);
+    assert.deepStrictEqual(shapePtype(plume)[1], { x: 6 * 3600e3, snow: 0.5, rain: 0.5, zr: 0, ip: 0 });
+}
 
-// Hourly member series: totals accumulate, 3h buckets sum hours 1-3, 4-6
-const n = 7;
-const series = {
-    ftimes: Array.from({ length: n }, (_, i) => i * 3600),
-    t2ms: Array(n).fill(273.15), u10m: Array(n).fill(3), v10m: Array(n).fill(4),
-    tp01: [0, 25.4, 25.4, 25.4, 0, 0, 25.4], snfl: Array(n).fill(null), snra: null
-};
-const total = shapeMemberSeries(series, 'Total-QPF', 0);
-assert.strictEqual(total[n - 1].y, 4);
-assert.deepStrictEqual(shapeMemberSeries(series, '3hrly-QPF', 0), [{ x: 3 * 3600e3, y: 3 }, { x: 6 * 3600e3, y: 1 }]);
-assert.strictEqual(shapeMemberSeries(series, '3hrly-TMP', 0)[0].y, 32);
-assert.strictEqual(shapeMemberSeries(series, '3h-10mWND', 0)[0].y, 9.72);
-
-// Ensemble band: accumulations never go negative, totals sum buckets
-const ens = { hours: [3, 6], mean: { qpf: [2.54, 2.54] }, sprd: { qpf: [25.4, 0] } };
-const band = shapeEnsembleMean(ens, 'Total-QPF', 0);
-assert.strictEqual(band[1].y, 0.2);
-assert.strictEqual(band[0].p10, 0);
-
-// SPC members -> Mean across members at each time
-const sref = processSref({ A: { data: [[1, '1'], [2, '3']] }, B: { data: [[1, '3'], [2, '5']] }, C: { data: [] } });
-assert.deepStrictEqual(sref.Mean, [{ x: 1, y: 2 }, { x: 2, y: 4 }]);
-assert.ok(!('C' in sref));
+// Odds: any amount between the ones carried, the hour the chance is nearly settled, and a yes or no
+{
+    const odds = { from: 0, times: [3, 6, 9, 12].map(h => h * 3600),
+        rain: { chance: { 0.1: [0.2, 0.8, 0.9, 0.9], 0.5: [0, 0.4, 0.68, 0.7], 1: [0, 0.1, 0.2, 0.3] }, range: [0.1, 0.6, 1.4] } };
+    assert.deepStrictEqual(chanceOf(odds, 'rain', 0.5), [0, 0.4, 0.68, 0.7]);
+    const mid = chanceOf(odds, 'rain', 0.75);
+    assert.ok(mid[3] < 0.7 && mid[3] > 0.3, 'between its neighbours');
+    assert.strictEqual(chanceOf(odds, 'rain', 0.05), null, 'less than the smallest amount');
+    assert.strictEqual(chanceOf(odds, 'rain', 2), null, 'more than the largest');
+    assert.strictEqual(chanceOf(odds, 'snow', 1), null);
+    const forecast = { settled: by => by.findIndex(c => c >= 0.9 * by[by.length - 1]) };
+    const n = shapeOddsNotify(odds, 'rain', 0.5, 60, forecast, 'UTC');
+    assert.deepStrictEqual([n.notify, n.chance, n.by], [true, 70, 9 * 3600]);
+    assert.strictEqual(n.text, '70% chance of 0.5 in or more of rain by Thursday 9 AM');
+    assert.strictEqual(shapeOddsNotify(odds, 'rain', 0.5, 75, forecast, 'UTC').notify, false);
+}
 
 // Settings: unknown keys and wrong types dropped, stations validated
 assert.deepStrictEqual(pickSettings({ siteName: 'X', evil: 1, analyticsEnabled: 'yes', defaultStations: ['JFK'] }),

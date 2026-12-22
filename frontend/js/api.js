@@ -2,21 +2,30 @@
  * Data access and ensemble statistics
  */
 
+const BUILDING_WAIT_MS = 3000;
+const BUILDING_TRIES = 50;   // a run nobody has asked for lately takes under a minute, one at a time
+
 /**
- * Fetch one parameter's ensemble data from the caching proxy.
- * @returns {Promise<Object>} { member: [{x, y}], Mean: [...] } (ptype: an array)
+ * One run at a place, waiting while it is being built.
+ * @param {string} place - airport code or "lat,lon"
+ * @returns {Promise<Object>} { param: { member: [{x, y}], Mean: [...] }, ptype: [...] }
  */
-export async function fetchModelData(apiBase, station, run, param, date, signal) {
-    const response = await fetch(`${apiBase}/${station}/${run}/${param}?date=${date}`, { signal });
-    if (!response.ok) {
-        const error = await response.json().catch(() => ({}));
-        throw new Error(error.details || error.error || `HTTP ${response.status}`);
+export async function fetchRun(place, run, date, signal) {
+    for (let i = 0; i < BUILDING_TRIES; i++) {
+        const response = await fetch(`/api/refs/${place}/${run}/all?date=${date}`, { signal });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.details || error.error || `HTTP ${response.status}`);
+        }
+        if (response.status !== 202) return response.json();
+        await new Promise(r => setTimeout(r, BUILDING_WAIT_MS));
+        signal?.throwIfAborted();
     }
-    return response.json();
+    throw new Error('Still being built. Try again in a minute.');
 }
 
 /**
- * Check if snow is forecast (any member > 0.1")
+ * Check if snow is forecast (half an inch in any run or at the top of the range)
  * @param {Object} snowData - Total snow data object
  * @returns {boolean} True if snow is forecast
  */
@@ -26,11 +35,11 @@ export function hasSnowForecast(snowData) {
     for (const [label, points] of Object.entries(snowData)) {
         const last = points[points.length - 1];
         if (label === 'Mean') {
-            // Precomputed band (REFS): the ensemble's upper range counts
-            if (last && last.p90 > 0.1) return true;
+            // The upper end of the range counts
+            if (last && last.p90 >= 0.5) return true;
             continue;
         }
-        if ((last?.y || 0) > 0.1) return true;
+        if ((last?.y || 0) >= 0.5) return true;
     }
 
     return false;
@@ -61,7 +70,7 @@ export function getEnsembleStats(data, useMax = false) {
         }
     }
 
-    // Precomputed ensemble band (REFS): report its P10-P90 range
+    // The learned range where there is one, else the runs' extremes below
     const mean = data['Mean'];
     const last = mean && mean[mean.length - 1];
     if (last && last.p10 !== undefined) {
@@ -83,81 +92,12 @@ export function getEnsembleStats(data, useMax = false) {
 }
 
 /**
- * Calculate percentile value from sorted array
- * @param {number[]} sortedArr - Sorted array of values
- * @param {number} percentile - Percentile (0-100)
- * @returns {number} Value at percentile
+ * The range a series' 'Mean' points carry (p10, p25, p75, p90 as [{x, y}] each), or null without one
+ * (3-hour snow, which has no record to learn a range from)
  */
-function percentile(sortedArr, p) {
-    const index = (p / 100) * (sortedArr.length - 1);
-    const lower = Math.floor(index);
-    const upper = Math.ceil(index);
-    if (lower === upper) return sortedArr[lower];
-    return sortedArr[lower] + (sortedArr[upper] - sortedArr[lower]) * (index - lower);
-}
-
-/**
- * Calculate percentile bands from ensemble data
- * Returns P10, P25, P75, P90 series aligned to common timestamps
- * @param {Object} data - Ensemble data object (member name -> [{x, y}])
- * @param {string} coreFilter - Optional: 'ARW', 'NMB', or null for all members
- * @returns {Object} Band data with p10, p25, p75, p90 arrays
- */
-export function getPercentileBands(data, coreFilter = null) {
-    if (!data) return null;
-
-    // Band precomputed server-side (REFS: mean +/- spread) rides on the Mean points
-    const mean = data['Mean'];
-    if (mean && mean.length > 0 && mean[0].p10 !== undefined) {
-        const series = key => mean.map(p => ({ x: p.x, y: p[key] }));
-        return { p10: series('p10'), p25: series('p25'), p75: series('p75'), p90: series('p90') };
-    }
-
-    // Get all member data (exclude Mean, optionally filter by core)
-    const members = [];
-    for (const [label, points] of Object.entries(data)) {
-        if (label === 'Mean' || !points || points.length === 0) continue;
-
-        // Filter by core type if specified
-        if (coreFilter === 'ARW' && !label.startsWith('AR')) continue;
-        if (coreFilter === 'NMB' && !label.startsWith('MB')) continue;
-
-        members.push(points);
-    }
-
-    if (members.length === 0) return null;
-
-    // Use first member's timestamps as reference
-    const refTimestamps = members[0].map(p => p.x);
-
-    // For each timestamp, collect values from all members and calculate percentiles
-    const p10 = [];
-    const p25 = [];
-    const p75 = [];
-    const p90 = [];
-
-    for (let i = 0; i < refTimestamps.length; i++) {
-        const x = refTimestamps[i];
-        const values = [];
-
-        for (const memberPoints of members) {
-            // Find value at this timestamp (or closest)
-            const point = memberPoints[i];
-            if (point) {
-                values.push(point.y);
-            }
-        }
-
-        if (values.length === 0) continue;
-
-        // Sort for percentile calculation
-        values.sort((a, b) => a - b);
-
-        p10.push({ x, y: percentile(values, 10) });
-        p25.push({ x, y: percentile(values, 25) });
-        p75.push({ x, y: percentile(values, 75) });
-        p90.push({ x, y: percentile(values, 90) });
-    }
-
-    return { p10, p25, p75, p90 };
+export function getPercentileBands(data) {
+    const mean = data?.Mean;
+    if (!mean?.length || mean[0].p10 === undefined) return null;
+    const series = key => mean.map(p => ({ x: p.x, y: p[key] }));
+    return { p10: series('p10'), p25: series('p25'), p75: series('p75'), p90: series('p90') };
 }

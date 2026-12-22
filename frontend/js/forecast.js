@@ -3,8 +3,8 @@
  * (frontend/forecast.test.cjs): hourly rows from the /api/forecast series,
  * sky conditions, daily summaries and the next-precipitation sentence.
  *
- * The series is one deterministic model run (RRFS), so wording states what
- * the model shows rather than a probability.
+ * The hourly series is one line (the best estimate), so its wording states what
+ * it shows; chances come from the days (NBM) and the odds (the whole ensemble).
  */
 
 import * as Z from './zone.js?v=__V__';
@@ -158,12 +158,38 @@ export function outlook(days, todayKey, name, wetSoon = false) {
     const ahead = days.filter(d => d.key !== todayKey);
     if (!ahead.length) return '';
     const top = ahead.reduce((a, d) => ((d.pop ?? 0) > (a.pop ?? 0) ? d : a));
-    const pop = top.pop ?? 0, kind = top.snow >= 0.1 ? 'snow' : 'rain';
+    const pop = top.pop ?? 0, kind = (top.snowy ?? top.snow >= 0.1) ? 'snow' : 'rain';
     if (pop >= 60) return `${kind === 'snow' ? 'Snow' : 'Rain'} likely ${name(top)} (${pop}%)`;
     if (pop >= 30) return `Chance of ${kind} ${name(top)}, ${pop}%`;
     if (pop >= 20) return `Slight chance of ${kind} ${name(top)}, ${pop}%`;
     if (ahead.length < 3) return '';
     return `${wetSoon ? 'Dry after that' : 'No rain expected'} through ${name(ahead[ahead.length - 1])}`;
+}
+
+/** Index of the hour by which a rising chance has nearly all it will get: the storm is over by then */
+export const settled = by => by.findIndex(c => c >= 0.9 * by[by.length - 1]);
+
+/**
+ * The amount worth naming from the odds: {kind, amount (in), chance (0-1), by (ms)}, or null when
+ * nothing much is likely. The largest amount with an even chance or better, else the smallest with
+ * one in five; snow before rain, and rain only from a quarter inch.
+ */
+export function oddsPick(odds) {
+    for (const [kind, least] of [['snow', 1], ['rain', 0.25]]) {
+        const rows = Object.entries(odds?.[kind]?.chance || {}).map(([a, by]) => ({ amount: Number(a), by, chance: by[by.length - 1] }))
+            .filter(r => r.amount >= least).sort((a, b) => a.amount - b.amount);
+        const even = rows.filter(r => r.chance >= 0.5);
+        const top = even.length ? even[even.length - 1] : rows.find(r => r.chance >= 0.2);
+        if (top) return { kind, amount: top.amount, chance: top.chance, by: odds.times[settled(top.by)] * 1000 };
+    }
+    return null;
+}
+
+/** "Thursday night": the part of the day holding ms, small hours counted with the evening before */
+export function dayPart(ms, weekday, hour) {
+    const h = hour(ms);
+    if (h < 5) return `${weekday(ms - 6 * 3600000)} night`;
+    return `${weekday(ms)} ${h < 12 ? 'morning' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night'}`;
 }
 
 const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
@@ -384,7 +410,8 @@ export function moonPath(cx, cy, r, phase) {
 /**
  * Daily rows from the NBM `daily` list ({date 'YYYY-MM-DD', hi, lo,
  * pop_day, qpf, snow, ptype, cloud, ...}), shaped like dailyRows' output:
- * {key, t (local noon), hi, lo, pop, qpf, snow, gust, cond}. The condition
+ * {key, t (local noon), hi, lo, hiRange, loRange, pop, qpf, snow, snowy (the day's amount is mostly
+ * snow: a trace on a rainy day does not make it one), gust, cond}. The condition
  * shows precipitation only when it is both likely (30% or more) and
  * measurable; otherwise the day's mean cloud cover.
  */
@@ -396,7 +423,9 @@ export function nbmDays(daily) {
         const c = d.cloud ?? 50;
         const cond = wet ? (d.ptype === 'snow' ? { key: 'snow', label: 'Snow' } : { key: 'rain', label: d.ptype === 'ice' ? 'Freezing rain' : 'Rain' })
             : c < 25 ? { key: 'clear', label: 'Sunny' } : c < 60 ? { key: 'partly', label: 'Partly cloudy' } : { key: 'cloudy', label: 'Cloudy' };
-        return { key: dayKey(t), t, hi: d.hi, lo: d.lo, pop: d.pop_day, qpf: d.qpf ?? 0, snow: d.snow ?? 0, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
+        const snowy = (d.snow ?? 0) >= 0.1 && (d.ptype == null || d.ptype === 'snow');
+        return { key: dayKey(t), t, hi: d.hi, lo: d.lo, hiRange: d.hi_range ?? null, loRange: d.lo_range ?? null,
+            pop: d.pop_day, qpf: d.qpf ?? 0, snow: d.snow ?? 0, snowy, gust: d.gust, wind: d.wind, cloud: d.cloud, cond };
     });
 }
 

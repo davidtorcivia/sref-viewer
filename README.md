@@ -1,26 +1,49 @@
-# SREF Viewer
+# WX-Plumes
 
-A self-hosted NYC area ensemble plume viewer with intelligent caching. View snowfall, precipitation, temperature, and wind forecasts from NOAA's SREF and REFS ensembles for JFK, LGA, EWR or any airport in the feeds. Includes a live radar map with a 60-minute nowcast.
+Self-hosted weather for any US address, from NOAA's public model data: an overview page, ensemble
+plumes, and a live radar map with a nowcast. It answers in odds that hold up ("93% chance of at least
+3" of snow by Wednesday night"), because every range is learned from how past forecasts turned out.
 
-> **Heads up:** NOAA retires the SREF model on **October 6, 2026 12Z**. Its successor
-> **REFS** (RRFS ensemble) is supported via the model toggle and becomes the default
-> once SREF is retired; SREF's last runs stay viewable from the cache until evicted
-> (roughly 12 days, as REFS runs fill the 1000-entry cache).
-> See [REFS-MIGRATION.md](REFS-MIGRATION.md).
+NOAA retired SREF, which this app was first built on, on October 6, 2026. The ensemble here is its
+successor, REFS: see [REFS-MIGRATION.md](REFS-MIGRATION.md).
 
 ## Features
 
-- Server-side caching proxy that reduces load on NOAA servers
-- Complete runs cached 14 days (immutable); partial/unavailable runs negative-cached briefly
-- Radar map page (`/radar`) - MapLibre GL + OpenFreeMap basemap + LibreWXR radar tiles with ~2h history and 60-minute nowcast, no API keys; tiles are proxied, cached and pre-warmed by the backend so frames appear instantly
-- Responsive design optimized for mobile devices (bands view + compact header on phones)
-- PWA installable with offline support (self-hosted Chart.js/MapLibre, no CDNs)
-- Auto light/dark mode based on system preference
-- Wind speed toggle between knots and mph (saved to localStorage)
-- Snow alert indicator when any ensemble member forecasts accumulation
-- Overlays of the three previous runs' means, trend vs the previous run, and confidence band (P10-P90) views
-- Precipitation-type timeline (REFS)
-- Share links pinned to the run on screen; PNG export of any chart
+- **Overview** (`/`): observed conditions, the next hours by the minute, 48 hours, 11 days, alerts, and the
+  odds of each rain and snow amount
+- **Plumes** (`/plumes`) at any address in the lower 48 and Hawaii: every REFS member, the deterministic
+  RRFS, a best estimate, and the range it lands in 8 times in 10; the three previous runs to compare;
+  a precipitation-type timeline; share links and PNG export
+- **Radar** (`/radar`): MRMS and NEXRAD, model fields, a 2-hour nowcast; MapLibre GL + OpenFreeMap, no API keys
+- **Alerts for your own app** to poll: rain about to start, or the odds of an amount passing a threshold
+- PWA with offline support, light and dark, self-hosted libraries and no CDNs
+
+## How the ranges are made
+
+The five REFS members agree with each other far more than with the weather: their own 10-90% range held
+the outcome 27-42% of the time in our tests, not 80%. So the extractor scores every forecast once its hour
+has been observed (RTMA for temperature and wind, gauge-corrected radar for rain) and builds the next
+ranges from those errors. The best estimate is the ensemble mean and NBM averaged, less the local error lately.
+
+Tested on forecasts for December 2026 that it had not learned from, at 6 to 60 hours:
+
+| | 80% range held | Best estimate's average error |
+|---|---|---|
+| Temperature | 76-81% | 1.4-2.0 F: 12-16% below NBM up to 36 h, 21-22% below RRFS after |
+| Wind | 77-81% | 2.0-2.5 mph: 9-17% below NBM up to 36 h, 21-22% below RRFS after |
+| Rain amounts | 75-80% | |
+| Snow in 24 h | 78% | median miss 0.96" (raw ensemble mean: 1.16") |
+| Daily highs and lows (NBM's own spread) | 72-81% | |
+
+Know the limits:
+
+- One month of one winter. The ranges keep learning, but summer storms are untested.
+- Snow has no live observations to learn from. Its table is trained once (`extractor/train_snow.py`).
+- Hawaii uses the mainland's spreads with no local correction, untested there.
+- Plumes and odds need the REFS grid: not Alaska or Puerto Rico.
+- Rain ranges stop at 60 hours; later days show NBM's chance of rain and its amount.
+
+`curl extractor:3002/track` inside the network shows how often the ranges are holding now.
 
 ## Quick Start
 
@@ -39,12 +62,12 @@ frontend (nginx:alpine)
     - Resolves the real client IP from X-Forwarded-For (Cloudflare/tunnel/caddy)
 
 backend (node:alpine)
-    - Express caching proxy: SPC SREF plumes, REFS via the extractor,
-      LibreWXR radar frames/tiles/alerts
-    - Persistent cache (data/cache.json), warms the latest runs and radar tiles
+    - Express API: forecasts, plumes and odds from the extractor, station history,
+      air quality, place search, alerts, radar tiles, link-preview cards
 
-extractor (debian + NCEPLIBS-bufr + ecCodes, internal)
-    - Builds REFS station plumes from NOAA's RRFS soundings and REFS grib2
+extractor (debian + ecCodes, internal)
+    - Cuts places out of NOAA's GRIB2 files, keeps the REFS members, learns the ranges,
+      renders radar and fields, runs the nowcast
 ```
 
 ## Configuration
@@ -56,12 +79,20 @@ extractor (debian + NCEPLIBS-bufr + ecCodes, internal)
 | ADMIN_USERNAME | admin | Admin panel login |
 | ADMIN_PASSWORD | (unset) | Admin panel password; `/admin` is disabled until set |
 | PORT | 3001 | Backend server port |
+| GOOGLE_POLLEN_KEY | (unset) | Google Pollen API key; the pollen card stays empty without it |
+| MEMBERS_KEEP_HOURS | 30 | Extractor: how old a run's members get before they are deleted |
+
+### Disk and bandwidth
+
+The extractor keeps every REFS member of the last 30 hours in `data/`: about 165 MB a run, 1 GB in all,
+plus up to 6 older runs visitors ask for (~150 MB each). Each run is fetched four times a day and takes
+about a minute. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
+`extractor/seed.npz`.
 
 ### Admin panel
 
 `/admin` edits the site name/description, favicon, analytics snippet, custom CSS
-and the header's station buttons (which the backend also pre-fetches for every
-new run). Any other airport can be loaded from the ICAO box in the header.
+and the plume page's airport buttons. Any other place can be typed in the header.
 
 ### Cloudflare Tunnel Deployment
 
@@ -81,7 +112,7 @@ Backend:
 ```bash
 cd backend
 npm install
-npm test          # pure-logic checks
+npm test
 node server.js
 ```
 
@@ -92,6 +123,16 @@ cd frontend
 npx serve .
 ```
 
+Tests (also run by GitHub Actions on every pull request):
+```bash
+(cd backend && npm test)
+for t in forecast charts radar-gl; do node frontend/$t.test.cjs; done
+docker build -t extractor extractor
+for t in test_members test_fields test_forecast_crops; do
+  docker run --rm -v "$PWD/extractor:/src:ro" extractor python3 /src/$t.py
+done
+```
+
 ### Project Structure
 
 ```
@@ -100,22 +141,28 @@ sref-viewer/
   README.md
   LICENSE
   backend/
-    server.js          # Express caching proxy
+    server.js          # Express API
     test.js            # node test.js
   extractor/
-    extractor.py       # REFS point extraction service
+    extractor.py       # HTTP service: forecasts, fields, radar, nowcast
+    members.py         # The REFS members: fetch, store, read at a point, odds
+    calibrate.py       # Learned ranges (pure numpy)
+    grib.py            # Fetching and grid math
+    seed.npz           # The calibration it ships with
+    train_snow.py      # Rebuilds the snow part of it
+    stations.json      # Airport codes
   frontend/
-    index.html, radar.html, admin.html
+    overview.html, index.html (plumes), radar.html, admin.html
     nginx.conf
     sw.js              # Service worker (offline shell + forecast data)
-    css/               # styles.css (plumes), radar.css
+    css/
     js/
-      config.js        # Parameters, models, run-time math, preferences
-      api.js           # Data fetching and ensemble statistics
-      charts.js        # Chart.js rendering and PNG export
+      overview.js      # Overview page
+      forecast.js      # Conditions, sentences, sun and moon (pure)
       app.js           # Plume page
+      charts.js        # Chart.js rendering and PNG export
       radar.js         # Radar page
-      site.js          # Admin settings applied to both pages
+      config.js, api.js, units.js, zone.js, signal.js, site.js
   tools/
     gen-icons.js       # Regenerates the PWA icons
 ```
@@ -124,20 +171,29 @@ sref-viewer/
 
 ### Frontend (port 8091)
 
-- `GET /` - Main application
+- `GET /?at=lat,lon` - Overview
+- `GET /plumes?at=lat,lon&name=` or `?station=JFK` - Plumes
 - `GET /radar` - Live radar map
 - `GET /admin` - Admin panel
 - `GET /api/*` - Proxied to backend
 
 ### Backend (port 3001)
 
-- `GET /health` - Health check with cache stats
-- `GET /api/cache-stats` - Cache contents (admin auth)
+- `GET /health` - Health check
 - `GET /api/settings` - Public site settings
-- `GET /api/sref/:station/:run/:param?date=YYYY-MM-DD` - Fetch SREF data
-- `GET /api/refs/:station/:run/:param?date=YYYY-MM-DD` - Fetch REFS ensemble data
-  (runs 00/06/12/18; any of ~1900 stations in the RRFS feed by ICAO, plus
-  `param=ptype` for per-hour precip-type member fractions)
+- `GET /api/refs/:place/:run/:param?date=YYYY-MM-DD` - REFS plume at an airport code or `lat,lon`; runs
+  00/06/12/18. `param` is one of `3hrly-TMP`, `3h-10mWND`, `Total-QPF`, `3hrly-QPF`, `Total-SNO`,
+  `3hrly-SNO`, `ptype`, or `all`. Each line is `[{x, y}]`; `Mean`, the best estimate, also has
+  p10/p25/p75/p90. 202 `{building: true}` while the run is being fetched: ask again.
+- `GET /api/odds?lat=&lon=` - `{from, times, rain: {chance: {"0.5": [...]}, range: [p10, p50, p90]}, snow}`:
+  the chance (0-1) of at least each amount, in inches, by each time (epoch s), counting from `from`.
+  `rain` includes melted snow.
+- `GET /api/odds/notify?lat=&lon=&rain=0.5&chance=60` - For app notifications: `{notify, chance, kind,
+  amount, by, text}`. `rain` 0.1-3 or `snow` 1-12 (inches); `notify` is true when the chance is at least
+  `chance` percent (5-95, 60 by default); `text` reads "70% chance of 0.5 in or more of rain by Thursday
+  9 AM". Odds change with each run, every 6 hours: poll every 30 minutes or so, and after notifying wait
+  for `notify` to go false before notifying again. 503 when there are no odds.
+- `GET /api/place/:place` - `{lat, lon, tz}` of an airport code or `lat,lon`
 - `GET /api/refs/status/:run?date=YYYY-MM-DD` - what the extractor is doing for a
   cycle being built (drives the status-bar progress while a cold cycle loads)
 - `GET /api/radar/frames` - LibreWXR frame index (60s shared cache)
@@ -165,9 +221,11 @@ sref-viewer/
 
 ### Extractor (internal, port 3002)
 
-- `GET /plume?sid=744860&date=YYYYMMDD&cycle=00` - Deterministic RRFS series plus REFS mean/spread at the station
+- `GET /plume?lat=&lon=&date=YYYYMMDD&cycle=00` - Every member at a point, the best estimate and its ranges
+- `GET /odds?lat=&lon=`
+- `GET /track` - How often the 80% ranges have held lately, by variable and lead
 - `GET /status?date=YYYYMMDD&cycle=00` - Build progress for a cycle
-- `GET /stations` - ICAO -> BUFR station-number index (rebuilt monthly from the feed)
+- `GET /stations` - Airport codes and where they are
 - `GET /nowcast/score` - How the nowcasts verified (`data/nowcast-score.json`), for `radar` alone,
   `hrrr` alone, the served `blend`, and `radar@<growth>` for each patch growth run side by side:
   per lead `{hit, miss, false, dry}` out to 2 hours, onset error (`abs_err / n` = mean minutes
@@ -180,30 +238,17 @@ sref-viewer/
 
 ### Operational niceties
 
-- The backend prefetches the latest run for the default stations (both models,
-  SREF until its retirement) every 5 minutes, so the first visitor after a new
-  run gets instant charts.
-- The extractor rebuilds its station index monthly (checked on each healthcheck).
 - Asset URLs are stamped with a per-build version at Docker build time -
   deploys are immediately visible through CDNs/browser caches with no manual
   cache busting.
 
 ## Data Sources
 
-- SREF plumes: [NOAA Storm Prediction Center](https://www.spc.noaa.gov/exper/sref/)
-- RRFS station soundings and REFS ensemble products: [NOAA RRFS on AWS Open Data](https://registry.opendata.aws/noaa-rrfs/) (BUFR decoded with NCEPLIBS-bufr, grib2 read with ecCodes)
+- REFS members, RRFS: [NOAA RRFS on AWS Open Data](https://registry.opendata.aws/noaa-rrfs/)
+- NBM, RTMA, HRRR, MRMS: NOAA on AWS Open Data; NEXRAD Level 3: Unidata on AWS
+- Snow measurements for training: [GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily)
 - Radar tiles: [LibreWXR](https://librewxr.net/) (CC-BY-4.0, self-hostable)
 - Basemap: [OpenFreeMap](https://openfreemap.org/) (OpenMapTiles / OpenStreetMap)
-
-## Cache Behavior
-
-Completed model runs never change, so the backend caches by completeness:
-
-- **Complete runs** (SREF >= 10 members; REFS full soundings + ensemble): cached 14 days, persisted to `data/cache.json` (at most 1000 entries, oldest evicted first)
-- **Partial runs** (still publishing): cached 10 minutes
-- **Failed fetches** (run/date doesn't exist upstream): negative-cached 5 minutes
-
-Only cache misses count against the per-IP rate limit.
 
 ## Browser Support
 

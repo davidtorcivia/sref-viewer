@@ -5,13 +5,10 @@ const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3001;
 const EXTRACTOR_URL = process.env.EXTRACTOR_URL || 'http://extractor:3002';
-const USER_AGENT = 'SREF-Viewer/1.0 (Personal Weather Tool)';
+const USER_AGENT = 'WX-Plumes/3.0 (Personal Weather Tool)';
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
-
-// NCEP discontinues SREF at this time (SCN 26-47); its cached runs stay viewable
-const SREF_RETIRED_AT = Date.UTC(2026, 9, 6, 12);
 
 const app = express();
 
@@ -19,12 +16,9 @@ const app = express();
 app.set('trust proxy', 1);
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const SREF_RUNS = ['03', '09', '15', '21'];
 const REFS_RUNS = ['00', '06', '12', '18'];
-const PARAMS = ['Total-SNO', '3hrly-SNO', 'Total-QPF', '3hrly-QPF', '3hrly-TMP', '3h-10mWND'];
 
 const round2 = v => Math.round(v * 100) / 100;
-const todayUtc = () => new Date().toISOString().slice(0, 10);
 
 /**
  * GET a URL with a timeout. Non-2xx responses throw an Error carrying
@@ -46,96 +40,13 @@ async function httpGet(url, timeoutMs) {
 
 const getJson = async (url, timeoutMs) => (await httpGet(url, timeoutMs)).json();
 
-// ============ Persistent Cache ============
+// ============ Files ============
 const DATA_DIR = path.join(__dirname, 'data');
-const CACHE_FILE = path.join(DATA_DIR, 'cache.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-const CACHE_MAX_ENTRIES = 1000;
-const COMPLETE_TTL_MS = 14 * DAY;       // Complete runs never change
-const INCOMPLETE_TTL_MS = 10 * MINUTE;  // Partial data: retry after 10 min
-const NEGATIVE_TTL_MS = 5 * MINUTE;     // Upstream failure: retry after 5 min
-
-const cache = new Map();
-try {
-    const now = Date.now();
-    for (const [key, val] of Object.entries(JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8')))) {
-        if (val.expiry > now) cache.set(key, val);
-    }
-    console.log(`[CACHE] Loaded ${cache.size} items from disk`);
-} catch (err) {
-    if (err.code !== 'ENOENT') console.error('[CACHE] Failed to load cache from disk:', err.message);
-}
-
-/**
- * A cache entry or null if missing/expired. Entries may carry `incomplete`
- * (partial member set) or `negative` (upstream failure) flags.
- */
-function getFromCache(key) {
-    const item = cache.get(key);
-    if (!item) return null;
-    if (Date.now() > item.expiry) {
-        cache.delete(key);
-        return null;
-    }
-    return item;
-}
-
-function setInCache(key, data, ttlMs = COMPLETE_TTL_MS, flags = {}) {
-    if (cache.size >= CACHE_MAX_ENTRIES) {
-        const now = Date.now();
-        for (const [k, v] of cache) if (v.expiry <= now) cache.delete(k);
-    }
-    if (cache.size >= CACHE_MAX_ENTRIES) {
-        // Map order is insertion order: drop the oldest 10% in one go
-        const drop = [...cache.keys()].slice(0, CACHE_MAX_ENTRIES / 10);
-        for (const k of drop) cache.delete(k);
-        console.log(`[CACHE] Evicted ${drop.length} oldest entries`);
-    }
-    cache.delete(key);  // re-insert at the end so eviction order stays by age
-    cache.set(key, { data, expiry: Date.now() + ttlMs, cachedAt: new Date().toISOString(), ...flags });
-    scheduleCacheSave();
-}
-
-let saveTimeout;
-function scheduleCacheSave() {
-    clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(() => {
-        // Write-then-rename: a crash mid-write must not destroy the cache
-        const tmp = `${CACHE_FILE}.tmp`;
-        fs.writeFile(tmp, JSON.stringify(Object.fromEntries(cache)), (err) => {
-            if (err) return console.error('[CACHE] Write error:', err.message);
-            fs.rename(tmp, CACHE_FILE, (e) => e && console.error('[CACHE] Rename error:', e.message));
-        });
-    }, 5000);
-}
-
-// Serve a cached/negative entry. Returns true when the response was sent.
-function sendCached(res, key, errorLabel) {
-    const cached = getFromCache(key);
-    if (!cached) return false;
-    if (cached.negative) {
-        res.set('X-Cache', 'NEGATIVE');
-        res.status(502).json({ error: errorLabel, details: cached.data, cached: true });
-    } else {
-        res.set('X-Cache', cached.incomplete ? 'INCOMPLETE-HIT' : 'HIT');
-        res.json(cached.data);
-    }
-    return true;
-}
-
-// Complete data for the long TTL; partial data briefly so every visitor
-// doesn't re-hit upstream for a run that is still publishing
-function cacheResult(res, key, data, complete) {
-    if (complete) setInCache(key, data);
-    else setInCache(key, data, INCOMPLETE_TTL_MS, { incomplete: true });
-    res.set('X-Cache', complete ? 'MISS' : 'INCOMPLETE');
-}
-
 // ============ Rate Limiting (token buckets, per client IP) ============
-// Only upstream work (cache misses) spends tokens.
 const apiBuckets = new Map();
 const tileBuckets = new Map();
 
@@ -168,78 +79,7 @@ function rateLimited(req, res, buckets, max, perSecond) {
 // ============ Routes ============
 
 app.get('/health', (req, res) => {
-    res.json({ status: 'ok', cacheSize: cache.size, uptime: process.uptime() });
-});
-
-// ============ SREF (SPC plumes) ============
-
-async function fetchSref(station, run, param, date) {
-    const ymd = date.replace(/-/g, '');
-    const url = 'https://www.spc.noaa.gov/exper/sref/srefplumes/returndata.php?' +
-        `search=${station}-${run}-${param}&file=json_sid/${ymd}_${run}/${station}&mem=:&means=`;
-    // Retry network errors, timeouts and 5xx with exponential backoff
-    for (let attempt = 1; ; attempt++) {
-        try {
-            const text = await (await httpGet(url, 15000)).text();
-            // SPC double-encodes the JSON (a JSON string holding JSON)
-            const parsed = JSON.parse(text);
-            return typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
-        } catch (err) {
-            if (attempt === 3 || err.status < 500 || err instanceof SyntaxError) throw err;
-            console.log(`[RETRY] Attempt ${attempt} failed (${err.message})`);
-            await new Promise(r => setTimeout(r, 1000 * 2 ** (attempt - 1)));
-        }
-    }
-}
-
-/** Raw SPC member series -> { label: [{x, y}] } plus a computed 'Mean'. */
-function processSref(raw) {
-    const processed = {};
-    const sums = new Map();
-    for (const [label, series] of Object.entries(raw)) {
-        if (!series.data || series.data.length === 0) continue;
-        processed[label] = series.data.map(([x, value]) => {
-            const y = parseFloat(value) || 0;
-            const agg = sums.get(x) || { sum: 0, count: 0 };
-            agg.sum += y;
-            agg.count++;
-            sums.set(x, agg);
-            return { x, y };
-        });
-    }
-    if (sums.size > 0) {
-        processed['Mean'] = [...sums.entries()].sort((a, b) => a[0] - b[0])
-            .map(([x, agg]) => ({ x, y: agg.sum / agg.count }));
-    }
-    return processed;
-}
-
-app.get('/api/sref/:station/:run/:param', async (req, res) => {
-    const station = req.params.station.toUpperCase();
-    const { run, param } = req.params;
-    const date = String(req.query.date || todayUtc());
-
-    if (!/^[A-Z]{3,4}$/.test(station)) return res.status(400).json({ error: 'Invalid station format' });
-    if (!SREF_RUNS.includes(run)) return res.status(400).json({ error: 'Invalid run time' });
-    if (!PARAMS.includes(param)) return res.status(400).json({ error: 'Invalid parameter' });
-    if (!DATE_RE.test(date)) return res.status(400).json({ error: 'Invalid date' });
-
-    const cacheKey = `${date}_${run}_${station}_${param}`;
-    if (sendCached(res, cacheKey, 'Failed to fetch from NOAA')) return;
-    if (rateLimited(req, res)) return;
-
-    console.log(`[SREF MISS] ${cacheKey}`);
-    try {
-        const processed = processSref(await fetchSref(station, run, param, date));
-        const memberCount = Object.keys(processed).length - 1;
-        cacheResult(res, cacheKey, processed, memberCount >= 10);
-        res.json(processed);
-    } catch (err) {
-        console.error(`[SREF ERROR] ${cacheKey}:`, err.message);
-        // Negative-cache so repeated loads don't hammer NOAA for runs that don't exist
-        setInCache(cacheKey, err.message, NEGATIVE_TTL_MS, { negative: true });
-        res.status(502).json({ error: 'Failed to fetch from NOAA', details: err.message });
-    }
+    res.json({ status: 'ok', uptime: process.uptime() });
 });
 
 // ============ Admin ============
@@ -396,16 +236,6 @@ app.use('/uploads', express.static(UPLOADS_DIR, {
     setHeaders: res => res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 }));
 
-app.get('/api/cache-stats', requireAuth, (req, res) => {
-    const now = Date.now();
-    res.json({
-        entries: cache.size,
-        keys: [...cache].map(([key, v]) => ({
-            key, cachedAt: v.cachedAt, expiresInMinutes: Math.round((v.expiry - now) / MINUTE)
-        }))
-    });
-});
-
 // Public site config for the frontend
 app.get('/api/settings', (req, res) => {
     const s = loadSettings();
@@ -418,187 +248,102 @@ app.get('/api/settings', (req, res) => {
     });
 });
 
-// ============ REFS (RRFS Ensemble) via extractor ============
-// NOAA publishes no per-member REFS files. The extractor returns the
-// deterministic RRFS station sounding (hourly) plus the REFS ensemble
-// mean and spread at the station grid point (3-hourly). This route shapes
-// them into the { member: [{x, y}] } format the charts consume: one
-// 'RRFS' member line and a 'Mean' whose points carry p10/p25/p75/p90
-// derived from mean +/- spread.
+// ============ Ensemble plumes ============
+// The extractor holds every REFS member for the lower 48 and Hawaii: a plume is a point in it.
+// This shapes one into the { line: [{x, y}] } the charts draw: the members (M01...), the
+// deterministic RRFS, and 'Mean', the best estimate, whose points carry p10/p25/p75/p90: the range
+// that has been right 80% (and 50%) of the time, not how far the members happen to spread.
 
-// ICAO -> 6-digit BUFR station number (verified against RPID in the files)
-const REFS_STATIONS = { JFK: '744860', LGA: '725030', EWR: '725020', BOS: '725090' };
+let airports = { list: null, at: 0 };
 
-// Full RPID -> station-number index built by the extractor (~1900 stations)
-let refsStationIndex = { stations: null, fetchedAt: 0 };
-const STATION_INDEX_TTL_MS = 6 * HOUR;
-
-async function resolveRefsSid(station) {
-    const key = station.toUpperCase();
-    if (REFS_STATIONS[key]) return REFS_STATIONS[key];
-    if (/^\d{6}$/.test(key)) return key;
-    if (!/^[A-Z]{3,4}$/.test(key)) return null;
-
-    if (!refsStationIndex.stations || Date.now() - refsStationIndex.fetchedAt > STATION_INDEX_TTL_MS) {
+/** A plume's place from its URL segment: an airport code (JFK, KJFK) or "lat,lon". Null when neither. */
+async function plumePlace(text) {
+    const m = /^(-?\d{1,2}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?)$/.exec(text);
+    if (m) return { lat: Number(m[1]), lon: Number(m[2]) };
+    const id = text.toUpperCase();
+    if (!/^[A-Z]{3,4}$/.test(id)) return null;
+    if (!airports.list || Date.now() - airports.at > 6 * HOUR) {
         try {
-            const idx = await getJson(`${EXTRACTOR_URL}/stations`, 30000);
-            refsStationIndex = { stations: idx.stations || null, fetchedAt: Date.now() };
-            console.log(`[REFS] Station index loaded: ${idx.count} stations (${idx.source})`);
+            airports = { list: (await getJson(`${EXTRACTOR_URL}/stations`, 10000)).stations, at: Date.now() };
         } catch (err) {
-            console.log('[REFS] Station index unavailable:', err.message);
+            console.log('[PLUME] Airport list unavailable:', err.message);
         }
     }
-    const idx = refsStationIndex.stations;
-    if (!idx) return null;
-    // 3-letter US identifiers are usually K-prefixed in the feed (JFK -> KJFK)
-    for (const candidate of key.length === 3 ? [`K${key}`, key] : [key]) {
-        if (idx[candidate]) return idx[candidate].sid;
+    if (!airports.list) throw new Error('Airport list unavailable');
+    // US airports go by three letters; the list has their ICAO code
+    return (id.length === 3 && airports.list[`K${id}`]) || airports.list[id] || null;
+}
+
+// A plume as the extractor gives it, shared for ten minutes: every param is cut from the same one
+const plumes = new Map();   // query -> {at, promise}
+const PLUMES_MAX = 300;     // ~20 KB each
+function fetchPlume(place, ymd, run) {
+    const key = `lat=${place.lat.toFixed(3)}&lon=${place.lon.toFixed(3)}&date=${ymd}&cycle=${run}`;
+    const hit = plumes.get(key);
+    if (hit && Date.now() - hit.at < 10 * MINUTE) return hit.promise;
+    const promise = getJson(`${EXTRACTOR_URL}/plume?${key}`, 30000);
+    const forget = () => { if (plumes.get(key)?.promise === promise) plumes.delete(key); };
+    promise.then(p => { if (p.building) forget(); }, err => { if (err.status !== 404) forget(); });
+    plumes.delete(key);
+    if (plumes.size >= PLUMES_MAX) plumes.delete(plumes.keys().next().value);
+    plumes.set(key, { at: Date.now(), promise });
+    return promise;
+}
+
+const MPH_TO_KTS = 0.868976;
+// param -> the members' series, the best line it goes with, the unit's factor, and whether it is a 3-hour amount
+const PLUME_PARAMS = {
+    '3hrly-TMP': { key: 'tmp', best: 'tmp' },
+    '3h-10mWND': { key: 'wnd', best: 'wnd', k: MPH_TO_KTS },
+    'Total-QPF': { key: 'qpf', best: 'total' },
+    '3hrly-QPF': { key: 'qpf', best: 'step', step: true },
+    'Total-SNO': { key: 'sno', best: 'snow' },
+    '3hrly-SNO': { key: 'sno', best: null, step: true },   // no record of 3-hour snow to learn a range from
+};
+
+function shapePlume(plume, param) {
+    const { key, best, k = 1, step } = PLUME_PARAMS[param];
+    const xs = plume.leads.map(h => (plume.start + h * 3600) * 1000);
+    const points = ys => xs.map((x, i) => ({ x, y: ys[i] })).filter(p => p.y != null).map(p => ({ x: p.x, y: round2(p.y * k) }));
+    const each = a => a.map((v, i) => (v == null || (i && a[i - 1] == null) ? null : Math.max(0, v - (i ? a[i - 1] : 0))));
+    const out = {};
+    for (const [name, run] of Object.entries(plume.runs)) {
+        // NBM is in the best line already; drawn as a member it would read as a seventh opinion
+        if (name === 'NBM' || !run[key]) continue;
+        out[name] = points(step ? each(run[key]) : run[key]);
     }
-    return null;
-}
-
-// Every param of a page load asks for the same plume at once: one extractor call
-const plumeInFlight = new Map();
-function fetchPlume(sid, ymd, run) {
-    const key = `${sid}_${ymd}_${run}`;
-    if (!plumeInFlight.has(key)) {
-        // Above a cold cycle's build time; nginx's proxy timeout is longer still
-        plumeInFlight.set(key, getJson(`${EXTRACTOR_URL}/plume?sid=${sid}&date=${ymd}&cycle=${run}`, 120000)
-            .finally(() => plumeInFlight.delete(key)));
+    const b = best && plume.best[best];
+    if (b) {
+        out.Mean = xs.map((x, i) => ({ x, y: b.mid[i], p10: b.p10[i], p25: b.p25[i], p75: b.p75[i], p90: b.p90[i] }))
+            .filter(p => p.y != null && p.p10 != null)
+            .map(p => Object.fromEntries(Object.entries(p).map(([n, v]) => [n, n === 'x' ? v : round2(v * k)])));
+    } else {
+        const members = Object.keys(out).filter(n => n !== 'RRFS');
+        out.Mean = xs.map(x => {
+            const ys = members.map(n => out[n].find(p => p.x === x)?.y).filter(y => y != null);
+            return { x, y: ys.length ? round2(ys.reduce((a, y) => a + y, 0) / ys.length) : null };
+        }).filter(p => p.y != null);
     }
-    return plumeInFlight.get(key);
+    return out;
 }
 
-const K_TO_F = k => (k - 273.15) * 9 / 5 + 32;
-const MS_TO_KTS = 1.94384;
-const MM_TO_IN = 1 / 25.4;
-const M_TO_IN = 39.3701;
+/** Per step, the share of the runs with each precip type. */
+const shapePtype = plume => plume.leads.map((h, i) => ({
+    x: (plume.start + h * 3600) * 1000,
+    snow: plume.ptype.snow[i], rain: plume.ptype.rain[i], zr: plume.ptype.zr[i], ip: plume.ptype.ip[i],
+}));
 
-/**
- * Liquid-equivalent snowfall (mm) -> snow depth (inches) using the
- * model's explicit snow ratio when it looks sane, else 10:1.
- * SNRA is nominally percent; values that look like ratio*100 are scaled.
- */
-function snowInches(snflMm, snra) {
-    if (snflMm === null || snflMm === undefined) return 0;
-    let ratio = 10;
-    if (typeof snra === 'number' && snra > 0) {
-        const r = snra > 100 ? snra / 100 : snra;
-        if (r >= 2 && r <= 40) ratio = r;
+// Where a plume place is and its time zone: /api/place/JFK or /api/place/39.74,-104.99
+app.get('/api/place/:place', async (req, res) => {
+    try {
+        const place = await plumePlace(req.params.place);
+        if (!place) return res.status(404).json({ error: 'No such airport' });
+        const tz = await placeZone(place.lat, place.lon);
+        res.set('Cache-Control', 'public, max-age=3600').json({ lat: place.lat, lon: place.lon, tz });
+    } catch (err) {
+        res.status(502).json({ error: 'Place unavailable', details: err.message });
     }
-    return snflMm * MM_TO_IN * ratio;
-}
-
-/** Shape one member's raw hourly series into [{x, y}] for a param. */
-function shapeMemberSeries(series, param, cycleEpochMs) {
-    const hourly = series.ftimes.map((ftime, i) => ({
-        x: cycleEpochMs + ftime * 1000,
-        tmp: series.t2ms[i] !== null ? K_TO_F(series.t2ms[i]) : null,
-        wnd: (series.u10m[i] !== null && series.v10m[i] !== null)
-            ? Math.hypot(series.u10m[i], series.v10m[i]) * MS_TO_KTS : null,
-        qpf: series.tp01[i] !== null ? series.tp01[i] * MM_TO_IN : 0,
-        sno: snowInches(series.snfl[i], series.snra ? series.snra[i] : null)
-    }));
-
-    const cumulative = key => {
-        let sum = 0;
-        return hourly.map(h => ({ x: h.x, y: round2(sum += h[key]) }));
-    };
-    // Sum hours 1-3, 4-6, ... into 3-hour buckets (x at bucket end), matching SREF
-    const buckets = key => {
-        const out = [];
-        for (let i = 1; i < hourly.length; i += 3) {
-            const bucket = hourly.slice(i, i + 3);
-            out.push({ x: bucket[bucket.length - 1].x, y: round2(bucket.reduce((s, h) => s + h[key], 0)) });
-        }
-        return out;
-    };
-    const instant = key => hourly.filter(h => h[key] !== null).map(h => ({ x: h.x, y: round2(h[key]) }));
-
-    switch (param) {
-        case '3hrly-TMP': return instant('tmp');
-        case '3h-10mWND': return instant('wnd');
-        case 'Total-QPF': return cumulative('qpf');
-        case 'Total-SNO': return cumulative('sno');
-        case '3hrly-QPF': return buckets('qpf');
-        case '3hrly-SNO': return buckets('sno');
-        default: return [];
-    }
-}
-
-/**
- * REFS ensemble mean at 3h steps as Mean points carrying a band:
- * p10/p90 = mean -/+ 1.28 spread, p25/p75 = mean -/+ 0.67 spread
- * (Gaussian quantiles). Accumulations sum the 3h buckets; their spread
- * is summed too, which assumes member wetness persists across buckets.
- */
-function shapeEnsembleMean(ens, param, cycleEpochMs) {
-    const { hours, mean, sprd } = ens;
-    const total = param.startsWith('Total-');
-    const pick = {
-        '3hrly-TMP': i => [K_TO_F(mean.tmp[i]), sprd.tmp[i] * 9 / 5],
-        '3h-10mWND': i => [mean.wnd[i] * MS_TO_KTS, sprd.wnd[i] * MS_TO_KTS],
-        '3hrly-QPF': i => [mean.qpf[i] * MM_TO_IN, sprd.qpf[i] * MM_TO_IN],
-        '3hrly-SNO': i => [mean.sno[i] * M_TO_IN, sprd.sno[i] * M_TO_IN],
-    }[total ? param.replace('Total-', '3hrly-') : param];
-    if (!pick || !hours) return [];
-
-    const nonNegative = param !== '3hrly-TMP';
-    let sum = 0, sumSprd = 0;
-    return hours.map((hour, i) => {
-        let [m, s] = pick(i);
-        if (total) {
-            m = sum += m;
-            s = sumSprd += s;
-        }
-        const q = k => round2(nonNegative ? Math.max(0, m + k * s) : m + k * s);
-        return {
-            x: cycleEpochMs + hour * HOUR,
-            y: round2(m),
-            p10: q(-1.28), p25: q(-0.67), p75: q(0.67), p90: q(1.28)
-        };
-    });
-}
-
-/** Per-hour fraction of members flagging each precip type. */
-function shapePtype(members, cycleEpochMs) {
-    const list = Object.values(members);
-    const steps = Math.min(...list.map(m => m.ftimes.length));
-    const frac = (flag, i) => list.filter(m => (m[flag] || [])[i] === 1).length / list.length;
-    return Array.from({ length: steps }, (_, i) => ({
-        x: cycleEpochMs + list[0].ftimes[i] * 1000,
-        snow: frac('wxts', i), rain: frac('wxtr', i), zr: frac('wxtz', i), ip: frac('wxtp', i)
-    }));
-}
-
-function shapePlume(plume, param, cycleEpochMs) {
-    const shaped = {};
-    for (const member of Object.keys(plume.members).sort()) {
-        const label = member === 'rrfs' ? 'RRFS' : 'M' + member.replace(/^m0*/, '').padStart(2, '0');
-        const pts = shapeMemberSeries(plume.members[member], param, cycleEpochMs);
-        if (pts.length > 0) shaped[label] = pts;
-    }
-    const labels = Object.keys(shaped);
-    const ensMean = plume.ens ? shapeEnsembleMean(plume.ens, param, cycleEpochMs) : [];
-    if (ensMean.length > 0) {
-        shaped['Mean'] = ensMean;
-    } else if (labels.length > 0) {
-        // No ensemble products: fall back to the mean across member lines
-        const sums = new Map();
-        for (const label of labels) {
-            for (const p of shaped[label]) {
-                const agg = sums.get(p.x) || { sum: 0, count: 0 };
-                agg.sum += p.y;
-                agg.count++;
-                sums.set(p.x, agg);
-            }
-        }
-        shaped['Mean'] = [...sums.entries()].sort((a, b) => a[0] - b[0])
-            .map(([x, agg]) => ({ x, y: round2(agg.sum / agg.count) }));
-    }
-    const steps = labels.length ? Math.min(...labels.map(l => shaped[l].length)) : 0;
-    return { shaped, steps };
-}
+});
 
 // What the extractor is doing for a cycle right now (drives the UI status line)
 const statusCache = new Map();
@@ -622,46 +367,92 @@ app.get('/api/refs/status/:run', async (req, res) => {
     res.json(data);
 });
 
-app.get('/api/refs/:station/:run/:param', async (req, res) => {
-    const { station, run, param } = req.params;
-    const date = String(req.query.date || todayUtc());
+// A run at a place: one param, 'ptype', or 'all' of them in one answer ({param: ...})
+app.get('/api/refs/:place/:run/:param', async (req, res) => {
+    const { run, param } = req.params;
+    const date = String(req.query.date || new Date().toISOString().slice(0, 10));
 
     if (!REFS_RUNS.includes(run)) return res.status(400).json({ error: 'Invalid run time' });
-    if (!PARAMS.includes(param) && param !== 'ptype') return res.status(400).json({ error: 'Invalid parameter' });
+    if (!PLUME_PARAMS[param] && param !== 'ptype' && param !== 'all') return res.status(400).json({ error: 'Invalid parameter' });
     if (!DATE_RE.test(date)) return res.status(400).json({ error: 'Invalid date' });
-    const sid = await resolveRefsSid(station);
-    if (!sid) {
-        return res.status(400).json({
-            error: 'Unknown REFS station. Use an ICAO code from the RRFS feed (e.g. KJFK/JFK) or a 6-digit BUFR station number.'
-        });
-    }
-
-    // Prefix versions the persisted cache: bump when the shaped output changes
-    const cacheKey = `refs2_${date}_${run}_${sid}_${param}`;
-    if (sendCached(res, cacheKey, 'REFS data unavailable')) return;
     if (rateLimited(req, res)) return;
-
-    const ymd = date.replace(/-/g, '');
     try {
-        const plume = await fetchPlume(sid, ymd, run);
-        const cycleEpochMs = Date.UTC(+ymd.slice(0, 4), +ymd.slice(4, 6) - 1, +ymd.slice(6, 8), +run);
-
-        if (param === 'ptype') {
-            const out = shapePtype(plume.members, cycleEpochMs);
-            cacheResult(res, cacheKey, out, plume.complete && out.length >= 16);
-            return res.json(out);
-        }
-
-        const { shaped, steps } = shapePlume(plume, param, cycleEpochMs);
-        const complete = plume.complete && steps >= 16;
-        cacheResult(res, cacheKey, shaped, complete);
-        console.log(`[REFS] ${cacheKey}: ${steps} pts, complete=${complete}`);
-        res.json(shaped);
+        const place = await plumePlace(req.params.place);
+        if (!place) return res.status(400).json({ error: 'Unknown place. Use an airport code (JFK, KORD) or lat,lon.' });
+        const plume = await fetchPlume(place, date.replace(/-/g, ''), run);
+        // The run is being fetched (an older one, or the newest minutes after it came out): ask again
+        if (plume.building) return res.status(202).set('Cache-Control', 'no-store').json({ building: true });
+        const shape = p => (p === 'ptype' ? shapePtype(plume) : shapePlume(plume, p));
+        res.set('Cache-Control', 'public, max-age=600')
+            .json(param === 'all' ? Object.fromEntries([...Object.keys(PLUME_PARAMS), 'ptype'].map(p => [p, shape(p)])) : shape(param));
     } catch (err) {
-        console.error(`[REFS ERROR] ${cacheKey}:`, err.message);
-        // A timed-out build keeps running in the extractor: let the next request pick it up
-        if (err.name !== 'TimeoutError') setInCache(cacheKey, err.message, NEGATIVE_TTL_MS, { negative: true });
-        res.status(502).json({ error: 'REFS data unavailable', details: err.message });
+        console.error(`[PLUME] ${req.params.place} ${date} ${run}Z:`, err.message);
+        res.status(502).json({ error: 'Ensemble data unavailable', details: err.message });
+    }
+});
+
+// ============ Odds ============
+// The chance of rain and snow amounts from now on, from every member and how past forecasts like
+// this one turned out. /api/forecast carries the same; these are for asking just that.
+
+const placeOf = req => {
+    const [lat, lon] = [Number(req.query.lat ?? NaN), Number(req.query.lon ?? NaN)];
+    return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
+};
+const fetchOdds = p => getJson(`${EXTRACTOR_URL}/odds?lat=${p.lat.toFixed(3)}&lon=${p.lon.toFixed(3)}`, 15000);
+
+app.get('/api/odds', async (req, res) => {
+    const place = placeOf(req);
+    if (!place) return res.status(400).json({ error: 'Invalid lat/lon' });
+    if (rateLimited(req, res)) return;
+    try {
+        res.set('Cache-Control', 'public, max-age=600').json(await fetchOdds(place));
+    } catch (err) {
+        res.status(err.status === 400 ? 400 : 503).json({ error: 'Odds unavailable', details: err.message });
+    }
+});
+
+/** The chance of at least `amount` inches by each hour ahead, between the amounts the odds carry. */
+function chanceOf(odds, kind, amount) {
+    const rows = Object.entries(odds?.[kind]?.chance || {}).map(([a, c]) => [Number(a), c]).sort((a, b) => a[0] - b[0]);
+    const k = rows.findIndex(([a]) => a >= amount);
+    if (!rows.length || k < 0 || (k === 0 && rows[0][0] > amount)) return null;
+    if (rows[k][0] === amount) return rows[k][1];
+    const [[a0, c0], [a1, c1]] = [rows[k - 1], rows[k]];
+    const w = (Math.sqrt(amount) - Math.sqrt(a0)) / (Math.sqrt(a1) - Math.sqrt(a0));
+    return c0.map((c, i) => c + (c1[i] - c) * w);
+}
+
+/** Whether to tell someone who asked about `amount` of `kind` at `chance` percent. */
+function shapeOddsNotify(odds, kind, amount, chance, forecast, tz) {
+    const by = chanceOf(odds, kind, amount);
+    if (!by) return null;
+    const p = by[by.length - 1];
+    const at = odds.times[forecast.settled(by)];
+    const when = new Date(at * 1000).toLocaleString('en-US', { weekday: 'long', hour: 'numeric', timeZone: tz });
+    return {
+        notify: p * 100 >= chance, chance: Math.round(p * 100), kind, amount, by: at,
+        text: `${Math.round(p * 100)}% chance of ${amount} in or more of ${kind} by ${when.replace(/ at |, /, ' ')}`,
+    };
+}
+
+app.get('/api/odds/notify', async (req, res) => {
+    const place = placeOf(req);
+    const kind = req.query.snow !== undefined ? 'snow' : 'rain';
+    const amount = Number(req.query[kind]);
+    const chance = req.query.chance === undefined ? 60 : Number(req.query.chance);
+    const [least, most] = kind === 'snow' ? [1, 12] : [0.1, 3];
+    if (!place) return res.status(400).json({ error: 'Invalid lat/lon' });
+    if (!(amount >= least && amount <= most)) return res.status(400).json({ error: `Give rain (0.1 to 3) or snow (1 to 12), in inches` });
+    if (!(chance >= 5 && chance <= 95)) return res.status(400).json({ error: 'chance is 5 to 95 (percent)' });
+    if (rateLimited(req, res)) return;
+    try {
+        const [odds, [, forecast], tz] = await Promise.all([fetchOdds(place), sharedModules(), placeZone(place.lat, place.lon)]);
+        const out = shapeOddsNotify(odds, kind, amount, chance, forecast, tz);
+        if (!out) return res.status(503).json({ error: 'Odds unavailable' });
+        res.set('Cache-Control', 'no-store').json(out);
+    } catch (err) {
+        res.status(503).json({ error: 'Odds unavailable', details: err.message });
     }
 });
 
@@ -1553,57 +1344,7 @@ app.get('/api/radar/alerts', async (req, res) => {
     }
 });
 
-// ============ Cache Warming ============
-// Prefetch the latest run for the default stations so the first visitor
-// after a new run publishes gets instant charts. Negative caching keeps
-// retries for not-yet-published runs cheap (one upstream attempt per
-// 5 minutes at most).
-const WARM_MODELS = [
-    { base: '/api/sref', runs: SREF_RUNS, lagHours: 5.33, until: SREF_RETIRED_AT },
-    // Tarball lands ~3h after the cycle, the last ensemble file ~3.5h
-    { base: '/api/refs', runs: REFS_RUNS, lagHours: 3.6 },
-];
-const WARM_INTERVAL_MS = 5 * MINUTE;
-
-/** Most recent cycle whose data should be out by `now`. */
-function latestReadyRun(runs, lagHours, now = Date.now()) {
-    let best = null;
-    for (const dayOffset of [0, -1]) {
-        const day = new Date(now + dayOffset * DAY);
-        for (const run of runs) {
-            const runEpoch = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), Number(run));
-            if (runEpoch + lagHours * HOUR <= now && (!best || runEpoch > best.runEpoch)) {
-                best = { runEpoch, run, date: new Date(runEpoch).toISOString().slice(0, 10) };
-            }
-        }
-    }
-    return best;
-}
-
-let warming = false;
-async function warmCache() {
-    if (warming) return;
-    warming = true;
-    try {
-        for (const model of WARM_MODELS) {
-            // A retired model's last run is already cached
-            if (model.until && Date.now() > model.until + model.lagHours * HOUR) continue;
-            const latest = latestReadyRun(model.runs, model.lagHours);
-            if (!latest) continue;
-            for (const station of loadSettings().defaultStations) {
-                for (const param of PARAMS) {
-                    // Through the routes so warming shares their cache and validation
-                    await fetch(`http://localhost:${PORT}${model.base}/${station}/${latest.run}/${param}?date=${latest.date}`,
-                        { signal: AbortSignal.timeout(150000) }).then(r => r.arrayBuffer()).catch(() => {});
-                    await new Promise(r => setTimeout(r, 250));
-                }
-            }
-        }
-    } finally {
-        warming = false;
-    }
-}
-
+// ============ Startup ============
 // Drop idle rate-limit buckets, stale login failures and expired sessions
 function sweep() {
     const now = Date.now();
@@ -1615,9 +1356,7 @@ function sweep() {
 }
 
 if (require.main === module) {
-    app.listen(PORT, () => console.log(`SREF proxy listening on :${PORT}`));
-    setTimeout(warmCache, 10000);
-    setInterval(warmCache, WARM_INTERVAL_MS);
+    app.listen(PORT, () => console.log(`WX-Plumes backend listening on :${PORT}`));
     setTimeout(warmRadarTiles, 5000);
     setInterval(warmRadarTiles, MINUTE);
     setInterval(sweep, 10 * MINUTE);
@@ -1798,4 +1537,4 @@ app.get('/api/og.png', async (req, res) => {
     }
 });
 
-module.exports = { app, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, latestReadyRun, snowInches, shapeMemberSeries, shapeEnsembleMean, processSref, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };
+module.exports = { app, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, shapeOddsNotify, chanceOf, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };
