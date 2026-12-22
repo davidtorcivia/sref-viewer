@@ -287,10 +287,11 @@ async function plumePlace(text) {
 // A plume as the extractor gives it, shared for ten minutes: every param is cut from the same one
 const plumes = new Map();   // query -> {until, promise}
 const PLUMES_MAX = 300;     // ~20 KB each
-function fetchPlume(place, ymd, run) {
-    const key = `lat=${place.lat.toFixed(3)}&lon=${place.lon.toFixed(3)}&date=${ymd}&cycle=${run}`;
-    const hit = plumes.get(key);
-    if (hit && Date.now() < hit.until) return hit.promise;
+function fetchPlume(place, ymd, run, onDisk) {
+    const any = `lat=${place.lat.toFixed(3)}&lon=${place.lon.toFixed(3)}&date=${ymd}&cycle=${run}`;
+    const key = onDisk ? `${any}&disk=1` : any;   // apart: "not on disk" is not "not published"
+    const hit = [plumes.get(any), plumes.get(key)].find(h => h && Date.now() < h.until);
+    if (hit) return hit.promise;
     const promise = getJson(`${EXTRACTOR_URL}/plume?${key}`, 30000);
     const entry = { until: Date.now() + 10 * MINUTE, promise };
     const forget = () => { if (plumes.get(key) === entry) plumes.delete(key); };
@@ -381,7 +382,8 @@ app.get('/api/refs/status/:run', async (req, res) => {
     res.json(data);
 });
 
-// A run at a place: one param, 'ptype', or 'all' of them in one answer ({param: ...})
+// A run at a place: one param, 'ptype', or 'all' of them in one answer ({param: ...}).
+// disk=1: only a run already fetched, else 404
 app.get('/api/refs/:place/:run/:param', async (req, res) => {
     const { run, param } = req.params;
     const date = String(req.query.date || new Date().toISOString().slice(0, 10));
@@ -393,7 +395,7 @@ app.get('/api/refs/:place/:run/:param', async (req, res) => {
     try {
         const place = await plumePlace(req.params.place);
         if (!place) return res.status(400).json({ error: 'Unknown place. Use an airport code (JFK, KORD) or lat,lon.' });
-        const plume = await fetchPlume(place, date.replace(/-/g, ''), run);
+        const plume = await fetchPlume(place, date.replace(/-/g, ''), run, req.query.disk === '1');
         // The run is being fetched (an older one, or the newest minutes after it came out): ask again
         if (plume.building) return res.status(202).set('Cache-Control', 'no-store').json({ building: true });
         const shape = p => (p === 'ptype' ? shapePtype(plume) : shapePlume(plume, p));

@@ -3,23 +3,28 @@
  */
 
 const BUILDING_WAIT_MS = 3000;
-const BUILDING_TRIES = 50;   // a run nobody has asked for lately takes under a minute, one at a time
+const BUILDING_TRIES = 50;   // waits without progress before giving up
 
 /**
  * One run at a place, waiting while it is being built.
  * @param {string} place - airport code or "lat,lon"
+ * onDisk: only if the server already has the run, instead of making it fetch a gigabyte for it
  * @returns {Promise<Object>} { param: { member: [{x, y}], Mean: [...] }, ptype: [...] }
  */
-export async function fetchRun(place, run, date, signal) {
+export async function fetchRun(place, run, date, signal, { onDisk = false } = {}) {
+    let seen = null;
     for (let i = 0; i < BUILDING_TRIES; i++) {
-        const response = await fetch(`/api/refs/${place}/${run}/all?date=${date}`, { signal });
+        const response = await fetch(`/api/refs/${place}/${run}/all?date=${date}${onDisk ? '&disk=1' : ''}`, { signal });
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));
-            throw new Error(error.details || error.error || `HTTP ${response.status}`);
+            throw Object.assign(new Error(error.details || error.error || `HTTP ${response.status}`), { status: response.status, offline: !!error.offline });
         }
         if (response.status !== 202) return response.json();
         await new Promise(r => setTimeout(r, BUILDING_WAIT_MS));
         signal?.throwIfAborted();
+        // A slow one is waited for as long as it moves
+        const { busy, done } = await fetch(`/api/refs/status/${run}?date=${date}`, { signal }).then(r => r.json()).catch(() => ({}));
+        if (busy && done !== seen) [seen, i] = [done, 0];
     }
     throw new Error('Still being built. Try again in a minute.');
 }

@@ -30,6 +30,31 @@ const assert = require('node:assert/strict');
     assert.match(f.nowcast(now, start + 30 * 60000), /^Snow ending around 2 AM$/);
     assert.equal(f.nowcast(later, start, () => '03:00'), 'Rain starting around 03:00', 'the clock comes from the caller');
 
+    // Totals of two runs, each from its own start: compared from the newer one's, at the last hour both have
+    const run = (from, ...ys) => ys.map((y, i) => ({ x: from + i * 3, y }));
+    assert.equal(f.interp(run(0, 0, 3), 1), 1);
+    assert.equal(f.interp(run(0, 0, 3), 4), null);
+    assert.deepEqual(f.rebase(run(0, 1, 2, 3, 4), run(6, 0.5, 1)), run(6, 0.5, 1.5));
+    assert.equal(f.rebase(run(0, 1, 2), run(6, 0)), null, 'it ends before the newer one starts');
+    assert.deepEqual(f.totalChange(run(6, 0.5, 1, 9), run(0, 1, 2, 3, 4), 0), { diff: -0.5, x: 9 });
+    assert.equal(f.totalChange(run(6, 0.5, 1, 9), run(0, 1, 2, 3, 4), 10), null, 'nothing ahead to compare');
+    assert.equal(f.totalChange(run(6, 0), undefined, 0), null);
+
+    // What changed since the last look, 3 hours ago or more
+    const wed = (o = {}) => [{ key: '2026-12-22', hi: 40, lo: 30, qpf: 1, snow: 9 }, { key: '2026-12-23', hi: 28, lo: 20, qpf: 0.3, snow: 3.4, snowy: true, ...o }];
+    let seen = f.rememberDays([], wed(), 0);
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-22', 2 * H), null, 'the same visit');
+    assert.deepEqual(f.whatChanged(seen, wed({ snow: 5.6, lo: 13 }), '2026-12-22', 10 * H), { what: 'snow', key: '2026-12-23', from: 3.4, to: 5.6, since: 0 });
+    assert.equal(f.whatChanged(seen, wed({ lo: 13 }), '2026-12-22', 10 * H).what, 'lo');
+    assert.equal(f.whatChanged(seen, wed({ snow: 4, hi: 30, qpf: 0.6 }), '2026-12-22', 10 * H), null, 'small changes, and the water in the snow');
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-23', 10 * H), null, 'today is under way');
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-22', 50 * H), null, 'too long ago');
+    assert.equal(f.rememberDays(seen, wed(), H).length, 1);
+    seen = f.rememberDays(seen, wed({ snow: 5 }), 4 * H);
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-22', 5 * H).from, 3.4, 'a reload keeps what it said');
+    assert.equal(f.whatChanged(seen, wed({ snow: 9 }), '2026-12-22', 8 * H).from, 5);
+    assert.equal(f.rememberDays(seen, wed(), 50 * H).length, 2, 'old ones go');
+
     // Odds: the largest even-or-better amount, else the smallest with one in five; nothing small
     const od2 = (rain, snow) => ({ times: [1, 2, 3], rain: { chance: rain }, ...(snow ? { snow: { chance: snow } } : {}) });
     assert.equal(f.settled([0.1, 0.55, 0.6]), 2, 'not before the chance is what it says');

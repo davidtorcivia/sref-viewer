@@ -45,7 +45,8 @@
             const ps = JSON.parse(localStorage.getItem('wx-places')) || [{ id: 'nyc', lat: 40.7128, lon: -74.006 }];
             // a shared link's ?at= names the place (as overview.js's route() reads it)
             const at = /[?&]at=(-?\d{1,2}(?:\.\d{1,6})?)(?:,|%2C)(-?\d{1,3}(?:\.\d{1,6})?)(?:&|$)/i.exec(location.search);
-            const near = x => at && Math.abs(x.lat - at[1]) <= 0.002 && Math.abs(x.lon - at[2]) <= 0.002;
+            const tol = at && (at[1].split('.')[1] || '').length <= 2 ? 0.006 : 0.002;
+            const near = x => at && Math.abs(x.lat - at[1]) <= tol && Math.abs(x.lon - at[2]) <= tol;
             let p = m && ps.find(x => x.id === decodeURIComponent(m[1]));
             if (at && !(p && near(p))) p = ps.find(near) || { lat: Math.round(at[1] * 1000) / 1000, lon: Math.round(at[2] * 1000) / 1000 };
             p = p || ps[0];
@@ -64,6 +65,7 @@
     <link rel="modulepreload" href="/js/forecast.js?v=__V__">
     <link rel="modulepreload" href="/js/signal.js?v=__V__">
     <link rel="modulepreload" href="/js/units.js?v=__V__">
+    <link rel="modulepreload" href="/js/push.js?v=__V__">
     <link rel="modulepreload" href="/js/zone.js?v=__V__">
     <script>
         if ('serviceWorker' in navigator) {

@@ -244,6 +244,7 @@ body { -webkit-tap-highlight-color: transparent; }
 .sg-story { margin-top: auto; padding-top: 20px; max-width: 680px; }
 .sg-lead { font-size: clamp(38px, 5vw, 80px); line-height: 0.95; font-weight: 820; font-variation-settings: 'wdth' 60; text-wrap: balance; }
 .sg-lead.is-long { font-size: clamp(28px, 3vw, 44px); line-height: 1.04; }
+.sg-changed { margin-top: 10px; font-size: clamp(15px, 1.3vw, 18px); line-height: 1.3; font-weight: 700; text-wrap: pretty; }
 .sg-sentence { margin-top: 10px; font-size: clamp(17px, 1.6vw, 22px); line-height: 1.3; font-weight: 500; font-variation-settings: 'wdth' 92; text-wrap: pretty; }
 .sg-story .sg-btn { min-height: 44px; margin-top: 18px; }
 
@@ -703,6 +704,14 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
 .settings-head h2 { font-size: 30px; font-weight: 800; font-variation-settings: 'wdth' 58; }
 .setting { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; flex-wrap: wrap; }
 .setting-label { font-weight: 600; }
+.setting-note { font-size: 14px; color: var(--ink-2); }
+.setting-note:empty { display: none; }
+.setting-note[role="status"] { position: sticky; bottom: -20px; margin-top: 8px; padding: 10px 0; background: var(--card); color: var(--ink); font-weight: 600; }
+.setting-alert { border: 0; margin: 14px 0 0; padding: 0; min-width: 0; }
+.setting-alert legend { font-weight: 700; font-size: 17px; }
+.setting-alert .setting { padding: 4px 0; }
+.setting-alert .setting-label { font-weight: 500; }
+.sg-test { background: var(--wash); }
 .setting-h { margin-top: 22px; font-size: 20px; font-weight: 800; font-variation-settings: 'wdth' 64; }
 .setting-places { list-style: none; }
 .setting-place { display: flex; align-items: center; gap: 6px; padding: 8px 0; flex-wrap: wrap; }

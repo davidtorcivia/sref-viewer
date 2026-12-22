@@ -19,6 +19,7 @@ jobs:
         working-directory: backend
       - run: npm test
         working-directory: backend
+      - run: npx --yes eslint@9 -c .github/eslint.config.mjs frontend/js frontend/sw.js backend
       - run: node frontend/forecast.test.cjs
       - run: node frontend/charts.test.cjs
       - run: node frontend/radar-gl.test.cjs

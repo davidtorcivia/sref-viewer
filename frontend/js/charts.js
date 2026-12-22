@@ -272,6 +272,9 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
     }
 
     const touch = isTouchDevice();
+    // The now line only within the run: outside it, it would stretch the axis to today
+    const [runStart, runEnd] = dataRange({ data: { datasets } });
+    const inRun = Date.now() >= runStart && Date.now() <= runEnd;
     const chart = chartInstances[param] = new Chart(canvas.getContext('2d'), {
         type: 'line',
         data: { datasets },
@@ -290,7 +293,7 @@ export function createChart(param, data, overlayData = [], viewMode = 'spaghetti
             plugins: {
                 legend: { display: false },
                 annotation: {
-                    annotations: {
+                    annotations: !inRun ? {} : {
                         nowLine: {
                             type: 'line',
                             xMin: Date.now(),
@@ -482,13 +485,14 @@ function renderReadout(chart) {
     const v = valuesAt(chart, x);
     const f = y => formatValue(chart.$type, y);
     const hours = Math.round((x - Date.now()) / STEP) / 2;
-    const when = !live ? 'Now' : hours === 0 ? 'now' : hours > 0 ? `+${hours}h` : `\u2212${-hours}h`;
+    const [from, to] = dataRange(chart);
+    const when = !live ? (Date.now() > to ? 'End of run' : Date.now() < from ? 'Start of run' : 'Now') : hours === 0 ? 'now' : hours > 0 ? `+${hours}h` : `\u2212${-hours}h`;
 
     const item = (label, value, color) => `<div class="ro-item">
         <span class="ro-label">${color ? `<i style="background:${color}"></i>` : ''}${label}</span>
         <span class="ro-value">${value}</span></div>`;
     const items = [];
-    if (v.mean) items.push(item('Best estimate', f(v.mean.y)));
+    if (v.mean) items.push(item(chart.$param === '3hrly-SNO' ? 'Average' : 'Best estimate', f(v.mean.y)));
     if (v.lo !== null) items.push(item(v.bands ? '8 in 10' : 'Members', `${f(v.lo)}\u2013${f(v.hi)}`));
     if (v.rrfs) items.push(item('RRFS', f(v.rrfs.y)));
     for (const o of v.overlays) items.push(item(o.label, f(o.p.y), o.color));
@@ -497,7 +501,7 @@ function renderReadout(chart) {
     const layer = MAP_LAYER[chart.$param] || 'radar';
     el.innerHTML = `<div class="ro-time"><span class="ro-when">${when}</span><span class="ro-at">${fmtReadoutTime(x)}</span></div>
         <div class="ro-items">${items.join('')}</div>
-        <a class="ro-map" href="/radar?layer=${layer}&t=${Math.round(x / 1000)}${mapAt}" title="Open the map at this time">Map<span class="caret" data-dir="right"></span></a>`;
+        <a class="ro-map" href="/radar?layer=${layer}&t=${Math.round(x / 1000)}${zone ? `&tz=${encodeURIComponent(zone)}` : ''}${mapAt}" title="Open the map at this time">Map<span class="caret" data-dir="right"></span></a>`;
 }
 
 /** Every chart follows the one being scrubbed: the same hour on all of them; null is back to now */

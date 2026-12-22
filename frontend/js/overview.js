@@ -22,12 +22,13 @@ import { store, getLatestRunWithDate, previousCycle } from './config.js?v=__V__'
 import { applySiteSettings } from './site.js?v=__V__';
 import {
     hourlyRows, condition, nowcast, sunAltitude, sunPosition, sunTimes, moonPhase, moonPath, humidity, feelsLike,
-    comfort, compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, settled,
+    comfort, compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, settled, interp, rebase, totalChange, rememberDays, whatChanged,
 } from './forecast.js?v=__V__';
 import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldColor } from './signal.js?v=__V__';
 import * as U from './units.js?v=__V__';
 import * as Z from './zone.js?v=__V__';
 import { setTabPlace } from './nav.js?v=__V__';
+import { pushSupport, getAlerts, saveAlerts, sendTest, refreshAlerts } from './push.js?v=__V__';
 
 const PLACES_KEY = 'wx-places';
 const UNITS_KEY = 'wx-units';
@@ -42,6 +43,7 @@ const HOUR = 3600000;
 const NS = 'http://www.w3.org/2000/svg';
 const PAPER = '#f3f0e8';
 const SAVED_KEY = 'wx-fc:';            // + place id: the last forecast, drawn at once on the next visit
+const SEEN_KEY = 'wx-seen:';           // + place id: the forecasts seen there lately, for what changed
 const SAVED_MAX_AGE = 6 * HOUR;        // older than this the page waits for a fresh one
 
 const view = document.getElementById('view');
@@ -181,6 +183,10 @@ function daysWithObserved(daily, temp, tz) {
     if (today && temp != null) {
         today.hi = Math.max(today.hi ?? temp, temp);
         today.lo = today.lo == null ? null : Math.min(today.lo, temp);
+        // what has happened bounds the ranges too; one that has come down to a number is no range
+        const bound = (r, f) => { const b = r?.map(v => f(v, temp)); return b && b[1] - b[0] >= 1 ? b : null; };
+        today.hiRange = bound(today.hiRange, Math.max);
+        today.loRange = bound(today.loRange, Math.min);
     }
     return days;
 }
@@ -287,16 +293,6 @@ function rangeSeries(h, key) {
     const r = h?.range?.[key];
     const out = r ? r.p10.map((p10, i) => ({ x: (h.start + i * h.step) * 1000, p10, p25: r.p25[i], p75: r.p75[i], p90: r.p90[i] })).filter(m => m.p10 != null) : [];
     return out.length > 1 ? out : null;
-}
-
-// Linear value of a series' key at time t; null outside it
-function interp(series, t, key = 'y') {
-    const k = series.findIndex(p => p.x >= t);
-    if (k < 0 || series[k][key] == null) return null;
-    if (series[k].x === t || k === 0) return series[k].x === t ? series[k][key] : null;
-    const a = series[k - 1], b = series[k];
-    if (a[key] == null) return null;
-    return a[key] + (b[key] - a[key]) * (t - a.x) / (b.x - a.x);
 }
 
 // The 8-in-10 range at time t, or null
@@ -475,7 +471,7 @@ async function renderPlace(place, quiet = false) {
     top.append(heroText);
     view.append(top);
     document.title = `${place.name} · WX-Plumes`;
-    const tabPlace = () => setTabPlace({ lat: place.lat, lon: place.lon, name: place.here ? 'My location' : place.name, tz: zone });
+    const tabPlace = () => setTabPlace({ ...(place.here ? { lat: Number(place.lat.toFixed(2)), lon: Number(place.lon.toFixed(2)) } : place), name: place.name === 'My location' ? '' : place.name, tz: zone });
     tabPlace();
 
     // a place nobody has asked for before takes a while: say so instead of an empty page
@@ -518,6 +514,8 @@ async function renderPlace(place, quiet = false) {
     const storyBox = el('div', 'sg-story');
     const lead = el('p', 'sg-lead'), sentence = el('p', 'sg-sentence');
     storyBox.append(lead, sentence);
+    const changed = changeText(place, f);
+    if (changed) storyBox.append(el('p', 'sg-changed', changed));
     const tell = nc => {
         const s = story(f, nc);
         lead.textContent = s.lead;
@@ -815,6 +813,24 @@ function story(f, nc = null) {
         : dayLead ? [dayLead, cond, near, chance, odds] : [cond, near, odds];
     const [lead, ...rest] = parts.filter(Boolean);
     return { lead: lead || '', rest: rest.length ? `${rest.join('. ')}.` : '' };
+}
+
+// "Wednesday's snow is up to 5.6" from 3.4", since you looked at 8 PM yesterday.", or ''
+function changeText(place, f) {
+    if (place === shared || f.raw.building || !f.days.length) return '';
+    const now = Date.now(), seen = readJson(SEEN_KEY + place.id, []);
+    // (a GPS place that moved has another place's forecasts behind it)
+    const same = seen.filter(s => Math.abs(s.lat - place.lat) <= 0.05 && Math.abs(s.lon - place.lon) <= 0.05);
+    const c = whatChanged(same, f.days, zDay(now), now);
+    store.set(SEEN_KEY + place.id, JSON.stringify(rememberDays(same, f.days, now).map(s => ({ lat: place.lat, lon: place.lon, ...s }))));
+    if (!c) return '';
+    const day = f.days.find(d => d.key === c.key), snow = c.what === 'snow';
+    const say = v => (c.what === 'hi' || c.what === 'lo' ? deg(v) : rain(v, snow));
+    const name = zDate(day.t, (day.t - now) / 86400000 <= 6 ? { weekday: 'long' } : { month: 'long', day: 'numeric' });
+    const what = { snow: 'snow', rain: 'rain', hi: 'high', lo: 'low' }[c.what];
+    const back = Math.round((zNoon(now) - zNoon(c.since)) / 86400000);
+    const when = `${hourText(c.since)}${back === 1 ? ' yesterday' : back > 1 ? ` ${zDate(c.since, { weekday: 'long' })}` : ''}`;
+    return `${name}\u2019s ${what} is ${c.to > c.from ? 'up' : 'down'} to ${say(c.to)} from ${say(c.from)} when you looked at ${when}.`;
 }
 
 // "70% chance of at least 1" by Thursday night"
@@ -1498,7 +1514,14 @@ function oddsSection(f) {
         pick(0);
         head.append(seg);
     } else sec.classList.add('is-single');
-    sec.append(head, ...blocks, el('p', 'sg-key', 'Each shape is the chance of having that much so far. A full row is certain.'));
+    const key = el('p', 'sg-key', 'Each shape is the chance of having that much so far. A full row is certain.');
+    if (pushSupport().reason !== 'unsupported') {
+        const alert = el('button', 'text-link', 'Alert me');
+        alert.type = 'button';
+        alert.addEventListener('click', () => { document.getElementById('settingsBtn').click(); alertsBox.previousElementSibling.scrollIntoView(); });
+        key.append(alert);
+    }
+    sec.append(head, ...blocks, key);
     return sec;
 }
 
@@ -1712,7 +1735,8 @@ function plumePanel(place, f) {
     const legend = el('div', 'plume-legend');
     const foot = el('div', 'panel-foot');
     const more = el('a', 'text-link', 'Full plumes');
-    more.href = `/plumes?${new URLSearchParams({ at: `${place.lat.toFixed(3)},${place.lon.toFixed(3)}`, name: place.here ? 'My location' : place.name, ...(zone ? { tz: zone } : {}) })}`;
+    const dp = place.here ? 2 : 3;   // the link is made to be shared: your own position only to about a kilometer
+    more.href = `/plumes?${new URLSearchParams({ at: `${place.lat.toFixed(dp)},${place.lon.toFixed(dp)}`, ...(place.name === 'My location' ? {} : { name: place.name }), ...(zone ? { tz: zone } : {}) })}`;
     foot.append(el('span', null, 'Every REFS member at this spot'), more);
     sec.append(sectionHead('Plumes'), head, trend, readout, chart, legend, foot);
 
@@ -1728,12 +1752,7 @@ function plumePanel(place, f) {
         trend.textContent = '';
         if (!d) { readout.textContent = 'Ensemble not available right now'; legend.replaceChildren(); return; }
         // A total counts from each run's own start: older runs rebased to this run's first point, to compare
-        const since = p => {
-            if (!PLUMES[i].total) return p.Mean;
-            const at = interp(p.Mean, d.Mean[0].x);
-            return at == null ? null : p.Mean.map(m => ({ ...m, y: m.y - at + d.Mean[0].y }));
-        };
-        const prevs = prev.map((p, k) => { const mean = p && since(p); return mean && { label: `${cycles[k + 1].run}Z`, mean }; }).filter(Boolean);
+        const prevs = prev.map((p, k) => { const mean = p && (PLUMES[i].total ? rebase(p.Mean, d.Mean) : p.Mean); return mean && { label: `${cycles[k + 1].run}Z`, mean }; }).filter(Boolean);
         drawPlume(chart, readout, d, PLUMES[i], prevs);
         legend.replaceChildren(...[['mean', `${latest.run}Z best estimate`], ['mem', 'Members'], ['det', 'RRFS'], ...prevs.map((p, k) => [`prev prev${k}`, p.label])]
             .map(([cls, text]) => { const e = el('span', `key key-${cls.split(' ')[0]} ${cls}`); e.append(el('i'), el('span', null, text)); return e; }));
@@ -1743,7 +1762,7 @@ function plumePanel(place, f) {
             const ts = d.Mean.map(m => m.x).filter(t => t >= Date.now() && interp(prevs[0].mean, t) != null);
             if (ts.length) {
                 const diff = spec.total
-                    ? d.Mean.find(m => m.x === ts[ts.length - 1]).y - interp(prevs[0].mean, ts[ts.length - 1])
+                    ? totalChange(d.Mean, prevs[0].mean, Date.now()).diff
                     : ts.reduce((a, t) => a + interp(d.Mean, t) - interp(prevs[0].mean, t), 0) / ts.length;
                 trend.textContent = Math.abs(diff) < spec.flat ? `Little change from the ${prevs[0].label} run`
                     : `${spec.trend[diff > 0 ? 0 : 1]} than the ${prevs[0].label} run by ${spec.delta(diff)}`;
@@ -2215,7 +2234,7 @@ function renderSettings() {
         li.append(el('span', 'setting-place-name', p.name),
             btn('↑', 'Move up', () => move(-1), i === 0), btn('↓', 'Move down', () => move(1), i === places.length - 1),
             btn('Rename', 'Rename', () => { const n = prompt('Name this place', p.name)?.trim(); if (n) p.name = n.slice(0, 60); }),
-            btn('Remove', 'Remove', () => { places = places.filter(x => x.id !== p.id); try { localStorage.removeItem(SAVED_KEY + p.id); } catch { /* none kept */ } }));
+            btn('Remove', 'Remove', () => { places = places.filter(x => x.id !== p.id); try { for (const k of [SAVED_KEY, SEEN_KEY]) localStorage.removeItem(k + p.id); } catch { /* none kept */ } dropAlerts(p); }));
         list.append(li);
     });
     const gps = el('div', 'setting');
@@ -2226,7 +2245,92 @@ function renderSettings() {
         if (store.get(GPS_KEY) === '1') { store.set(GPS_KEY, '0'); renderSettings(); route(true); } else { settingsDialog.close(); locate(true); }
     });
     gps.append(el('span', 'setting-label', 'My location'), gb);
-    body.replaceChildren(...unitRows, el('h3', 'setting-h', 'Places'), gps, list);
+    body.replaceChildren(...unitRows, el('h3', 'setting-h', 'Places'), gps, list, el('h3', 'setting-h', 'Alerts'), alertsBox);
+    renderAlerts();
+}
+
+// ---- Alerts: notifications on this device for the saved places (push.js) ----
+const alertsBox = el('div', 'setting-alerts');
+alertsBox.id = 'alerts';
+let mine = null;          // {alerts, quiet} as the server has them; null until asked for
+let alertsBusy = false;
+const near2 = v => Math.round(v * 100) / 100;   // the server keeps places to about a kilometer
+const isAt = p => a => a.lat === near2(p.lat) && a.lon === near2(p.lon);
+const ALERT_CHANCE = 60;
+
+/** Save this list and show what came of it. From a click: the first one asks for permission. */
+async function keepAlerts(next, done) {
+    if (alertsBusy) return;
+    alertsBusy = true;
+    renderAlerts('Saving\u2026');
+    let note = done;
+    try { mine = await saveAlerts(next); } catch (err) { note = err.message; }
+    alertsBusy = false;
+    renderAlerts(note);
+}
+
+function dropAlerts(p) {
+    const at = isAt(p);
+    // (another saved place may round to the same spot)
+    if (mine?.alerts.some(at) && !places.some(x => isAt(x)(p) || (near2(x.lat) === near2(p.lat) && near2(x.lon) === near2(p.lon)))) {
+        keepAlerts({ ...mine, alerts: mine.alerts.filter(a => !at(a)) }, `Alerts for ${p.name} are off.`);
+    }
+}
+
+function renderAlerts(note = '') {
+    const say = text => { const p = el('p', 'setting-note', text); p.setAttribute('role', 'status'); return p; };
+    const support = pushSupport();
+    if (!support.ok) return alertsBox.replaceChildren(say(support.message));
+    if (!places.length) return alertsBox.replaceChildren(say('Save a place to get alerts for it.'));
+    if (!mine) {
+        alertsBox.replaceChildren(say(note || 'Loading\u2026'));
+        if (!note) getAlerts().then(a => { mine = a; renderAlerts(); }, err => renderAlerts(err.message));
+        return;
+    }
+    const choice = (label, options, picked, pick) => {
+        const row = el('div', 'setting'), seg = el('div', 'seg');
+        seg.setAttribute('role', 'group');
+        seg.setAttribute('aria-label', label);
+        for (const [value, text] of options) {
+            const b = el('button', 'seg-btn', text);
+            b.type = 'button';
+            b.disabled = alertsBusy;
+            b.setAttribute('aria-pressed', String(value === picked));
+            b.addEventListener('click', () => { if (value !== picked) pick(value); });
+            seg.append(b);
+        }
+        row.append(el('span', 'setting-label', label), seg);
+        return row;
+    };
+    const parts = [el('p', 'setting-note', `Notifications on this device. For amounts, once the chance over the next 60 hours reaches ${ALERT_CHANCE}%.`)];
+    for (const p of places) {
+        const at = isAt(p), have = mine.alerts.filter(at);
+        const set = (is, alert) => keepAlerts({ ...mine, alerts: [...mine.alerts.filter(a => !(at(a) && is(a))), ...(alert ? [{ lat: near2(p.lat), lon: near2(p.lon), name: p.name, ...alert }] : [])] });
+        const odds = (kind, label, amounts) => {
+            const is = a => a.type === 'odds' && a.kind === kind;
+            return choice(label, [[0, 'Off'], ...amounts.map(a => [a, amountText(a, kind === 'snow')])], have.find(is)?.amount ?? 0,
+                amount => set(is, amount && { type: 'odds', kind, amount, chance: ALERT_CHANCE }));
+        };
+        const soon = a => a.type === 'soon';
+        const box = el('fieldset', 'setting-alert');
+        box.append(el('legend', null, p.name),
+            choice('Rain or snow about to start', [[false, 'Off'], [true, 'On']], have.some(soon), on => set(soon, on && { type: 'soon', within: 20 })),
+            odds('rain', 'Rain of at least', [0.25, 0.5, 1, 2]), odds('snow', 'Snow of at least', [1, 3, 6, 12]));
+        parts.push(box);
+    }
+    if (mine.alerts.length) {
+        parts.push(choice('Quiet from 10 PM to 7 AM', [[false, 'Off'], [true, 'On']], mine.quiet, quiet => keepAlerts({ ...mine, quiet })));
+        const test = el('button', 'seg-btn sg-test', 'Send a test');
+        test.type = 'button';
+        test.disabled = alertsBusy;
+        test.addEventListener('click', () => sendTest().then(() => renderAlerts('Sent. It should arrive in a few seconds.'), err => renderAlerts(err.message)));
+        parts.push(test);
+    }
+    parts.push(say(note));
+    // a redraw keeps the keyboard where it was
+    const all = () => [...alertsBox.querySelectorAll('button')], focused = all().indexOf(document.activeElement);
+    alertsBox.replaceChildren(...parts);
+    all()[focused]?.focus();
 }
 document.getElementById('settingsBtn').addEventListener('click', () => { renderSettings(); settingsDialog.showModal(); });
 settingsDialog.querySelector('.settings-done').addEventListener('click', () => settingsDialog.close());
@@ -2312,8 +2416,8 @@ function route(keepScroll = false, restoreY = null, quiet = false) {
     const ps = allPlaces();
     // A shared link's ?at= names the place; a #p= that disagrees with it is someone else's list
     const at = atOf(location.search);
-    // (the GPS place's link is rounded to 2 decimals, the others' to 3)
-    const near = p => { const tol = p.here && at.dp <= 2 ? 0.006 : 0.002; return at && Math.abs(p.lat - at.lat) <= tol && Math.abs(p.lon - at.lon) <= tol; };
+    // (the links of the GPS place and of alerts are rounded to 2 decimals, the others' to 3)
+    const near = p => { const tol = at?.dp <= 2 ? 0.006 : 0.002; return at && Math.abs(p.lat - at.lat) <= tol && Math.abs(p.lon - at.lon) <= tol; };
     let place = m && ps.find(p => p.id === decodeURIComponent(m[1]));
     if (at && !(place && near(place))) place = ps.find(near) || sharedPlace(at);
     place ||= ps[0];
@@ -2336,8 +2440,9 @@ function route(keepScroll = false, restoreY = null, quiet = false) {
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) { hiddenAt = Date.now(); return; }
-    if (Date.now() - hiddenAt > 10 * 60000) { forecasts.clear(); histories.clear(); airs.clear(); refsCache.clear(); route(true); }
+    if (Date.now() - hiddenAt > 10 * 60000) { forecasts.clear(); histories.clear(); airs.clear(); runCache.clear(); route(true); }
 });
 applySiteSettings();
 route();
+refreshAlerts();
 if (store.get(GPS_KEY) === '1') locate(false);

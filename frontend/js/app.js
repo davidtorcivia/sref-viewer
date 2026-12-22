@@ -11,6 +11,7 @@ import { createChart, toggleCore, destroyAllCharts, exportChartPng, setZone, set
 import { applySiteSettings } from './site.js?v=__V__';
 import { setTabPlace } from './nav.js?v=__V__';
 import { fieldColor } from './signal.js?v=__V__';
+import { rebase, totalChange } from './forecast.js?v=__V__';
 
 // ============ State ============
 // A place is an airport or any spot: {path: 'JFK' | '40.713,-74.006', label, tz (once known)}
@@ -44,9 +45,28 @@ const state = {
     visibleRuns: {},               // run hour -> overlay shown (default: shown)
     hidden: hiddenKinds(),         // what the charts leave out: 'Mean', 'Band', 'MEM', 'RRFS'
     load: null,                    // AbortController of the load in progress
-    following: true,               // showing the latest run: auto-advance to new ones
-    behind: false,                 // the latest run was not out yet: showing the one before it
+    drawn: null,                   // {place, run, date} of the charts on screen
+    following: true,               // on the latest run: moves on to new ones, until another is picked
+    behind: 0,                     // runs back from the latest, which is not out yet (or we are offline)
 };
+
+/** Follow the latest run from here on */
+const toLatest = () => Object.assign(state, getLatestRunWithDate(), { following: true, behind: 0 });
+
+/** Show this run, following from it when it is the latest. False when there can be no such run */
+function pickRun(run, date) {
+    const cycle = cycleEpoch(date, run), latest = getLatestRunWithDate();
+    // (a February 30th parses, as March 2nd)
+    if (!RUNS.includes(run) || !(cycle <= Date.now()) || new Date(cycle).toISOString().slice(0, 10) !== date) return false;
+    Object.assign(state, { run, date, behind: 0, following: run === latest.run && date === latest.date });
+    return true;
+}
+
+/** Ask again: for the latest run while following it */
+function reload() {
+    if (state.following) toLatest();
+    loadAllCharts();
+}
 
 const COMPARE_CYCLES = 3;
 const isRunVisible = run => state.visibleRuns[run] ?? true;   // the previous runs show unless turned off
@@ -78,11 +98,9 @@ function init() {
     const at = /^(-?\d{1,2}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)$/.exec(url.get('at') || '');
     if (at) state.place = { ...spot(Number(at[1]), Number(at[2]), (url.get('name') || '').slice(0, 60)), tz: url.get('tz') };
     else if (/^[A-Za-z]{3,4}$/.test(url.get('station') || '')) state.place = airport(url.get('station').toUpperCase());
-    Object.assign(state, getLatestRunWithDate());
+    toLatest();
     // (a link from the SREF days names one of its runs, at 03, 09, 15 or 21Z: the latest instead)
-    if (RUNS.includes(url.get('run')) && /^\d{4}-\d{2}-\d{2}$/.test(url.get('date') || '')) {
-        Object.assign(state, { run: url.get('run'), date: url.get('date') });
-    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(url.get('date') || '')) pickRun(url.get('run'), url.get('date'));
 
     elements.dateInput.max = new Date().toISOString().slice(0, 10);
 
@@ -96,16 +114,15 @@ function init() {
     document.addEventListener('keydown', e => { if (e.key === 'Escape') elements.placeResults.hidden = true; });
     elements.dateInput.addEventListener('change', e => {
         if (!e.target.value) return;
-        state.date = e.target.value;
-        state.behind = false;
+        // today's evening run is not out in the morning: the latest is then
+        if (!pickRun(state.run, e.target.value)) toLatest();
         loadAllCharts();
     });
     elements.runSelect.addEventListener('change', e => {
-        state.run = e.target.value;
-        state.behind = false;
+        if (!pickRun(e.target.value, state.date)) toLatest();
         loadAllCharts();
     });
-    elements.reloadBtn.addEventListener('click', loadAllCharts);
+    elements.reloadBtn.addEventListener('click', reload);
     $('shareBtn').addEventListener('click', shareLink);
     $('helpBtn').addEventListener('click', () => elements.helpDialog.showModal());
     // Backdrop click closes (the inner wrapper fills the dialog box)
@@ -179,8 +196,6 @@ function syncControls() {
 
     // The address bar pins run/date only when they aren't the latest, so a
     // reload or bookmark keeps following new runs
-    const latest = getLatestRunWithDate();
-    state.following = state.behind || (latest.run === state.run && latest.date === state.date);
     history.replaceState(null, '', shareUrl(!state.following));
 }
 
@@ -206,7 +221,7 @@ async function checkForNewRun() {
         await fetchRun(place.path, latest.run, latest.date);
         // The user may have moved on while the probe ran
         if (!state.following || state.place !== place) return;
-        Object.assign(state, latest, { behind: false });
+        toLatest();
         loadAllCharts();
     } catch { /* not published yet: try again next minute */ }
     finally { probing = false; }
@@ -253,7 +268,7 @@ function selectPlace(place) {
     elements.placeInput.blur();
     state.place = place;
     store.set(PLACE_KEY, JSON.stringify(place));
-    loadAllCharts();
+    reload();
 }
 
 /** An airport code goes straight there; anything else is looked up, and asked about when it is not one place */
@@ -388,8 +403,8 @@ function attachEventHandlers() {
         btn.addEventListener('click', () => {
             const param = btn.dataset.params.split(' ').find(p => !$(`card-${p}`).hidden);
             exportChartPng(param,
-                `REFS • ${state.place.label} • ${state.run}Z ${state.date}`,
-                `REFS_${state.place.label.replace(/[^\w-]+/g, '-')}_${state.date}_${state.run}Z_${param}`);
+                `REFS • ${state.drawn.place.label} • ${state.drawn.run}Z ${state.drawn.date}`,
+                `REFS_${state.drawn.place.label.replace(/[^\w-]+/g, '-')}_${state.drawn.date}_${state.drawn.run}Z_${param}`);
         });
     });
 
@@ -470,8 +485,14 @@ async function loadAllCharts() {
     document.title = `${place.label} · Plumes`;
     state.data = {};
     state.previousRuns = {};
-    // The first load holds the page's shape; a later one leaves the last charts up, dimmed
-    if (!elements.mainContent.querySelector('.chart-section')) buildLayout();
+    // A new run at the same place leaves the last charts up, dimmed; another place's must not stay under its name
+    if (state.drawn?.place.path !== place.path || !elements.mainContent.querySelector('.chart-section')) {
+        state.drawn = null;
+        buildLayout();
+        tellSummary('Loading the forecast');
+        elements.trendText.textContent = '';
+        elements.ptypeStrip.replaceChildren();
+    }
     renderLayers();
     for (const el of [elements.mainContent, elements.plTop]) el.setAttribute('aria-busy', 'true');
     elements.lastUpdate.textContent = elements.nextRun.textContent = '';
@@ -480,6 +501,11 @@ async function loadAllCharts() {
 
     try {
         let failure = null;
+        // What is still ahead, for the summary: only the latest run's odds say
+        const odds = state.following ? Promise.resolve(located)
+            .then(w => (place.path.includes(',') ? place.path.split(',') : [place.lat ?? w.lat, place.lon ?? w.lon]))
+            .then(([lat, lon]) => fetch(`/api/odds?lat=${lat}&lon=${lon}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) }))
+            .then(r => (r.ok ? r.json() : null)).catch(() => null) : null;
         const [all, where] = await Promise.all([fetchRun(place.path, run, date, signal).catch(err => { failure = err; return null; }), located]);
         if (signal.aborted) return;
         if (where?.tz) {
@@ -490,30 +516,36 @@ async function loadAllCharts() {
         const at = place.path.includes(',') ? place.path.split(',').map(Number) : [place.lat, place.lon];
         setMapPlace(...at);
         setTabPlace({ lat: at[0], lon: at[1], name: place.label, tz: place.tz, station: place.path.includes(',') ? undefined : place.path });
-        // The newest run can be later than usual: the one before it until it is out
-        const latest = getLatestRunWithDate();
-        if (!all && !state.behind && run === latest.run && date === latest.date) {
-            Object.assign(state, previousCycle(date, run), { behind: true });
+        // The newest run can be later than usual: the one before it until it is out. Offline, the newest one kept.
+        // (a place outside the forecast area, or asking too often, is no better with another run)
+        const offline = failure?.offline || (failure instanceof TypeError && navigator.onLine === false);
+        if (!all && state.following && ![400, 429].includes(failure?.status) && state.behind < (offline ? 4 : 1)) {
+            Object.assign(state, previousCycle(date, run), { behind: state.behind + 1 });
             return loadAllCharts();
         }
         state.hasSnow = hasSnowForecast(all?.['Total-SNO']);
         const params = (state.hasSnow ? CONFIG.snowOrder : CONFIG.defaultOrder).filter(p => Object.keys(all?.[p] || {}).length);
         for (const el of [elements.mainContent, elements.plTop]) el.removeAttribute('aria-busy');
         renderNextRun();
-        updateWeatherSummary(params.length > 0, all);
         if (!params.length) {
+            tellSummary(offline ? 'You are offline' : 'No plumes to show');
             setStatus(`${run}Z run, ${dateText(date)}.`);
             elements.ptypeStrip.replaceChildren();
             paintField();
             elements.trendText.textContent = '';
-            return showMissing(failure);
+            state.drawn = null;
+            return showMissing(failure, offline);
         }
         for (const p of params) state.data[p] = all[p];
+        state.drawn = { place, run, date };
         buildLayout();
         for (const p of params) renderChart(p, all[p]);
-        updateWeatherSummary(true);
+        const ahead = await odds;
+        if (signal.aborted) return;
+        updateWeatherSummary(ahead);
         paintField();
-        setStatus(`REFS ${run}Z run, ${dateText(date)}.`);
+        const kept = navigator.onLine === false ? 'You are offline: showing the' : 'REFS';
+        setStatus(`${kept} ${run}Z run, ${dateText(date)}.`);
         elements.lastUpdate.textContent = `Loaded ${new Date().toLocaleTimeString('en-US', {
             hour: 'numeric', minute: '2-digit', timeZone: zone, timeZoneName: 'short'
         })}.`;
@@ -527,20 +559,19 @@ async function loadAllCharts() {
 const dateText = date => new Date(`${date}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' });
 
 /** No run to draw: say why once, with a way on */
-function showMissing(failure) {
+function showMissing(failure, offline) {
     destroyAllCharts();
     const box = Object.assign(document.createElement('div'), { className: 'missing' });
     box.setAttribute('role', 'alert');
     const text = (tag, t) => Object.assign(document.createElement(tag), { textContent: t });
-    const offline = navigator.onLine === false;
     box.append(text('p', offline ? 'The charts load again once you are back.'
             : failure instanceof TypeError ? 'The charts did not load. Try again in a moment.'
             : 'REFS covers the lower 48 and Hawaii. This run may not be out yet, or may be too old to fetch.'));
     if (failure?.message && !offline && !(failure instanceof TypeError)) box.append(text('small', failure.message));
     const row = Object.assign(document.createElement('div'), { className: 'missing-actions' });
     const act = (label, cls, fn) => { const b = Object.assign(text('button', label), { type: 'button', className: cls }); b.addEventListener('click', fn); row.append(b); };
-    act('Try again', 'btn', loadAllCharts);
-    if (!state.following) act('Latest run', 'btn btn-ghost', () => { Object.assign(state, getLatestRunWithDate(), { behind: false }); loadAllCharts(); });
+    act('Try again', 'btn', reload);
+    if (!state.following) act('Latest run', 'btn btn-ghost', () => { toLatest(); loadAllCharts(); });
     box.append(row);
     elements.layerBar.replaceChildren();
     elements.mainContent.replaceChildren(box);
@@ -594,7 +625,7 @@ function renderTake(param, data) {
         return;
     }
     const top = stats.max * 1.15 || 1;
-    box.replaceChildren(one(total && mean.length ? `By ${endText(mean[mean.length - 1].x)}` : type === 'wind' ? 'Peak' : 'Heaviest 3 hours', stats, 0, top));
+    box.replaceChildren(one(total && mean.length ? `${endText(mean[0].x)} to ${endText(mean[mean.length - 1].x)}` : type === 'wind' ? 'Peak' : 'Heaviest 3 hours', stats, 0, top));
 }
 
 /** While a run is being built server-side, show how far along it is. Returns a stop fn. */
@@ -620,8 +651,10 @@ function comparisonCycles() {
 function getOverlayData(param) {
     const overlays = [];
     for (const [i, { run }] of comparisonCycles().entries()) {
-        const mean = state.previousRuns[run]?.[param]?.['Mean'];
-        if (isRunVisible(run) && mean) {
+        const own = state.previousRuns[run]?.[param]?.['Mean'], shown = state.data[param]?.Mean;
+        // a total counts from its own run's start: from the shown run's, to compare
+        const mean = own && param.startsWith('Total') && shown?.length ? rebase(own, shown) : own;
+        if (isRunVisible(run) && mean?.length) {
             overlays.push({ label: `${run}Z Mean`, data: mean, rank: i });
         }
     }
@@ -638,16 +671,17 @@ function renderLayers() {
         </div>
         <div class="layers" role="group" aria-label="Compare earlier runs">
             <span class="layers-k">Earlier runs</span>
-            ${comparisonCycles().map(({ run, date }, i) => chip(`data-run="${run}" style="--dot: var(${runToken(i)})"`, isRunVisible(run), `Best estimate of the ${run}Z run, ${dateText(date)}`, `${run}Z`)).join('')}
+            ${comparisonCycles().map(({ run, date }, i) => chip(`data-run="${run}" data-date="${date}" style="--dot: var(${runToken(i)})"`, isRunVisible(run) && Boolean(state.previousRuns[run]), `Best estimate of the ${run}Z run, ${dateText(date)}`, `${run}Z`)).join('')}
         </div>`;
     bar.onclick = e => {
         const b = e.target.closest('.layer');
         if (!b) return;
-        const { core, run } = b.dataset, on = b.getAttribute('aria-pressed') !== 'true';
+        const { core, run, date } = b.dataset, on = b.getAttribute('aria-pressed') !== 'true';
         b.setAttribute('aria-pressed', String(on));
         if (run) {
             state.visibleRuns[run] = on;
-            rebuildCharts();
+            if (on && !state.previousRuns[run]) comparePast(run, date);
+            else rebuildCharts();
             return;
         }
         if (on) state.hidden.delete(core); else state.hidden.add(core);
@@ -666,14 +700,27 @@ function caret(dir) {
 
 const trendParam = () => state.hasSnow ? 'Total-SNO' : 'Total-QPF';
 
+/** An earlier run asked for: the server may have to fetch it first */
+async function comparePast(run, date) {
+    const { place, load: { signal } } = state, was = elements.status.textContent;
+    setStatus(`Fetching the ${run}Z run to compare…`, true);
+    const all = await fetchRun(place.path, run, date, signal).catch(() => null);
+    if (signal.aborted) return;
+    setStatus(all ? was : `${was} The ${run}Z run could not be fetched.`);
+    if (all) state.previousRuns[run] = all; else state.visibleRuns[run] = false;
+    renderLayers();
+    rebuildCharts();
+}
+
 async function fetchPreviousRuns(place, signal) {
     const cycles = comparisonCycles();
     await Promise.all(cycles.map(async ({ run, date }) => {
-        const all = await fetchRun(place.path, run, date, signal).catch(() => null);   // that one isn't available
+        const all = await fetchRun(place.path, run, date, signal, { onDisk: true }).catch(() => null);   // its switch fetches it
         if (all && !signal.aborted) state.previousRuns[run] = all;
     }));
     if (signal.aborted) return;
     updateTrendText();
+    renderLayers();
     if (cycles.some(c => isRunVisible(c.run))) rebuildCharts();
 }
 
@@ -686,43 +733,45 @@ function confidence(type, spread) {
     return spread < high ? 'narrow range' : spread < moderate ? 'moderate range' : 'wide range';
 }
 
-function updateWeatherSummary(hasData) {
-    const el = elements.weatherSummary;
-    const tell = (lead, figure, note, tag) => {
-        const p = (cls, t) => Object.assign(document.createElement('p'), { className: cls, textContent: t });
-        const f = p('sum-figure', figure || '');
-        if (tag) f.append(span('sum-tag', tag));
-        el.replaceChildren(p(`sum-lead${figure ? '' : ' is-alone'}`, lead), ...(figure ? [f] : []), p('sum-note', note || ''));
+/** The top of the page: what to expect, how much, and the fine print */
+function tellSummary(lead, figure, note, tag) {
+    const p = (cls, t) => Object.assign(document.createElement('p'), { className: cls, textContent: t });
+    const f = p('sum-figure', figure || '');
+    if (tag) f.append(span('sum-tag', tag));
+    elements.weatherSummary.replaceChildren(p(`sum-lead${figure ? '' : ' is-alone'}`, lead), ...(figure ? [f] : []), p('sum-note', note || ''));
+}
+
+/** odds: what is still to come (/api/odds), when they are of the run shown. Else its totals, over a window they name */
+function updateWeatherSummary(odds) {
+    const mean = state.data['Total-QPF']?.Mean || [], end = mean.at(-1)?.x;
+    const ahead = odds?.times?.at(-1) * 1000 === end;
+    const amount = (kind, param) => {
+        if (!ahead) return getEnsembleStats(state.data[param], false);
+        const [min, mid, max] = odds[kind].range;
+        return { min, mean: mid, max, spread: max - min };
     };
-    if (!hasData) return tell(navigator.onLine === false ? 'You are offline' : 'No plumes to show');
-    const snow = getEnsembleStats(state.data['Total-SNO'], false);
-    const rain = getEnsembleStats(state.data['Total-QPF'], false);
-    const ends = state.data['Total-QPF']?.Mean?.at(-1)?.x ?? state.data['3hrly-TMP']?.Mean?.at(-1)?.x;
-    const by = ends ? `by ${endText(ends)}` : '';
+    const snow = amount('snow', 'Total-SNO'), rain = amount('rain', 'Total-QPF');
+    const when = !end ? '' : ahead ? `by ${endText(end)}` : `from ${endText(mean[0].x)} to ${endText(end)}`;
     let lead, stats, type, digits;
     // Likely: even the low end of the range has some
     if (snow && snow.max >= 0.5) [lead, stats, type, digits] = [snow.min >= 0.1 ? 'Snow likely' : 'Snow possible', snow, 'snow', 1];
     else if (rain && rain.max > 0.1) [lead, stats, type, digits] = [rain.min >= 0.01 ? 'Rain likely' : 'Rain possible', rain, 'precip', 2];
-    else return tell('Little or no rain or snow expected', '', by ? `${cap(by)}, the end of this run.` : '');
+    else return tellSummary('Little or no rain or snow expected', '', when ? `${cap(when)}, the end of this run.` : '');
     const best = stats.mean == null ? '' : `Best estimate ${stats.mean.toFixed(digits)} in.`;
     const words = confidence(type, stats.spread);
-    if (lead.endsWith('likely')) tell(lead, `${stats.min.toFixed(digits)}\u2013${stats.max.toFixed(digits)} in`, `8 times in 10, ${by}. ${best}`, words);
-    else tell(lead, `Up to ${stats.max.toFixed(digits)} in`, `9 times in 10 no more than that, ${by}. ${best}`, words);
+    if (lead.endsWith('likely')) tellSummary(lead, `${stats.min.toFixed(digits)}\u2013${stats.max.toFixed(digits)} in`, `8 times in 10, ${when}. ${best}`, words);
+    else tellSummary(lead, `Up to ${stats.max.toFixed(digits)} in`, `9 times in 10 no more than that, ${when}. ${best}`, words);
 }
 const cap = t => t.charAt(0).toUpperCase() + t.slice(1);
 
 function updateTrendText() {
-    const param = trendParam();
+    const param = trendParam(), digits = state.hasSnow ? 1 : 2;
     const prev = previousCycle(state.date, state.run);
-    const now = getEnsembleStats(state.data[param], false);
-    const before = getEnsembleStats(state.previousRuns[prev.run]?.[param], false);
-    if (!now || !before || now.mean === null || before.mean === null) return;
-
-    const delta = now.mean - before.mean;
-    if (Math.abs(delta) < (state.hasSnow ? 0.1 : 0.05)) return;
-    const sign = delta > 0 ? '+' : '';
-    elements.trendText.replaceChildren(caret(delta > 0 ? 'up' : 'down'),
-        `${cap(delta > 0 ? 'higher' : 'lower')} than the ${prev.run}Z run (${sign}${delta.toFixed(state.hasSnow ? 1 : 2)} in)`);
+    const change = totalChange(state.data[param]?.Mean || [], state.previousRuns[prev.run]?.[param]?.Mean, 0);
+    elements.trendText.textContent = '';
+    if (!change || Math.abs(change.diff) < (state.hasSnow ? 0.1 : 0.05)) return;
+    elements.trendText.replaceChildren(caret(change.diff > 0 ? 'up' : 'down'),
+        `${change.diff > 0 ? 'Higher' : 'Lower'} than the ${prev.run}Z run (${change.diff > 0 ? '+' : ''}${change.diff.toFixed(digits)} in by ${endText(change.x)})`);
 }
 
 // ============ Precip type ============

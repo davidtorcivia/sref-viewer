@@ -166,6 +166,29 @@ export function outlook(days, todayKey, name, wetSoon = false) {
     return `${wetSoon ? 'Dry after that' : 'No rain expected'} through ${name(ahead[ahead.length - 1])}`;
 }
 
+/** Linear value of a series' key ([{x, y, ...}]) at time t; null outside it */
+export function interp(series, t, key = 'y') {
+    const k = series.findIndex(p => p.x >= t);
+    if (k < 0 || series[k][key] == null) return null;
+    if (series[k].x === t || k === 0) return series[k].x === t ? series[k][key] : null;
+    const a = series[k - 1], b = series[k];
+    if (a[key] == null) return null;
+    return a[key] + (b[key] - a[key]) * (t - a.x) / (b.x - a.x);
+}
+
+/** An older run's total counted from `run`'s first point, as that run's own is; null when it does not reach it */
+export function rebase(older, run) {
+    const [first] = run, at = first && interp(older, first.x);
+    return at == null ? null : older.filter(p => p.x >= first.x).map(p => ({ ...p, y: p.y - at + first.y }));
+}
+
+/** How far `run` is from an older one at the last time both have, still ahead of `now`: {diff, x} or null */
+export function totalChange(run, older, now) {
+    const like = older && rebase(older, run);
+    const last = like && run.filter(p => p.x >= now && interp(like, p.x) != null).at(-1);
+    return last ? { diff: last.y - interp(like, last.x), x: last.x } : null;
+}
+
 /** Index of the first hour a rising chance reads what it ends at, in whole percent: "60% by then" is true then */
 export const settled = by => by.findIndex(c => Math.round(c * 100) >= Math.round(by[by.length - 1] * 100));
 
@@ -183,6 +206,42 @@ export function oddsPick(odds) {
         if (top) return { kind, amount: top.amount, chance: top.chance, by: odds.times[settled(top.by)] * 1000 };
     }
     return null;
+}
+
+const SEEN_EVERY = 3 * 3600000, SEEN_MAX = 48 * 3600000;
+
+/** The forecasts seen at a place, with today's added: [{at, days: {date: {hi, lo, qpf, snow, snowy}}}], one per 3 hours, 2 days back */
+export function rememberDays(seen, days, now) {
+    const kept = seen.filter(s => s.at <= now && now - s.at < SEEN_MAX);
+    if (kept.some(s => now - s.at < SEEN_EVERY)) return kept;
+    return [...kept, { at: now, days: Object.fromEntries(days.map(({ key, hi, lo, qpf, snow, snowy }) => [key, { hi, lo, qpf, snow, snowy }])) }];
+}
+
+/**
+ * What matters most of what changed since the forecast last seen (3 hours ago or more), in the days after
+ * today: {what: 'snow' | 'rain' | 'hi' | 'lo', key, from, to, since (ms)}, or null when nothing much did
+ */
+export function whatChanged(seen, days, todayKey, now) {
+    const old = seen.filter(s => now - s.at >= SEEN_EVERY && now - s.at < SEEN_MAX).at(-1);
+    if (!old) return null;
+    let top = null;
+    // each change over what counts as one: an inch of snow, a quarter inch of rain, 6 degrees; amounts by a third too
+    const weigh = (what, d, from, to, least, share = 0) => {
+        if (from == null || to == null) return;
+        const by = Math.abs(to - from);
+        if (by < least || by < share * Math.max(from, to)) return;
+        if (by / least > (top?.weight ?? 0)) top = { what, key: d.key, from, to, since: old.at, weight: by / least };
+    };
+    for (const d of days) {
+        const was = old.days[d.key];
+        if (!was || d.key <= todayKey) continue;
+        weigh('snow', d, was.snow, d.snow, 1, 1 / 3);
+        if (!d.snowy && !was.snowy) weigh('rain', d, was.qpf, d.qpf, 0.25, 1 / 3);
+        weigh('hi', d, was.hi, d.hi, 6);
+        weigh('lo', d, was.lo, d.lo, 6);
+    }
+    if (top) delete top.weight;
+    return top;
 }
 
 /** "Thursday night": the part of the day holding ms, small hours counted with the evening before */

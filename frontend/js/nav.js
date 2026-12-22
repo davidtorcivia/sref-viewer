@@ -6,7 +6,7 @@ const KEY = 'wx-tab-place';
 
 function fill(p) {
     const set = (page, href) => document.querySelector(`.wx-tabs a[data-page="${page}"]`)?.setAttribute('href', href);
-    const at = `${p.lat.toFixed(3)},${p.lon.toFixed(3)}`;
+    const at = `${Number(p.lat.toFixed(3))},${Number(p.lon.toFixed(3))}`;
     const q = extra => new URLSearchParams({ at, ...(p.name ? { name: p.name } : {}), ...extra }).toString().replace('%2C', ',');
     set('weather', `/?${q({})}`);
     set('plumes', p.station ? `/plumes?station=${p.station}` : `/plumes?${q(p.tz ? { tz: p.tz } : {})}`);
