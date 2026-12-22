@@ -15,6 +15,7 @@ successor, REFS: see [REFS-MIGRATION.md](REFS-MIGRATION.md).
   RRFS, a best estimate, and the range it lands in 8 times in 10; the three previous runs to compare;
   a precipitation-type timeline; share links and PNG export
 - **Radar** (`/radar`): MRMS and NEXRAD, model fields, a 2-hour nowcast; MapLibre GL + OpenFreeMap, no API keys
+- **Push alerts** on your phone or computer: rain or snow about to start, or the odds of an amount you choose
 - **Alerts for your own app** to poll: rain about to start, or the odds of an amount passing a threshold
 - PWA with offline support, light and dark, self-hosted libraries and no CDNs
 
@@ -81,6 +82,7 @@ extractor (debian + ecCodes, internal)
 | ADMIN_PASSWORD | (unset) | Admin panel password; `/admin` is disabled until set |
 | PORT | 3001 | Backend server port, when run without Docker |
 | GOOGLE_POLLEN_KEY | (unset) | Google Pollen API key; the pollen card stays empty without it |
+| PUSH_CONTACT | the site's address | Whom push services can contact about your alerts: an `https://` or `mailto:` address |
 
 ### Disk and bandwidth
 
@@ -88,6 +90,25 @@ The extractor keeps every REFS member of the last 30 hours in `data/`: about 165
 plus up to 6 older runs visitors ask for (~150 MB each). Each run is fetched four times a day and takes
 about a minute. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
 `extractor/seed.npz`.
+
+### Alerts
+
+A device can ask to be told, per place, when rain or snow is about to start (5 to 60 minutes ahead), and
+when the chance of at least some amount reaches a percent. The backend checks each place every 2 to 4
+minutes for rain, every 30 for odds, and sends one alert per wet spell or storm. From 10 PM to 7 AM at the
+place it sends nothing: odds that still hold at 7 are told then. Quiet hours can be turned off.
+
+- **It needs HTTPS** (a tunnel or a reverse proxy; `localhost` works for trying it out).
+- **On iPhone and iPad** the app must be added to the Home Screen and opened from there (iOS 16.4 or later).
+- **What is stored**: `data/push.json` has each device's push address and keys, the site address it signed up
+  at, its alerts (the place's name and its position to 2 decimals, about a kilometer) and what it was last
+  told. No accounts, no IP addresses. `data/vapid.json` has the server's keys: keep it, since without it every
+  device has to turn alerts on again. Both are readable by the backend's user only.
+- **Who sees what**: messages go through the browser maker's push service (Google, Mozilla, Apple or
+  Microsoft), encrypted so that only the device can read them.
+- **To turn it off** on a device, remove its alerts in the app's settings: the server forgets it. Blocking
+  notifications or uninstalling works too: the server forgets the device the next time it has something to send.
+  To turn it off for everyone, stop the backend and delete `data/push.json`.
 
 ### Admin panel
 
@@ -142,7 +163,8 @@ sref-viewer/
   LICENSE
   backend/
     server.js          # Express API
-    test.js            # node test.js
+    test.js            # Pure logic and what routes refuse
+    push.test.js       # Alerts end to end, against a local push service
   extractor/
     extractor.py       # HTTP service: forecasts, fields, radar, nowcast
     members.py         # The REFS members: fetch, store, read at a point, odds
@@ -154,7 +176,7 @@ sref-viewer/
   frontend/
     overview.html, index.html (plumes), radar.html, admin.html
     nginx.conf
-    sw.js              # Service worker (offline shell + forecast data)
+    sw.js              # Service worker (offline shell + forecast data, alerts)
     css/
     js/
       overview.js      # Overview page
@@ -162,6 +184,7 @@ sref-viewer/
       app.js           # Plume page
       charts.js        # Chart.js rendering and PNG export
       radar.js         # Radar page
+      push.js          # This device's alerts: subscribe, save, test (no UI)
       config.js, api.js, units.js, zone.js, signal.js, site.js
   tools/
     gen-icons.js       # Regenerates the PWA icons
@@ -221,6 +244,18 @@ sref-viewer/
   until `raining` has been true and `raining` and `notify` have gone false before notifying again.
   503 when the radar is stale (never notify then).
   Poll no more than every 2 minutes (a scan every 2).
+- `/api/push/*` - Push alerts (`frontend/js/push.js` is the client). A device's push endpoint works like a
+  password, so it goes in the body of a POST, never in a URL. Errors are `{error}`; 429 when asked too often.
+  - `GET key` - `{key}`, the VAPID public key to subscribe with; 503 when alerts are off
+  - `POST save` `{subscription, alerts, quiet: true}` - Replaces the device's alerts and answers
+    `{alerts, quiet}` as stored. `subscription` is the browser's `PushSubscription`; an alert is
+    `{type: "soon", lat, lon, name, within: 20}` or `{type: "odds", lat, lon, name, kind: "rain" | "snow",
+    amount, chance: 60}`, with the limits of the two endpoints above. Up to 20 alerts at 5 places. A new
+    device is first sent "Weather alerts are on", and is not stored if that fails (410, 502). An empty list
+    deletes the device.
+  - `POST get` `{endpoint}` - `{alerts, quiet}`; empty for a device it does not know
+  - `POST delete` `{endpoint}`, `POST test` `{endpoint}` - `{ok: true}`
+  - `POST move` `{from, subscription}` - The alerts of the old endpoint `from` move to a new one
 
 ### Extractor (internal, port 3002)
 

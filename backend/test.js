@@ -1,6 +1,6 @@
 // Run: node test.js
 const assert = require('assert');
-const { app, airportOf, parseLatLon, shapeNotify, oklchHex, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, chanceOf, shapeOddsNotify, pickSettings, takeToken, bucketObservations, zoneByLongitude, validZone } = require('./server');
+const { app, soonStep, oddsStep, quietAt, pushEndpoint, cleanAlert, airportOf, parseLatLon, shapeNotify, oklchHex, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, chanceOf, shapeOddsNotify, pickSettings, takeToken, bucketObservations, zoneByLongitude, validZone } = require('./server');
 
 const at = iso => Date.parse(iso);
 
@@ -65,6 +65,51 @@ const at = iso => Date.parse(iso);
     assert.deepStrictEqual(parseLatLon('40.71,-74.01'), { lat: 40.71, lon: -74.01 });
     for (const bad of ['91,0', '-90.1,0', '40,181', '40', '40;-74', '1e1,0']) assert.strictEqual(parseLatLon(bad), null, bad);
 }
+
+// Alerts of rain starting: one per wet spell, and a longer wait when the rain told of never came
+{
+    const M = 60000, day = [];
+    let st = {};
+    const at = (min, notify, raining = false) => { const r = soonStep(st, { notify, raining }, 1e12 + min * M); st = r.st; if (r.send) day.push(min); };
+    at(0, true); at(2, true); at(10, false, true); at(20, false); at(30, true);   // dry for 20 minutes: the same spell
+    at(32, false, true); at(34, false); at(62, true);                            // 30 minutes after it ended: the next
+    at(64, false); at(100, true); at(219, true); at(338, true);                  // it never came, and keeps being promised
+    assert.deepStrictEqual(day, [0, 62]);
+    at(458, true);                                                               // two hours without: another
+    assert.deepStrictEqual(day, [0, 62, 458]);
+    assert.strictEqual(soonStep({}, { notify: false, raining: true }, 1e12).send, false, 'rain already falling');
+}
+
+// Odds alerts: hovering is quiet, well under the chance asked for resets, and so does a storm long past
+{
+    const T = 1.8e12, by = T / 1000 + 86400, o = chance => ({ chance, notify: chance >= 60, by });
+    const told = oddsStep({}, o(60), 60, T);
+    assert.deepStrictEqual(told, { send: true, st: { by } });
+    for (const c of [59, 50, 99]) assert.deepStrictEqual(oddsStep(told.st, o(c), 60, T), { send: false, st: told.st }, `${c}%`);
+    assert.deepStrictEqual(oddsStep(told.st, o(49), 60, T), { send: false, st: {} });
+    assert.strictEqual(oddsStep(told.st, o(70), 60, T + 37 * 3600e3).send, true, 'half a day past the time told');
+    assert.deepStrictEqual(oddsStep({ by }, { chance: 3, notify: false, by }, 5, T).st, { by }, 'a low chance resets at half of it');
+    assert.deepStrictEqual(oddsStep({ by }, { chance: 2, notify: false, by }, 5, T).st, {});
+}
+
+// Quiet hours are the place's own, on summer time or not
+{
+    const t = iso => Date.parse(iso);
+    assert.deepStrictEqual(['2026-10-06T01:59Z', '2026-10-06T02:00Z', '2026-10-06T10:59Z', '2026-10-06T11:00Z', '2026-12-06T11:00Z', '2026-12-06T04:30Z']
+        .map(x => quietAt(t(x), 'America/New_York')), [false, true, true, false, true, true]);
+    assert.strictEqual(quietAt(t('2026-10-06T02:00Z'), 'Pacific/Honolulu'), false);
+}
+
+// Push endpoints: browsers' push services over https, and nothing that only looks like one
+for (const ok of ['https://fcm.googleapis.com/fcm/send/a:b', 'https://updates.push.services.mozilla.com/wpush/v2/x', 'https://web.push.apple.com/Q', 'https://wns2-par02p.notify.windows.com/w/?token=x']) {
+    assert.strictEqual(pushEndpoint(ok), ok);
+}
+for (const bad of ['http://fcm.googleapis.com/x', 'https://notify.windows.com/x', 'https://fcm.googleapis.com.evil.com/x', 'https://evil.com/fcm.googleapis.com', 'https://evil.com#.notify.windows.com',
+    'https://evil.com\\.push.apple.com/', 'https://localhost/x', 'https://169.254.169.254/', 'https://fcm.googleapis.com:444/', 'https://u:p@fcm.googleapis.com/', ' https://fcm.googleapis.com/x', '', null, {}]) {
+    assert.strictEqual(pushEndpoint(bad), null, String(bad));
+}
+assert.deepStrictEqual(cleanAlert({ type: 'odds', lat: 21.30694, lon: -157.85834, kind: 'snow', amount: 3, x: 1 }),
+    { type: 'odds', name: '21.31, -157.86', lat: 21.31, lon: -157.86, kind: 'snow', amount: 3, chance: 60 });
 
 // Settings: unknown keys and wrong types dropped, stations validated
 assert.deepStrictEqual(pickSettings({ siteName: 'X', evil: 1, analyticsEnabled: 'yes', defaultStations: ['JFK'] }),
