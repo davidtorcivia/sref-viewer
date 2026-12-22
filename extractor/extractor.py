@@ -54,6 +54,8 @@ import eccodes as ec
 import numpy as np
 
 import members
+import rain
+import storms
 from grib import (earth_winds, fetch_idx_fields, grid_ij, grid_params, grid_values, http_exists,
                   http_get, sample)
 
@@ -186,6 +188,8 @@ def nbm_step(msg, fh):
         return f'{fh - 12}-{fh} hour acc fcst:prob >0.254'
     if msg in ('POP06', 'ICE'):
         return f'{fh - 6}-{fh} hour acc fcst:prob >0.254'
+    if msg == 'TSTM':
+        return f'{fh - 6}-{fh} hour acc fcst:probability forecast'
     if msg in ('APCP', 'ASNOW', 'FICEAC'):
         return f'{fh - 6}-{fh} hour acc fcst'
     return f'{fh} hour fcst'
@@ -215,7 +219,7 @@ SOURCES = {
             'levels': {'TMAX': '2 m above ground', 'TMIN': '2 m above ground', 'POP12': 'surface',
                        'APCP': 'surface', 'ASNOW': 'surface', 'FICEAC': 'surface', 'TCDC': 'surface',
                        'WIND': '10 m above ground', 'GUST': '10 m above ground',
-                       'TMAXSD': '2 m above ground', 'TMINSD': '2 m above ground', 'ICE': 'surface'},
+                       'TMAXSD': '2 m above ground', 'TMINSD': '2 m above ground', 'ICE': 'surface', 'TSTM': 'surface'},
             'names': {'POP12': 'APCP', 'TMAXSD': 'TMAX', 'TMINSD': 'TMIN', 'ICE': 'FICEAC'},
             'step': nbm_step},
     # NBM's rain percentiles, out 6 h after the rest of a run, with that run's own 6-hourly amounts
@@ -744,6 +748,7 @@ def preload_fields():
             for name in FIELDS:
                 if 'layers' not in FIELDS[name]:
                     warm_field(name, sorted({f for mode in FIELD_MODES for f in mode_frames(mode, name)}))
+            hour_analysis(39.0, -98.0, time.time())     # its download, for every place
             # Only the tiles places asked for: an NBM run is ~400MB, fetched once any place needs it
             tiles = recent_tiles()
             for src in CROPS:
@@ -789,7 +794,7 @@ _tiles_lock = threading.Lock()
 # NBM messages for the daily forecast, every 6 hours to the last. 12 h
 # windows (TMAX, TMIN and their spreads, POP12) end at 00z and 12z only; amounts are 6 h.
 # New messages go last: crops cut before them still read right.
-DAILY_MSGS = ('TCDC', 'WIND', 'GUST', 'APCP', 'ASNOW', 'FICEAC', 'TMAX', 'TMIN', 'POP12', 'TMAXSD', 'TMINSD', 'ICE')
+DAILY_MSGS = ('TCDC', 'WIND', 'GUST', 'APCP', 'ASNOW', 'FICEAC', 'TMAX', 'TMIN', 'POP12', 'TMAXSD', 'TMINSD', 'ICE', 'TSTM')
 DAILY_LAST = 264
 # NBM hourly guidance (calibrated to observations) leads the hourly forecast; RRFS carries on past it
 # and keeps precipitation, snow and radar throughout.
@@ -805,7 +810,7 @@ def nbm_has(cycle, msg, fh):
     ends = {'TMAX': (0,), 'TMAXSD': (0,), 'TMIN': (12,), 'TMINSD': (12,), 'POP12': (0, 12)}.get(msg)
     if ends:
         return fh >= 12 and end in ends
-    return msg != 'ICE' or fh <= 54
+    return fh <= {'ICE': 54, 'TSTM': 192}.get(msg, DAILY_LAST)
 
 
 # Where the 24 h rain percentiles used here end, per cycle: at 06z, as the days do, while NBM has those, then at 12z
@@ -1013,13 +1018,15 @@ def hourly_series(date, cycle, lat, lon, src='rrfs'):
     # Run totals -> per-hour amounts (hour 0 has no total)
     per_hour = lambda acc: np.diff(np.nan_to_num(acc, nan=0.0), prepend=0.0).clip(0)
     r = lambda a, n=1: [None if np.isnan(x) else round(float(x), n) for x in a]
+    qpf, snow = per_hour(v['APCP'] / 25.4), per_hour(v['ASNOW'] * 39.37)
+    # snowing on the hour, or the hour's amount was mostly snow
+    flag = (np.nan_to_num(v['CSNOW']) >= 0.5) | (qpf > 0) & (snow / 10 >= qpf / 2)
     return {
         'run': f'{date}{cycle}', 'start': frame_time('rrfs', date, cycle, 0), 'step': 3600,
         'tmp': r(K_TO_F(v['TMP'])), 'dpt': r(K_TO_F(v['DPT'])),
         'wind': r(np.hypot(u, w) * 2.23694), 'dir': r(np.degrees(np.arctan2(-u, -w)) % 360, 0),
         'gust': r(v['GUST'] * 2.23694), 'cloud': r(v['TCDC'], 0),
-        'qpf': r(per_hour(v['APCP'] / 25.4), 2), 'snow': r(per_hour(v['ASNOW'] * 39.37), 2),
-        'snowflag': [bool(x >= 0.5) for x in np.nan_to_num(v['CSNOW'])], 'dbz': r(v['REFC'], 0),
+        'qpf': r(qpf, 2), 'snow': r(snow, 2), 'snowflag': [bool(x) for x in flag], 'dbz': r(v['REFC'], 0),
     }
 
 
@@ -1064,7 +1071,7 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
     days = {}
     for msg, vals in v.items():
         for fh, x in zip(hours, vals):
-            if np.isnan(x) or msg == 'ICE':
+            if np.isnan(x) or msg in ('ICE', 'TSTM'):
                 continue
             if msg in ('TMP', 'POP06'):
                 at = datetime.fromtimestamp(start + (fh - (3 if msg == 'POP06' else 0)) * 3600, tz)
@@ -1120,6 +1127,29 @@ def ice_windows(date, cycle, lat, lon, now):
     ice = {} if s is None else dict(zip(DAILY_MSGS, s)).get('ICE', [])
     ends = [frame_time('nbm', date, cycle, fh) for fh in CROPS['nbm'][1]]
     return [{'start': b - 6 * 3600, 'end': b, 'pct': round(float(x))} for b, x in zip(ends, ice) if b > now and x >= 5]
+
+
+def thunder_windows(date, cycle, lat, lon):
+    """[(end of a 6 h window, NBM's chance (%) of a thunderstorm in it)] of a run."""
+    s = crop_series(load_crop(crop_path('nbm', date, cycle, forecast_tile(lat, lon))), lat, lon)
+    tstm = {} if s is None else dict(zip(DAILY_MSGS, s)).get('TSTM', [])
+    return [(frame_time('nbm', date, cycle, fh), float(x)) for fh, x in zip(CROPS['nbm'][1], tstm) if not np.isnan(x)]
+
+
+def with_thunder(hourly, daily, tstm, tz, now, where=0):
+    """The chance (%) of lightning within 10 miles beside each hour (of the 6 h window it is in) and each day."""
+    if not tstm:
+        return hourly, daily
+    chance = [(b, round(storms.window_chance(p, where))) for b, p in tstm]
+    if hourly:
+        at = lambda t: next((c for b, c in chance if b - 6 * 3600 < t <= b), None)
+        hourly = {**hourly, 'thunder': [at(hourly['start'] + i * hourly['step']) for i in range(len(hourly['tmp']))]}
+    out = []
+    for d in daily or []:
+        a, b = day_amounts(d['date'], tz)
+        p = storms.day_chance([w for w in tstm if a < w[0] <= b], now, where)
+        out.append(d if p is None else {**d, 'thunder': round(p)})
+    return hourly, out or daily
 
 
 def rain_quantiles(date, cycle, lat, lon):
@@ -1203,10 +1233,42 @@ def blend_hourly(hourly, date, cycle, lat, lon, src='nbmh'):
 RANGE_TAPER = 12                            # hours past the ensemble over which the line returns to RRFS
 
 
-def with_ranges(hourly, pt):
+def hour_analysis(lat, lon, now):
+    """(epoch, deg F) of the newest RTMA analysis of a whole hour, up to two old, without waiting for S3; None
+    before there is one. Those between the hours lose up to half of what this one gains."""
+    for date, cycle in reversed([f for f in rtma_frames() if f[1].endswith('00')]):
+        t = frame_time('rtma', date, cycle, 0)
+        if now - t > 2 * 3600:
+            return None
+        if not os.path.exists(msg_path('rtma', date, cycle, 0, 'TMP')):
+            key = ('rtma', date, cycle, 0, 'TMP')
+            if key not in _warming:
+                _warming.add(key)
+                _now_pool.submit(warm_one, key)
+            continue
+        a, p = decoded(msg_path('rtma', date, cycle, 0, 'TMP'))
+        (v,), inside = sample([a], p, np.array([lat]), np.array([lon]))
+        return (t, float(K_TO_F(v[0]))) if inside[0] and np.isfinite(v[0]) else None
+    return None
+
+
+def error_now(hourly, pt, seen):
+    """(epoch, how far the line through this run was off then, deg F) from hour_analysis(), None without one.
+    An error past 30 F is not one of the forecast."""
+    knots, mid = pt['start'] + 3600.0 * np.array(members.LEADS), pt['best']['tmp']['mid']
+    t = hourly['start'] + 3600 * np.arange(len(hourly['tmp']))
+    if not seen or not (max(knots[0], t[0]) <= seen[0] <= min(knots[-1], t[-1])):
+        return None
+    base = np.array([np.nan if x is None else x for x in hourly['tmp']], float)
+    off = mid - np.interp(knots, t, base, left=np.nan, right=np.nan)
+    err = np.interp(seen[0], t, base) + np.interp(seen[0], knots, off) - seen[1]
+    return (seen[0], float(err)) if abs(err) <= 30 else None        # NaN is not
+
+
+def with_ranges(hourly, pt, fix=None):
     """The hourly series moved onto the ensemble's best line (temperature, wind), with where 8 in 10
     and the middle half land around it. pt: members.point(), 3-hourly; what the hourly models do
-    between those hours stays, only their distance from the best line is interpolated."""
+    between those hours stays, only their distance from the best line is interpolated. fix: error_now()."""
     t = hourly['start'] + 3600 * np.arange(len(hourly['tmp']), dtype=float)
     knots = pt['start'] + 3600.0 * np.array(members.LEADS)
     out = {**hourly, 'range': {}}
@@ -1222,7 +1284,10 @@ def with_ranges(hourly, pt):
         inside = (t <= end) & np.isfinite(line)
         sides = [(p, np.where(inside, line + np.interp(t, knots[ok], (row - mid)[ok]), np.nan)) for p, row in zip(members.C.PCTS, q) if p != 0.5]
         if key == 'tmp' and pt['lon'] > -130:      # not Hawaii
-            line, bands = members.C.bend(t, line, np.array([b for _, b in sides]), knots, pt['lon'])
+            bands = np.array([b for _, b in sides])
+            if fix:
+                line, bands = members.C.nudge(t, line, bands, *fix)
+            line, bands = members.C.bend(t, line, bands, knots, pt['lon'])
             sides = [(p, b) for (p, _), b in zip(sides, bands)]
         r = lambda a: [None if np.isnan(x) else round(float(x), 1) for x in (np.maximum(a, 0) if key == 'wind' else a)]
         out[key], out['range'][key] = r(line), {f'p{round(p * 100)}': r(b) for p, b in sides}
@@ -1307,6 +1372,20 @@ def with_line(daily, hourly, pts, tz=DAILY_TZ, now=None):
                 d[key], d[key + '_range'] = round(q[1], n), [round(q[0], n), round(q[2], n)]
         out.append(d)
     return out
+
+
+def rain_today(daily, pt, lat, lon, tz, now, hrrr):
+    """Today's rain as what has fallen of it and what is still to come: 0.27 in off at gauges instead of 0.30."""
+    d, t = daily[0], int(now // 3600) * 3600
+    a, b = day_amounts(d['date'], tz)
+    if not a < t < b:
+        return daily
+    got = next(((u, x) for u in (t, t - 3600) if u > a for x in [rain.fell(lat, lon, a, u)] if x is not None), None)
+    more = got and members.amount(pt, 'rain', got[0], b, hrrr)
+    if not more:
+        return daily
+    so = got[1]
+    return [{**d, 'qpf': round(so + more[1], 2), 'qpf_range': [round(0.7 * so + more[0], 2), round(1.3 * so + more[2], 2)]}, *daily[1:]]
 
 
 def everyday(pts, drun, lat, lon, now):
@@ -1412,6 +1491,35 @@ def now_frame():
     return ('rtma', *newest, 0)
 
 
+def line_series(hrun, lat, lon, src, tile):
+    """hourly_series() of a run with NBM's hours in it: what the best line's hours are drawn from."""
+    hourly = hourly_series(*hrun, lat, lon, src['rrfs'])
+    brun = hourly and serving_run(src['nbmh'], tile)[0]
+    return blend_hourly(hourly, *brun, lat, lon, src['nbmh']) if brun else hourly
+
+
+PLUME_WAIT_S = 15                           # crops take 5-15 s to cut; the backend waits 30
+
+
+def this_hour(pt, lat, lon):
+    """(a lower 48 point() with its temperature corrected by the hour, as forecast() has it; whether it had all
+    that takes). A place not asked for lately is waited for while its crops are cut."""
+    src, tile = DOMAINS['conus'][1], forecast_tile(lat, lon)
+    try:
+        note_tile(tile)
+        until = time.time() + PLUME_WAIT_S
+        while cutting := any([serving_run(src[k], tile)[1] for k in ('rrfs', 'nbmh')]):
+            if time.time() > until:
+                break
+            time.sleep(1)
+        hrun = serving_run(src['rrfs'], tile)[0]
+        hourly = hrun and line_series(hrun, lat, lon, src, tile)
+        return members.nudged(pt, error_now(hourly, pt, hour_analysis(lat, lon, time.time()))) if hourly else pt, not cutting
+    except Exception as err:  # noqa: BLE001 - the run's own line stands without it
+        print(f'[PLUME] this hour {lat},{lon}: {err}', flush=True)
+        return pt, False
+
+
 def forecast(lat, lon, tz=DAILY_TZ):
     """Overview payload: observed now (RTMA), hourly RRFS series, daily NBM
     rows from today on the place's calendar (zone tz), nearest plume station.
@@ -1433,39 +1541,54 @@ def forecast(lat, lon, tz=DAILY_TZ):
         now = {**vals, 'time': frame_time(*frame)} if vals else None
     tile = forecast_tile(lat, lon)
     (hrun, building), (drun, daily_building) = serving_run(src['rrfs'], tile), serving_run(src['nbm'], tile)
-    brun = serving_run(src['nbmh'], tile)[0] if hrun else None
     # Tiles the model grids do not reach get observations only, and are not kept
     if hrun or building or drun or daily_building:
         note_tile(tile)
-    hourly = hrun and hourly_series(*hrun, lat, lon, src['rrfs'])
-    if hourly and brun:
-        hourly = blend_hourly(hourly, *brun, lat, lon, src['nbmh'])
-    pts = list(ensemble_points(lat, lon, dom)) if hourly else []
+    hourly = hrun and line_series(hrun, lat, lon, src, tile)
+    pts, t = list(ensemble_points(lat, lon, dom)) if hourly else [], time.time()
+    lines, hrrr, storm = pts, None, None            # pts, with their temperature corrected by the hour
     if pts:
-        hourly = with_ranges(hourly, pts[0])
+        fixes = [None] * len(pts)
+        if dom == 'conus':
+            try:
+                seen = hour_analysis(lat, lon, t)
+                fixes = [error_now(hourly, p, seen) for p in pts]
+                hrrr, storm = rain.hrrr_at(lat, lon, t), rain.storm(lat, lon, t, pts)
+            except Exception as err:  # noqa: BLE001 - the run's own forecast stands without its updates
+                print(f'[FORECAST] this hour {lat},{lon}: {err}', flush=True)
+        lines = [members.nudged(p, f) for p, f in zip(pts, fixes)]
+        hourly = with_ranges(hourly, pts[0], fixes[0])
     daily = drun and daily_series(*drun, lat, lon, tz, src['nbm'])
     if daily:
         today = datetime.now(tz).strftime('%Y-%m-%d')
         daily = [d for d in daily if d['date'] >= today]
         if pts:
-            daily = with_line(daily, hourly, pts, tz)
+            daily = with_line(daily, hourly, lines, tz)
         if dom == 'conus':
-            rain = {}
+            amounts = {}
             try:
+                if pts and daily:
+                    daily = rain_today(daily, pts[0], lat, lon, tz, t, hrrr)
                 qrun = serving_run('nbmq', tile)[0]
-                rain = rain_quantiles(*qrun, lat, lon) if qrun else {}
+                amounts = rain_quantiles(*qrun, lat, lon) if qrun else {}
             except Exception as err:  # noqa: BLE001 - nor one without these
                 print(f'[FORECAST] rain ranges {lat},{lon}: {err}', flush=True)
-            daily = later_amounts(daily, rain, time.time(), tz)
-    more = everyday(pts, drun, lat, lon, time.time()) if pts and dom == 'conus' else None
+            daily = later_amounts(daily, amounts, t, tz)
+    more = everyday(pts, drun, lat, lon, t) if pts and dom == 'conus' else None
     if more and daily:                              # the high before the first row's night: does a freeze follow a thaw?
         before = datetime.strptime(daily[0]['date'], '%Y-%m-%d') - timedelta(days=1)
-        hi = day_extremes(hourly, pts, before.strftime('%Y-%m-%d'), tz).get('hi')
+        hi = day_extremes(hourly, lines, before.strftime('%Y-%m-%d'), tz).get('hi')
         more['hi_before'] = hi and nearest(hi[0])
+    if dom == 'conus':
+        tstm = thunder_windows(*drun, lat, lon) if drun else []
+        where = storms.region(lat, lon)
+        hourly, daily = with_thunder(hourly, daily, tstm, tz, t, where)
+        more = {**(more or {}), 'severe': storms.severe(lat, lon, t), 'thunder': [
+            {'start': b - 6 * 3600, 'end': b, 'chance': round(storms.window_chance(p, where))} for b, p in tstm if t < b < t + 54 * 3600]}
     return {'lat': lat, 'lon': lon, 'now': now, 'hourly': hourly, 'building': building,
             'daily': daily or None, 'daily_run': ''.join(drun) if daily else None, 'daily_building': daily_building,
-            'odds': members.odds(pts[0], time.time()) if pts else None,
-            'everyday': more, 'station': nearest_station(lat, lon)}
+            'odds': members.odds(pts[0], t, hrrr) if pts else None,
+            'everyday': more, 'storm': storm, 'station': nearest_station(lat, lon)}
 
 
 # ============ MRMS radar (observed reflectivity, 2-minute scans) ============
@@ -3226,7 +3349,12 @@ def nowcast(lat, lon):
     if not times:
         raise NotPublished
     t = times[-1]
-    return nowcast_at(t, nc_rev(t), lat, lon)
+    out = nowcast_at(t, nc_rev(t), lat, lon)
+    if place_domain(lat, lon) != 'conus':
+        return out
+    f = mrms_flow_array(mrms_mean_flow(t), 'conus').astype(np.float32)
+    path = [(MRMS_NORTH - r * MRMS_RES, MRMS_WEST + c * MRMS_RES) for r, c in nc_path(f, lat, lon, 60)]
+    return {**out, 'lightning': storms.lightning(lat, lon, path, time.time())}
 
 
 def nc_train(t):
@@ -3584,7 +3712,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if what == 'odds':
                 pt = next(ensemble_points(lat, lon, dom), None)
-                got = pt and members.odds(pt, time.time())
+                now = time.time()
+                got = pt and members.odds(pt, now, rain.hrrr_at(lat, lon, now) if dom == 'conus' else None)
                 return self.send_json(200, got) if got else self.send_json(503, {'error': 'The ensemble is not ready here'})
             date, cycle = q.get('date', [''])[0], q.get('cycle', [''])[0]
             if not re.fullmatch(r'20\d{6}', date) or cycle not in members.CYCLES:
@@ -3598,7 +3727,8 @@ class Handler(BaseHTTPRequestHandler):
             pt = members.point(date, cycle, lat, lon, dom)
             if pt is None:
                 return self.send_json(404, {'error': 'Outside the ensemble grid'})
-            return self.send_json(200, members.plume(pt))
+            pt, whole = this_hour(pt, lat, lon) if dom == 'conus' else (pt, True)
+            return self.send_json(200, {**members.plume(pt), **({} if whole else {'partial': True})})
         except ValueError:
             return self.send_json(400, {'error': 'Invalid date/cycle'})
         except Exception as err:  # noqa: BLE001 - report any failure upstream
@@ -3610,9 +3740,12 @@ if __name__ == '__main__':
     print(f'RRFS/REFS extractor on :{PORT}', flush=True)
     publish_stations()
     threading.Thread(target=members.keep_current, daemon=True).start()
+    threading.Thread(target=rain.keep_current, daemon=True).start()
     threading.Thread(target=preload_fields if FIELD_PRELOAD else purge_fields, daemon=True).start()
     for d in MRMS_GRIDS:
         threading.Thread(target=mrms_poller, args=(d,), daemon=True).start()
+    for poller in (storms.strike_poller, storms.outlook_poller):
+        threading.Thread(target=poller, daemon=True).start()
     threading.Thread(target=nx_poller, daemon=True).start()
     threading.Thread(target=hrrr_poller, daemon=True).start()
     threading.Thread(target=hrrr_poller, args=('hi',), daemon=True).start()

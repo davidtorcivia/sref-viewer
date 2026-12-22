@@ -20,6 +20,9 @@ const assert = require('node:assert/strict');
     assert.equal(f.condition(row(0, { qpf: 0.15 }), false).label, 'Rain');
     assert.equal(f.condition(row(0, { qpf: 0.05, snowy: true }), false).label, 'Snow');
     assert.equal(f.condition(row(0, { dbz: 55, qpf: 0.4 }), false).key, 'storm');
+    const storm = more => f.condition(row(0, { dbz: 25, qpf: 0.1, ...more }), false).key;
+    assert.deepEqual([storm({ thunder: 30 }), storm({ thunder: 29 }), storm({ thunder: 60, dbz: 10 }), storm({ thunder: 60, snowy: true }), storm({ thunder: 5, dbz: 55 })],
+        ['storm', 'rain', 'rain', 'snow', 'rain'], 'the chance of thunder decides where there is one');
 
     // Next-precipitation sentence
     const dry = Array.from({ length: 24 }, (_, i) => row(i));
@@ -27,7 +30,7 @@ const assert = require('node:assert/strict');
     const later = dry.map((r, i) => (i === 3 ? { ...r, qpf: 0.05 } : r));
     assert.match(f.nowcast(later, start), /^Rain starting around 3 AM$/);
     const now = dry.map((r, i) => (i < 2 ? { ...r, qpf: 0.05, snowy: true } : r));
-    assert.match(f.nowcast(now, start + 30 * 60000), /^Snow ending around 2 AM$/);
+    assert.equal(f.nowcast(now, start + 30 * 60000), '', 'falling: when it ends is not one hour');
     assert.equal(f.nowcast(later, start, () => '03:00'), 'Rain starting around 03:00', 'the clock comes from the caller');
 
     // Totals of two runs, each from its own cycle with the first point 3 hours in: compared from the newer
@@ -59,9 +62,11 @@ const assert = require('node:assert/strict');
 
     // Odds: the largest even-or-better amount, else the smallest with one in five; nothing small
     const od2 = (rain, snow) => ({ times: [1, 2, 3], rain: { chance: rain }, ...(snow ? { snow: { chance: snow } } : {}) });
+    assert.deepEqual([0, 0.02, 0.03, 0.52, 0.53, 0.97, 0.98, 1].map(p => f.percent(p)), ['Under 5%', 'Under 5%', '5%', '50%', '55%', '95%', 'Over 95%', 'Over 95%']);
+    assert.deepEqual([f.percent(0, true), f.percent(1, true)], ['<5%', '>95%']);
     assert.equal(f.settled([0.1, 0.55, 0.6]), 2, 'not before the chance is what it says');
     assert.equal(f.settled([0.1, 0.597, 0.6]), 1);
-    assert.deepEqual(f.oddsPick(od2({ 0.1: [0.5, 0.9, 0.95], 0.5: [0.1, 0.6, 0.62], 1: [0, 0.2, 0.4] })), { kind: 'rain', amount: 0.5, chance: 0.62, by: 3000 });
+    assert.deepEqual(f.oddsPick(od2({ 0.1: [0.5, 0.9, 0.95], 0.5: [0.1, 0.6, 0.62], 1: [0, 0.2, 0.4] })), { kind: 'rain', amount: 0.5, chance: 0.62, by: 2000 });
     assert.deepEqual(f.oddsPick(od2({ 0.1: [0, 0.4, 0.4], 0.25: [0, 0, 0.21], 1: [0, 0, 0.02] })), { kind: 'rain', amount: 0.25, chance: 0.21, by: 3000 });
     assert.equal(f.oddsPick(od2({ 0.1: [0.9, 0.9, 0.9], 0.25: [0, 0.1, 0.1] })), null, 'a tenth of an inch is not news');
     assert.equal(f.oddsPick(od2({ 0.5: [0.9, 0.9, 0.9] }, { 1: [0, 0.7, 0.8], 3: [0, 0.3, 0.55], 6: [0, 0, 0.1] })).amount, 3, 'snow goes first');
@@ -101,6 +106,9 @@ const assert = require('node:assert/strict');
         'Heavy snow starting in 15 min, for about 1 h, up to 1.2 in an hour');
     assert.equal(f.nextHour(winter({ start: null, end: T + 1200, peak: 'light', kind: 'freezing rain', rate: 1 }), T * 1000),
         'Light freezing rain ending in 20 min', 'no snow depth for ice');
+    for (const [at, want] of [[{ start: null, end: T + 1200 }, 'Light rain'], [{ start: T + 600, end: T + 1200 }, 'Light rain starting in 10 min'], [{ start: null, end: null }, 'Light rain for the next 2 hours']]) {
+        assert.equal(f.nextHour({ ...two, rain: { ...at, peak: 'light' } }, T * 1000, undefined, true), want, 'a pause in a storm is not its end');
+    }
     assert.equal(f.nextHour(winter({ start: null, end: null, peak: 'moderate', kind: 'snow', rate: 1.5 }), T * 1000, i => `${(i * 2.54).toFixed(1)} cm`),
         'Snow for the next 2 hours, up to 1.5 cm an hour', 'depth in the page\'s units');
     assert.equal(f.rateClass(1.5, 'snow'), 'moderate');
@@ -161,12 +169,16 @@ const assert = require('node:assert/strict');
     assert.equal(m.length, 1);
     assert.equal(m[0].text, '55–57°, clear');
     // NBM days: local noon, likely-and-measurable precipitation sets the condition
+    assert.deepEqual([{ hi: 0 }, { hi: 32, ptype: 'ice' }, { hi: 40 }, { hi: null }].map(d => f.nbmDays([{ date: '2026-12-23', lo: -9, pop_day: 36, qpf: 0, snow: 0, ptype: null, ...d }])[0].snowy), [true, false, false, false], 'a chance on a day that never thaws is of snow');
     const nd = f.nbmDays([{ date: '2026-10-04', hi: 71, lo: 62, pop_day: 37, qpf: 0.65, ptype: 'rain', cloud: 77 },
         { date: '2026-10-05', hi: 69, lo: null, pop_day: 20, qpf: 0.25, ptype: 'rain', cloud: 54 }]);
     assert.equal(new Date(nd[0].t).getHours(), 12);
     assert.equal(nd[0].key, '2026-10-4');
     assert.equal(nd[0].cond.key, 'rain');
     assert.equal(nd[1].cond.key, 'partly', 'a 20% chance does not make a rain day');
+    const td = f.nbmDays([[40, 'rain'], [39, null], [80, 'snow']].map(([thunder, ptype]) => ({ date: '2026-10-04', hi: 71, lo: 62, pop_day: 37, qpf: 0.65, ptype, cloud: 77, thunder })));
+    assert.deepEqual(td.map(d => d.cond.key), ['storm', 'rain', 'snow']);
+    assert.equal(f.nbmDays(Array(5).fill({ date: '2026-10-04', pop_day: 37, qpf: 0.65, ptype: 'rain', thunder: 60 })).map(d => d.cond.key).join(), 'storm,storm,storm,storm,rain', 'too far off for a picture');
 
     // Twilight: each crossing is where the sun's altitude equals the target, in order through the day
     const day0 = Date.parse('2026-09-28T16:00:00Z');
@@ -333,5 +345,48 @@ const assert = require('node:assert/strict');
         { key: 'to_snow', rows: [{ at: (T0 + 7200) * 1000 }] }]);
     assert.deepEqual(f.likely([day('a', 30, 98, 33), day('b', 60, 2, 30), day('c', 60, null, 60)], null, T0 * 1000), []);
     assert.deepEqual(f.likely([], { ...every, gusts: [] }, (T0 + 90000) * 1000), [], 'over');
+    // Thunderstorms: the three likeliest windows in order, to 5%; SPC's hail and wind as they come
+    const win = (k, chance) => ({ start: T0 + k * 21600, end: T0 + (k + 1) * 21600, chance });
+    const slot = (k, chance) => ({ start: win(k).start * 1000, end: win(k).end * 1000, chance });
+    assert.deepEqual(f.likely([], { thunder: [win(-1, 90), win(0, 7), win(1, 42), win(2, 13), win(4, 29), win(5, 11), win(8, 70)],
+        severe: [{ hazard: 'wind', level: 15, chance: 40, start: T0, end: T0 + 9000 }, { hazard: 'hail', level: 5, chance: 5, start: T0, end: T0 }] }, T0 * 1000), [
+        { key: 'thunder', rows: [slot(1, 0.4), slot(2, 0.15), slot(4, 0.3)] },
+        { key: 'wind', rows: [{ start: T0 * 1000, end: (T0 + 9000) * 1000, chance: 0.4, high: true }] }]);
+    const M10 = { precip: 'mm' }, IN = { precip: 'in' };
+    assert.deepEqual([u.near(10, IN), u.near(10, M10), u.near(25, M10), Math.round(u.distance(19.3, IN)), u.distanceUnit(M10)], ['10 mi', '15 km', '40 km', 12, 'km']);
+
+    // The storm: noon UTC on a Tuesday, whole hours from it
+    const N = Date.parse('2026-12-22T12:00:00Z'), hr0 = k => N / 1000 + 3600 * k;
+    const words = un => ({
+        rain: (v, low) => u.stormRain(v, un, low), snow: v => u.stormSnow(v, un), span: u.span, hour: t => u.hourText(t, un, 'UTC'),
+        day: t => z.format(t, { weekday: 'short' }, 'UTC'),
+        part: t => f.dayPart(t, x => z.format(x, { weekday: 'short' }, 'UTC'), x => z.hour(x, 'UTC')),
+    });
+    const US = u.DEFAULT_UNITS, EU = { ...US, precip: 'mm', clock: '24' };
+    const cells = (s, un = US, now = N + 10 * 60000) => f.stormCells({ time: hr0(0), ...s }, now, words(un)).map(c => c.join(' | '));
+    const on = { state: 'on', so: 0.62, come: [0.08, 0.31, 0.8], ends: [hr0(5), hr0(11)], heavy: hr0(4) };
+    assert.deepEqual(cells(on), ['So far | 0.6" | to 12 PM', 'To come | 0.3" | 0.1\u20130.8"', 'Heaviest | 4\u20137 PM', 'Ends | 5\u201311 PM']);
+    assert.deepEqual(cells(on, EU), ['So far | 16 mm | to 12:00', 'To come | 8 mm | 2\u201320 mm', 'Heaviest | 16:00\u201319:00', 'Ends | 17:00\u201323:00']);
+    assert.deepEqual(cells({ ...on, state: 'soon', so: 0, starts: [hr0(3), hr0(6)], heavy: 'now' }), ['Starts | 3\u20136 PM', 'To come | 0.3" | 0.1\u20130.8"', 'Heaviest | Now', 'Ends | 5\u201311 PM']);
+    assert.deepEqual(cells({ ...on, so: 0.04, come: [0, 0.02, 0.24], heavy: undefined, ends: [hr0(0), hr0(8)] }), ['So far | <0.1" | to 12 PM', 'To come | <0.1" | up to 0.25"', 'Ends | By 8 PM']);
+    const ends = (a, b) => cells({ ...on, heavy: undefined, ends: [hr0(a), hr0(b)] }).at(-1).slice(7);
+    assert.deepEqual([[10, 18], [20, 26], [26, 30], [9, 25], [30, 40], [33, 47], [30, 55], [0, 26]].map(w => ends(...w)),
+        ['10 PM\u20136 AM', 'Wed 8 AM\u20132 PM', 'Wed 2\u20136 PM', 'Tue night\u2013Wed afternoon', 'Wed 6 PM\u2013Thu 4 AM', 'Wed night\u2013Thu morning', 'After Wed 6 PM', 'By Wed 2 PM']);
+    assert.equal(ends(11, 24), 'Tue night\u2013Wed afternoon', '11 PM to noon is not 11\u201312');
+    assert.deepEqual(cells({ ...on, state: 'soon', heavy: hr0(-1) }).filter(c => c.startsWith('Heav')), [], 'nothing has fallen yet');
+    assert.equal(cells({ ...on, come: [0, 0.02, 0.05] })[1], 'To come | <0.1" | false');
+    assert.equal(cells({ ...on, heavy: undefined, ends: [hr0(0), hr0(50)] }).length, 2, 'now or in two days says nothing');
+    assert.equal(cells(on, US, N + 4 * H + 60000).length, 0, 'old news');
+    assert.deepEqual(cells(on, US, N + 3 * H).at(-1), 'Ends | 5\u201311 PM');
+    assert.deepEqual(cells({ state: 'over', so: 0.7, come: [0, 0, 0.1] }), ['Fell | 0.7"']);
+    // mostly snow: no liquid beside it; some snow in it: the liquid is not all rain
+    const white = { ...on, snow: { so: [2, 5], total: [4, 9], mostly: true } };
+    assert.deepEqual(cells(white), ['Snow so far | 2\u20135" | to 12 PM', 'Snow total | 4\u20139"', 'Ends | 5\u201311 PM']);
+    assert.deepEqual(cells(white, EU).slice(0, 2), ['Snow so far | 5\u201313 cm | to 12:00', 'Snow total | 10\u201323 cm']);
+    assert.deepEqual(cells({ ...white, state: 'over' }), ['Snow fell | 2\u20135"']);
+    assert.deepEqual(cells({ ...on, snow: { so: null, total: [0, 3], mostly: false } }),
+        ['Rain and melted snow so far | 0.6" | to 12 PM', 'To come | 0.3" | 0.1\u20130.8"', 'Snow total | Up to 3"', 'Heaviest | 4\u20137 PM', 'Ends | 5\u201311 PM']);
+    assert.deepEqual([f.stormCells(null, N), f.stormCells(undefined, N)], [[], []]);
+    assert.deepEqual([0.04, 0.1, 0.33, 0.5, 0.54, 1.26].map(v => u.stormRain(v, US)), ['<0.1"', '0.1"', '0.35"', '0.5"', '0.5"', '1.3"']);
     console.log('Forecast checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

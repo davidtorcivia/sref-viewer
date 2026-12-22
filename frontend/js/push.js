@@ -4,6 +4,7 @@
  * whose `code` says why: 'unsupported' | 'insecure' | 'install' | 'denied' | 'gone' | 'server' | 'offline'.
  *
  * An alert is { type: 'soon', lat, lon, name, within: 5-60 min }
+ * or { type: 'lightning', lat, lon, name } (within 15 miles)
  * or { type: 'odds', lat, lon, name, kind: 'rain' | 'snow', amount: inches, chance: 5-95 percent }.
  * With them go { quiet, precip: 'in' | 'mm', clock: '12' | '24' }: when to stay silent, and the units of the messages.
  */

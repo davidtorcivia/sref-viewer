@@ -113,7 +113,7 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
         assert.strictEqual((await call('save', { subscription: bad, alerts: [soon] })).status, 400, `subscription ${i}`);
     }
     for (const bad of [null, 'x', { ...soon, lat: '40' }, { ...soon, lat: 61, lon: -150 }, { ...soon, lat: 1e999 }, { ...soon, type: 'x' }, { ...soon, within: 90 }, { ...soon, within: '20' },
-        { ...half, kind: 'hail' }, { ...half, amount: 9 }, { ...half, amount: '0.5' }, { ...half, chance: 99 }, { ...half, chance: [60] }]) {
+        { ...soon, type: 'lightning', lat: 21.3, lon: -157.8 }, { ...half, kind: 'hail' }, { ...half, amount: 9 }, { ...half, amount: '0.5' }, { ...half, chance: 99 }, { ...half, chance: [60] }]) {
         assert.strictEqual((await call('save', { subscription: a.sub, alerts: [bad] })).status, 400, JSON.stringify(bad));
     }
     for (const bad of [{ precip: 'cm' }, { precip: ['mm'] }, { precip: null }, { clock: 24 }, { clock: '<b>' }]) {
@@ -205,7 +205,7 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     assert.strictEqual(inbox.length, 0, 'only a new device gets the first message');
     await later(2 * MINUTE);
     const odds = a.got();
-    assert.deepStrictEqual(odds.map(m => [m.title, m.body]), [['Hoboken, New Jersey', '33% chance of at least 1 in of rain by Friday 2 PM']], 'one storm, one message: the largest amount');
+    assert.deepStrictEqual(odds.map(m => [m.title, m.body]), [['Hoboken, New Jersey', '35% chance of at least 1 in of rain by Friday 2 PM']], 'one storm, one message: the largest amount');
     assert.strictEqual(odds[0].headers.ttl, String(6 * 3600));
     for (const p of [0.58, 0.62, 0.55, 0.7, 0.51, 0.6]) { world.odds = () => oddsOf(p, 0); await later(31 * MINUTE); }
     assert.strictEqual(a.got().length, 0, 'hovering');
@@ -220,7 +220,10 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     await later(31 * MINUTE);
     world.odds = () => oddsOf(0.7, 0);
     await later(31 * MINUTE);
-    assert.deepStrictEqual(a.got().map(m => m.body), ['70% chance of at least 0.5 in of rain by Friday 8 PM']);
+    assert.strictEqual(a.got().length, 0, 'the same storm, no likelier than was told');
+    world.odds = () => oddsOf(0.8, 0);
+    await later(31 * MINUTE);
+    assert.deepStrictEqual(a.got().map(m => m.body), ['80% chance of at least 0.5 in of rain by Friday 8 PM']);
 
     // ---- Quiet hours: held until 7 AM and dropped if no longer true; rain about to start is not told ----
     clock = Date.parse('2026-10-10T02:30:00Z');   // 10:30 PM
@@ -260,6 +263,25 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     inbox.length = 0;
     assert.deepStrictEqual(bodies(a), ['80% chance of at least 0.5 in of rain by Friday 2 PM', 'Heavy snow starting in 12 min, up to 2.0 in an hour']);
     assert.deepStrictEqual(bodies(metric), ['80% chance of at least 13 mm of rain by Friday 14:00', 'Heavy snow starting in 12 min, up to 5.1 cm an hour']);
+
+    // ---- Lightning within 15 miles: looked for every pass even when no rain is near, told once a storm ----
+    const strike = { type: 'lightning', ...HOBOKEN }, bolt = (km, recent = true) => () => ({ ...dry(), lightning: { time: clock / 1000 - 120, km, recent } });
+    assert.deepStrictEqual((await call('save', { subscription: a.sub, alerts: [strike] })).alerts, [{ type: 'lightning', name: HOBOKEN.name, lat: 40.74, lon: -74.03 }]);
+    await call('save', { subscription: metric.sub, alerts: [strike], ...mm });
+    world.nowcast = bolt(60);
+    await later(2 * MINUTE);
+    world.asked.length = 0;
+    await later(2 * MINUTE);
+    assert.strictEqual(world.asked.length, 1);
+    world.nowcast = bolt(19.3);
+    await later(2 * MINUTE);
+    await later(2 * MINUTE);
+    const flashes = [...inbox];
+    inbox.length = 0;
+    for (const [who, text] of [[a, 'Lightning 12 mi away'], [metric, 'Lightning 19 km away']]) {
+        inbox.push(...flashes.filter(m => m.url === who.at));
+        assert.deepStrictEqual(who.got().map(m => [m.title, m.body, m.headers.urgency]), [[HOBOKEN.name, text, 'high']]);
+    }
 
     // ---- What the app saves after its places or units change (push.js) ----
     const { fitAlerts } = await import('../frontend/js/push.js');

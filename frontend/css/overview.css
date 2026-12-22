@@ -248,6 +248,17 @@ body { -webkit-tap-highlight-color: transparent; }
 .sg-sentence { margin-top: 10px; font-size: clamp(17px, 1.6vw, 22px); line-height: 1.3; font-weight: 500; font-variation-settings: 'wdth' 92; text-wrap: pretty; }
 .sg-story .sg-btn { min-height: 44px; margin-top: 18px; }
 
+/* Lightning nearby */
+.sg-bolt { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; margin-top: 12px; font-size: clamp(15px, 1.3vw, 18px); line-height: 1.3; font-weight: 600; }
+.sg-bolt b { font-size: clamp(24px, 2.2vw, 32px); line-height: 1.1; font-weight: 820; font-variation-settings: 'wdth' 60; }
+.sg-bolt:empty { display: none; }
+
+/* The storm on or near: a number a cell */
+.sg-storm { display: flex; flex-wrap: wrap; gap: 14px clamp(22px, 2.4vw, 36px); margin-top: 18px; }
+.sg-storm dt { font-size: 13px; line-height: 1.2; font-weight: 500; }
+.sg-storm dd { font-size: clamp(24px, 2.2vw, 32px); line-height: 1.1; font-weight: 820; font-variation-settings: 'wdth' 60; }
+.sg-storm small { display: block; font-size: 13px; line-height: 1.3; font-weight: 600; font-variation-settings: 'wdth' 92; }
+
 /* The next two hours: a bar a minute on a plate (columns set per answer), only when rain is near */
 .sg-minutes {
     display: grid;
@@ -470,6 +481,7 @@ button.sg-cell[aria-expanded="true"] .mini .sq:not(.sq-on) { fill: none; }
 .sg-likely { display: flex; flex-wrap: wrap; gap: 24px clamp(32px, 5vw, 72px); margin: 36px var(--gut) 0; }
 .sg-like p { display: flex; align-items: baseline; gap: 10px; margin-top: 6px; }
 .sg-like b { min-width: 58px; font-size: 34px; line-height: 1; font-weight: 820; font-variation-settings: 'wdth' 56; white-space: nowrap; }
+.sg-like b.is-high { color: var(--alert-severe); }
 .sg-like span { font-size: 14px; font-weight: 500; color: var(--ink-2); }
 
 /* ============ Odds: how much, how sure, and by when ============ */

@@ -10,13 +10,14 @@ successor, REFS: see [REFS-MIGRATION.md](REFS-MIGRATION.md).
 ## Features
 
 - **Overview** (`/`): observed conditions, the next hours by the minute, 48 hours, 11 days with
-  ranges, alerts, the odds of each rain and snow amount, and of a freeze, strong gusts, ice, and rain turning to
-  snow; what changed in the forecast since your last visit
+  ranges, alerts, the odds of each rain and snow amount, and of thunderstorms, hail, damaging wind, a freeze,
+  strong gusts, ice, and rain turning to snow; lightning nearby as it strikes; during a storm, how much fell, how much
+  is to come, when it is heaviest and when it ends; what changed in the forecast since your last visit
 - **Plumes** (`/plumes`) at any address in the lower 48 and Hawaii: every REFS member, the deterministic
   RRFS, a best estimate, and the range it lands in 8 times in 10; the three previous runs to compare;
   a precipitation-type timeline; share links and PNG export
 - **Radar** (`/radar`): MRMS and NEXRAD, model fields, a 2-hour nowcast; MapLibre GL + OpenFreeMap, no API keys
-- **Push alerts** on your phone or computer: rain or snow about to start, or the odds of an amount you choose
+- **Push alerts** on your phone or computer: rain or snow about to start, lightning nearby, or the odds of an amount you choose
 - **Alerts for your own app** to poll: rain about to start, or the odds of an amount passing a threshold
 - PWA with offline support, light and dark, self-hosted libraries and no CDNs
 
@@ -25,19 +26,27 @@ successor, REFS: see [REFS-MIGRATION.md](REFS-MIGRATION.md).
 The five REFS members agree with each other far more than with the weather: their own 10-90% range held
 the outcome 27-42% of the time in our tests, not 80%. So the extractor scores every forecast once its hour
 has been observed (RTMA for temperature and wind, gauge-corrected radar for rain) and builds the next
-ranges from those errors. The best estimate is the ensemble mean and NBM averaged, less the local error lately.
+ranges from those errors, in the United States only: learned over the sea, Canada and Mexico as well, the 80%
+range of temperature held 71% in the US. The best estimate is the ensemble mean and NBM averaged, less the local error lately.
 
-How often the 80% ranges held on forecasts from 2026 they had not learned from, at 6 to 60 hours:
+A run comes every 6 hours. Between runs the forecast moves with the hour, where that made it better:
 
-| | September | December |
-|---|---|---|
-| Temperature | 81% | 79% |
-| Wind | 80% | 80% |
-| Rain in 3 hours | 88% | 86% |
-| Rain so far in a run | 80% | 87% |
-| Rain so far, forecasts of 1 in or more | 73% | 83% |
-| Snow in 24 h | | 78% |
+- **Temperature**: what the newest hourly analysis says the forecast is off by comes off the next 9 hours, less
+  each hour. At 801 airports the error went from 2.24 to 1.65 F 1-3 h ahead and from 2.35 to 2.11 F at 4-6 h.
+- **Rain amounts**: the members, NBM and the newest hourly HRRR in shares of 50, 25 and 25% (past HRRR's
+  18 hours the members carry its share on).
+- Not wind, which gained under 0.1 mph, or snow, which nothing hourly made better.
 
+How often the 80% ranges held on forecasts from 2026 they had not learned from:
+
+| | |
+|---|---|
+| Temperature, wind | 79-80%, 80-81% |
+| Rain in the next 24 h and 48 h, at gauges (October, November) | 86%, 84% |
+| Snow in 24 h (November) | 84-86% |
+
+At those gauges the odds of 0.1 to 1 inch in 24 hours missed by 10-13% less than those of the members alone with the
+ranges learned everywhere, and what was said to be 50% happened 54-60% of the time instead of 62-69%.
 In December the best estimate missed by 1.4-2.0 F and 2.0-2.5 mph on average: 9-17% less than NBM up to 36 h,
 21-22% less than RRFS after.
 
@@ -45,7 +54,7 @@ Daily rows and the other odds, against airport stations in the lower 48, October
 
 | | |
 |---|---|
-| Lows, highs to 60 h | the range held 79-83%, 77-84% by region and season (lowest: highs in the West in December) |
+| Lows, highs to 60 h | the range held 80-83%, 77-87% by region and season (lowest: lows in the plains, highs in the West) |
 | Freeze | what happened was within about 2 points of the odds |
 | Gusts over 40 and 50 mph, two days | from the members' and NBM's strongest gust; the same odds fit both |
 | Rain to snow, next 24 h | the part of the day was right 2 times in 3 |
@@ -53,19 +62,46 @@ Daily rows and the other odds, against airport stations in the lower 48, October
 | Rain, days 3-7 (May to December) | the range held 89%, but 33% on days with an inch or more |
 | Snow, days 3-7 (four seasons) | none to twice NBM's amount: held 85-91% |
 
-Know the limits:
+Storm mode, in the lower 48, from when a quarter inch or two inches of snow is on the way until six dry hours, against
+gauge-corrected radar, September to December 2026 (snow against observers, some of it January to March):
+
+| | |
+|---|---|
+| Fallen so far | hourly radar with gauges, good to about 30% from an inch up, 50% at a quarter to half an inch |
+| Still to come | the range held 90% by the last hour given, 83% until six dry hours |
+| Ends | between the hours given 85-87% of the time, 81% at gauges. When it is wrong it is mostly later |
+| Starts | between the hours given 81% of the time |
+| Heaviest 3 hours | the hours named had at least half the rain of the heaviest three 74% of the time when that is now, 66% when it is later |
+| Snow so far, snow total | the range held 83-90%, 86%: the total on 23 days only |
+
+Thunderstorms, in the lower 48, against flashes seen from space (GOES GLM) and reports of hail and wind (NCEI
+Storm Events), on days not used to set them:
+
+| | |
+|---|---|
+| Thunderstorm, 6 h and day | NOAA's own probability, brought from "within about 19 miles" to lightning within 10. On 14 days, 20-30% came true 26% of the time and 50-60% 55%; less is given in the Southeast and more in the West for the same NOAA number |
+| "Thunderstorms possible" on an hour | 30% or more and rain in that hour: right 34% of the time and catches 18% of the hours, against 45% and 1% for the simulated echo it replaces |
+| Hail 1 in or more, within 25 miles | the Storm Prediction Center's day 1 and 2 outlooks. Their 5, 15, 30 and 45% came true 5, 16, 35 and 57% of the time, 2021 to May 2025 |
+| Damaging wind, within 25 miles | the same: 9, 25, 47 and 70%, and 2.5 times as often in the Northeast as in the West, so a place gets its own |
+| Lightning in the next 30 min, within 10 miles | the chance held within 5 points at every level |
 
 - REFS members are archived from September 10, 2026 on: spring and summer are untested. The ranges keep learning.
-- High odds of heavy rain ran high: 40% or more for half an inch or an inch came true 5-15 points less often.
-- The range is for the hour as RTMA has it. Single thermometers land in the hourly one about 70% of the time;
+- Chances are shown to 5 points, and never as 0 or 100%. With HRRR in them the odds of rain move by 3-4 points from
+  an hour to the next, one time in ten by more than 10.
+- Storm mode says nothing of ice or sleet, and in the mountains the radar misses rain and snow.
+- The range is for the hour as RTMA has it. Single thermometers land in the hourly one about 76% of the time;
   the daily low and high are fitted to thermometers.
-- Gusts are the wind of the pattern, not of thunderstorms. Western mountains are the weakest spot for gusts and
+- Hail and wind odds count reports, which are fewer at night and where few people live. The wind ones are
+  mostly of damage. "Within 25 miles" is 7 to 15 times likelier than within 5.
+- Past day 5 the odds of a thunderstorm are barely better than the season's average. The West Coast's run low.
+- Live lightning is strikes that reach the ground. In 38% of storms none did within 10 miles in the first half hour.
+- Gusts over 40 and 50 mph are the wind of the pattern, not of thunderstorms. Western mountains are the weakest spot for gusts and
   temperature.
 - No ice shown does not mean no ice: 38-64% of the 6-hour windows that had some had no chance shown.
 - Snow has no live observations to learn from. Its table is trained once (`extractor/train_snow.py`), and the
   odds of rain turning to snow were not tested in midwinter or spring.
-- Hawaii uses the mainland's spreads with no local correction, untested there, and has none of the odds in the
-  second table.
+- Hawaii uses the mainland's spreads with no local correction, untested there, is not updated between runs, and has
+  none of the odds in the second table, nor storm mode.
 - No Alaska or Puerto Rico: the forecast models used here do not cover them.
 
 `curl extractor:3002/track` inside the network shows how often the ranges are holding now.
@@ -111,22 +147,28 @@ extractor (debian + ecCodes, internal)
 
 The extractor keeps every REFS member of the last 30 hours in `data/`: about 220 MB a run, 1.3 GB in all,
 plus up to 6 older runs visitors ask for (another 1.3 GB) and about 2 GB of map fields and daily forecasts. There are four runs a
-day, each fetched once: 0.9 GB and a minute or two each, so about 3.5 GB a day before the map fields. Leave
+day, each fetched once: 0.9 GB and a minute or two each, so about 3.5 GB a day before the map fields. The odds of
+thunderstorms add about 50 MB a day, lightning and the Storm Prediction Center's outlooks under 10, the hourly updates
+340 (temperature 145, NBM's rain and snow 75, HRRR's rain 120) and storm mode 180, or 270 from October to May. Leave
 1 GB free for the fetching. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
-`extractor/seed.npz`. A `data/cache.json` left from the SREF days can be deleted.
+`extractor/seed.npz`. One from before the ranges were learned in the US only keeps its local errors and takes the
+rest from the seed. A `data/cache.json` left from the SREF days can be deleted.
 
 To rebuild the seed: `members.py train` on a cold and on a warm month, `members.py mix` the two, then
-`train_snow.py`. Each file's first lines say how.
+`train_snow.py`, which also makes `us_mask.npz`. Each file's first lines say how.
 
 ### Alerts
 
 A device can ask to be told, per place, when rain or snow is about to start (5 to 60 minutes ahead), and
-when the chance of at least some amount reaches a percent. The backend checks each place every 2 to 4
-minutes for rain, every 30 for odds, and sends one alert per wet spell or storm. From 10 PM to 7 AM at the
+when the chance of at least some amount reaches a percent, or when lightning has struck within 15 miles
+(lower 48). The backend checks each place every 2 to 4 minutes for rain, 2 for lightning, 30 for odds, and
+sends one alert per wet spell or storm (of odds, another only when they fell and came back 10 points higher); one of lightning is over after half an hour without a strike that near. From 10 PM to 7 AM at the
 place it sends nothing: odds that still hold at 7 are told then. Quiet hours can be turned off.
 
 - **It needs HTTPS** (a tunnel or a reverse proxy; `localhost` works for trying it out).
 - **On iPhone and iPad** the app must be added to the Home Screen and opened from there (iOS 16.4 or later).
+- **Lightning alerts are not a safety system.** In ten summer days they came before the first flash within
+  10 miles 35% of the time and by ten minutes after it 63%; with 27% of them, none came within 10 miles.
 - **What is stored**: `data/push.json` has each device's push address and keys, the site address it signed up
   at, its alerts (the place's name and its position to 2 decimals, about a kilometer) and what it was last
   told. No accounts, no IP addresses. `data/vapid.json` has the server's keys: keep it, since without it every
@@ -176,7 +218,7 @@ Tests (GitHub Actions runs them on every push):
 (cd backend && npm test)
 for t in forecast charts radar-gl; do node frontend/$t.test.cjs; done
 docker build -t extractor extractor
-for t in test_members test_fields test_forecast_crops; do
+for t in test_members test_rain test_storms test_fields test_forecast_crops; do
   docker run --rm -v "$PWD/extractor:/src:ro" extractor python3 /src/$t.py
 done
 ```
@@ -196,8 +238,12 @@ sref-viewer/
     extractor.py       # HTTP service: forecasts, fields, radar, nowcast
     members.py         # The REFS members: fetch, store, read at a point, odds
     calibrate.py       # Learned ranges (pure numpy)
+    rain.py            # Rain and snow by the hour, and the storm under way
+    storms.py          # Thunderstorm odds, hail and wind outlooks, lightning
+    storm_wind.json    # How much likelier a report of damaging wind is, by place
     grib.py            # Fetching and grid math
     seed.npz           # The calibration it ships with
+    us_mask.npz        # Where it is learned
     train_snow.py      # Rebuilds the snow part of it
     stations.json      # Airport codes
   frontend/
@@ -239,13 +285,14 @@ sref-viewer/
   with each type. `all` is `{param: ...}` with every one of them. 202 `{building: true}` while the run is
   being fetched: ask again. 404 when it is not published.
 - `GET /api/odds?lat=&lon=` - `{from, times, rain: {chance: {"0.5": [...]}, range: [p10, p50, p90]}, snow}`:
-  the chance (0-1) of at least each amount, in inches, by each time (epoch s), counting from `from`.
+  the chance (0-1) of at least each amount, in inches, by each time (epoch s), counting from `from`, the current hour.
   `rain` includes melted snow.
 - `GET /api/odds/notify?lat=&lon=&rain=0.5&chance=60` - For app notifications: `{notify, chance, kind,
   amount, by, text}`. `rain` 0.1-3 or `snow` 1-12 (inches); `notify` is true when the chance is at least
   `chance` percent (5-95, 60 by default); `text` reads "70% chance of at least 0.5 in of rain by Thursday
-  9 AM" ("of rain and melted snow" when snow may be part of it), the first hour with that chance. Odds change with each run, every 6 hours: poll every 30 minutes or so, and after notifying wait
-  for `notify` to go false before notifying again. 503 when there are no odds.
+  9 AM" ("of rain and melted snow" when snow may be part of it), the first hour with that chance. Chances are to 5
+  points. They change every hour: poll every 30 minutes or so, and after notifying wait for `chance` to drop 10 points
+  below yours before notifying again. 503 when there are no odds.
 - `GET /api/place/:place` - `{lat, lon, tz}` of an airport code or `lat,lon`
 - `GET /api/refs/status/:run?date=YYYY-MM-DD` - what the extractor is doing for a
   cycle being built (drives the status-bar progress while a cold cycle loads)
@@ -263,7 +310,10 @@ sref-viewer/
   `rain: {start, end, kind, rate, peak} | null` (epoch s; start null = falling now, end null = past
   2 hours; kind the spell's worst; rate its peak mm/h; peak light | moderate | heavy, snow on its own
   scale). `hrrr: {run, step: 900, times, rate, dbz, p, kind?, snow?} | null` is HRRR alone every 15
-  minutes to 6 hours ahead. Cached 60 s; `{stale: true}` when the radar feed is behind.
+  minutes to 6 hours ahead. `lightning: {time, km, bearing, recent, coming, p30, p60} | null` (lower 48): the
+  nearest strike of the last 5 minutes (`recent`), else of the last 30, whether the storm is on its way, and the
+  chance (%) of one within 10 miles in the next 30 and 60 minutes; `km` null with none anywhere, null as a whole
+  when there is no fresh news of any. Cached 60 s; `{stale: true}` when the radar feed is behind.
 - `GET /api/nowcast/notify?lat=&lon=&within=20` - For app notifications: `{notify, raining, text,
   start, end, peak, kind, rate, snow, scan}`. `notify` is true when rain, snow or ice starts within
   `within` minutes (5-60) and it is dry now; `text` is the page's sentence ("Heavy snow starting in
@@ -277,7 +327,7 @@ sref-viewer/
   - `POST save` `{subscription, alerts, quiet: true, precip: "in" | "mm", clock: "12" | "24"}` - Replaces the
     device's alerts and answers `{alerts, quiet, precip, clock}` as stored; the last two are the units its
     messages are written in. `subscription` is the browser's `PushSubscription`; an alert is
-    `{type: "soon", lat, lon, name, within: 20}` or `{type: "odds", lat, lon, name, kind: "rain" | "snow",
+    `{type: "soon", lat, lon, name, within: 20}`, `{type: "lightning", lat, lon, name}` or `{type: "odds", lat, lon, name, kind: "rain" | "snow",
     amount, chance: 60}`, with the limits of the two endpoints above. Up to 20 alerts at 5 places. A new
     device is first sent "Weather alerts are on", and is not stored if that fails (410, 502). An empty list
     deletes the device.
@@ -312,6 +362,7 @@ sref-viewer/
 
 - REFS members, RRFS: [NOAA RRFS on AWS Open Data](https://registry.opendata.aws/noaa-rrfs/)
 - NBM, RTMA, HRRR, MRMS: NOAA on AWS Open Data; NEXRAD Level 3: Unidata on AWS
+- Hail and wind outlooks: [Storm Prediction Center](https://www.spc.noaa.gov/); lightning strikes: MRMS (NLDN)
 - Snow measurements for training: [GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily)
 - Radar tiles: [LibreWXR](https://librewxr.net/) (CC-BY-4.0, self-hostable)
 - Basemap: [OpenFreeMap](https://openfreemap.org/) (OpenMapTiles / OpenStreetMap)
