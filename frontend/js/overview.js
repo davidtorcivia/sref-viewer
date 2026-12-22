@@ -274,7 +274,7 @@ async function alertsFor(place) {
 const runCache = new Map();   // place|run -> Promise<{param: ...} | null>
 async function refsSeries(place, param, { run, date }) {
     const at = `${place.lat.toFixed(3)},${place.lon.toFixed(3)}`;
-    const key = `${at}|${date}${run}`;
+    const key = `${at}|${date}${run}|${Math.floor(Date.now() / HOUR)}`;   // corrected by the hour
     if (!runCache.has(key)) {
         runCache.set(key, fetch(`/api/refs/${at}/${run}/all?date=${date}`)
             .then(r => (r.status === 200 ? r.json() : null)).catch(() => null)
@@ -799,7 +799,7 @@ const stormUnits = {
     rain: (v, low) => U.stormRain(v, units, low), snow: v => U.stormSnow(v, units), span: U.span,
     hour: t => hourText(t), day: t => zDate(t, { weekday: 'short' }),
     part: t => {
-        const p = dayPart(t, x => zDate(x, { weekday: 'short' }), zHour), today = zDate(Date.now(), { weekday: 'short' });
+        const p = dayPart(t, x => zDate(x, { weekday: 'short' }), zHour), [today] = dayPart(Date.now(), x => zDate(x, { weekday: 'short' }), zHour).split(' ');
         return !p.startsWith(`${today} `) ? p : p.endsWith('night') ? 'Tonight' : `This ${p.split(' ')[1]}`;
     },
 };
@@ -843,13 +843,16 @@ function story(f, nc = null) {
     const [first] = stormCells(f.raw.storm, now, stormUnits), live = !!first && f.raw.storm.state !== 'over';
     const starts = first?.[0] === 'Starts' && `${f.raw.storm.snow?.mostly ? 'Snow' : 'Rain'} starting ${first[1].replace(/^(By|After|Tonight|This)/, w => w.toLowerCase())}`;
     // a storm's hours are a window: the one line's would say otherwise
-    const soon = nextHour(nc, now, v => rain(v, true)) || (live ? starts || '' : nowcast(f.rows.map(r => (r.t + HOUR / 2 < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText));
-    const wetSoon = live || !!soon && !soon.startsWith('Dry');
+    const model = nowcast(f.rows.map(r => (r.t + HOUR / 2 < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText);
+    const goesOn = live && !!nc && f.raw.storm.ends?.[1] > nc.time + (nc.dbz.length - 1) * 60;
+    const soon = nextHour(nc, now, v => rain(v, true), goesOn) || starts || (live && (f.raw.storm.state === 'on' || model.startsWith('Dry')) ? '' : model);
+    const wetNow = ['rain', 'snow', 'storm'].includes(f.cond.key);
+    const wetSoon = live || (soon ? !soon.startsWith('Dry') : wetNow);
     // the weekday within six days, else the date
     const name = d => (Math.round((d.t - zNoon(now)) / 86400000) <= 6 ? zDate(d.t, { weekday: 'long' }) : zDate(d.t, { month: 'short', day: 'numeric' }));
     const days = outlook(f.days, zDay(now), name, wetSoon);
     // the radar knows better than the model's hour whether it is raining now, but sees little of the snow in the mountains
-    const radarSays = nc && !(live && f.raw.storm.snow?.mostly) && ['rain', 'snow', 'storm'].includes(f.cond.key);
+    const radarSays = nc && !(live && f.raw.storm.snow?.mostly && f.cond.key === 'snow' && !nc.rain) && wetNow;
     const cond = nc?.lightning?.recent && nc.lightning.km <= 16 ? 'Thunderstorms' : radarSays ? (nc.rain ? '' : sky(f.nowRow?.cloud ?? 0, f.night)) : f.cond.label;
     const pick = oddsPick(f.raw.odds);
     const odds = pick && pick.by > now ? oddsText(pick) : '';
@@ -884,8 +887,8 @@ function changeText(place, f) {
     return `${name}\u2019s ${what} is ${c.to > c.from ? 'up' : 'down'} to ${say(c.to)} from ${say(c.from)} when you looked at ${when}.`;
 }
 
-// A whole-percent chance from the days: certainty is never claimed at either end
-const popText = (p, short) => (p >= 100 ? (short ? '>99%' : 'Over 99%') : p <= 0 ? (short ? '<1%' : 'Under 1%') : `${p}%`);
+// A day's chance (%), as every other
+const popText = (p, short) => percent(p / 100, short);
 const zPart = ms => dayPart(ms, t => zDate(t, { weekday: 'long' }), zHour);
 // "70% chance of at least 1" by Thursday night"
 const oddsText = o => `${percent(o.chance)} chance of at least ${amountText(o.amount, o.kind === 'snow')}${o.kind === 'snow' ? ' of snow' : ''} by ${zPart(o.by)}`;

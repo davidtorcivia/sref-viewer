@@ -83,7 +83,7 @@ assert R.fetch_fell(t, now + 2400) and np.isclose(inch()[0], 5 / 25.4, atol=1e-3
 assert R.fell(*where, t - 3600, t) and R.fell(*where, t - 7200, t) is None, 'an hour unknown is a total unknown'
 assert R.fetch_fell(t - 3600, now + 6000) and np.isclose(R.fell(*where, t - 7200, t), 10 / 25.4, atol=2e-3)
 assert R.hours_fell(60, -90, t, 1)[0].tolist() != [0.0], 'off the map is unknown, not dry'
-R.prune(now + 80 * 3600)
+R.prune(now + (R.KEEP_H + 8) * 3600)
 assert not R.held('fell')
 
 # ---- Hourly NBM and HRRR put on the members' grid and read back
@@ -100,7 +100,7 @@ def messages(url, want):
 
 M.fetch_messages = messages
 M.decode = lambda m: (flat({'APCP': 2.54, 'ASNOW': 0.0254}[m[0]] * (m[1] if m[2] == 'hrrr' else m[1] / 10)), grid)
-R.snowy = lambda t: True
+real_snowy, R.snowy = R.snowy, lambda t: True
 assert R.fetch_nbm(run) and not R.fetch_nbm(run)
 r, s = R.nbm_at(lat, lon, run)
 assert np.allclose(r, np.arange(1, 37) / 100, atol=6e-4) and np.allclose(s, np.arange(1, 37) / 10, atol=6e-3)
@@ -204,9 +204,21 @@ s = tell(T + 7 * 3600, snow)
 assert s['state'] == 'on' and s['so'] == 0 and s['snow'] == {'so': R.snow_range(2.8), 'total': R.snow_range(2.8 + (np.sqrt(8 / 3) + np.sqrt(3.2)) ** 2 / 4), 'mostly': True}, s
 flakes[T + 7 * 3600] = np.nan
 assert tell(T + 7 * 3600, snow) == s, "the last hour's not in yet: what the run made of it"
+older = run_of(T - 21600, [0.05] * 7, [0.02] * 21 + [0] * 15, [1.0] * 7, [2.0] * 21 + [0] * 15)
+assert tell(T + 7 * 3600, snow, older) == s, 'not what an older run made of it'
 flakes[T - 2 * 3600] = np.nan
 assert tell(T + 7 * 3600, snow) is None, 'not told as rain when the snow is not known'
 flakes.clear()
 s = tell(T + 5 * 3600, run_of(T, [0.5] * 5, [0.2] * 15 + [0] * 21, [0.4] * 5, [0.1] * 15 + [0] * 21))
 assert s['snow']['so'] is None and s['snow']['mostly'] is False, 'rain with an inch of snow in it'
+# rain that turned to snow hours ago still fell in this storm, and one of four days is told whole
+back.update({T + k * 3600: 0.5 for k in (1, 2, 3)})
+flakes.update({T + k * 3600: 0.2 for k in range(1, 13)})
+s = tell(T + 12 * 3600, run_of(T, [0.5, 0.05, 0.05, 0.05, 0.05], [0.5] * 3 + [0.02] * 12 + [0] * 21, [0.6] * 5, [0.2] * 15 + [0] * 21))
+assert s['so'] == 1.5 and s['snow']['so'] == R.snow_range(2.4) and not s['snow']['mostly'], s
+flakes.clear()
+back.clear()
+back.update({T + k * 3600: 0.02 for k in range(-90, 11)})
+assert np.isclose(tell(T + 10 * 3600, wet)['so'], 2.02)
+assert all(real_snowy(time.mktime((2026, m, 15, 0, 0, 0, 0, 0, 0))) for m in (10, 12, 5)) and not real_snowy(time.mktime((2026, 7, 15, 0, 0, 0, 0, 0, 0)))
 print('Rain checks passed')

@@ -3,7 +3,7 @@ Rain and snow by the hour, lower 48: what has fallen, what the newest hourly run
 
 Kept here, as small tiled files any address reads in milliseconds:
     fell    gauge-corrected radar (MRMS) of each of the last KEEP_H hours; radar alone until that is out
-    snow    November to April, NBM's first hour of every hourly run: the snow of each of those hours
+    snow    October to May, NBM's first hour of every hourly run: the snow of each of those hours
     nbm     NBM's hourly rain and snow, 36 hours, of the runs members.py has
 and in memory HRRR's newest rain, for the odds from now on (members.since()).
 
@@ -38,7 +38,7 @@ THIN = 3                                            # of its cells to one kept: 
 HRRR_URL = os.environ.get('HRRR_RAIN_URL', 'https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{date}/conus/hrrr.t{cycle}z.wrfsfcf{fh:02d}.grib2')
 HRRR_LAST = 18
 HRRR_MAX_AGE_H = 3                                  # an older run says less than it costs
-KEEP_H = 72                                         # a storm of 60 h, and the 12 before now it is followed through
+KEEP_H = 144                                        # storms run into each other for days on the West Coast
 NBM_KEEP_H = 36
 NBM_LAST = 36
 STEP = 2                                            # NBM and HRRR on every other 3 km cell, as the members are
@@ -206,7 +206,7 @@ def member_cells():
 
 def snowy(t):
     """Whether it is the season snow is followed in."""
-    return time.gmtime(t).tm_mon in (11, 12, 1, 2, 3, 4)
+    return time.gmtime(t).tm_mon in (10, 11, 12, 1, 2, 3, 4, 5)
 
 
 def fetch_snow(t):
@@ -468,6 +468,7 @@ def at_hour(run, nbm, rain, snow, h, south):
             m = n
     wet = bool(rain[0] >= WET)
     enter = so + come[1] >= 0.25 and (wet or bool((a['rest'] >= 0.10).all()))
+    so = float(rain[:m].sum())                      # over the hours the snow is told of
     if white:
         falling = wet or bool(snow[0] >= SNOW_HOUR)
         enter = enter or white['total'] >= 2 and (falling or bool((a['snow'] >= 1).all()))
@@ -480,7 +481,7 @@ def storm(lat, lon, now, pts):
     """The storm on now or about to be, None without one: in inches, whole hours as epochs.
       time       the hour it is told as of
       state      'soon' (nothing yet), 'on', 'over' (dry since, nothing more to speak of)
-      so         fallen since it began, good to about 30%
+      so         fallen since it began, good to about 30% from an inch up, 50% under half an inch
       come       still to fall [low, middle, high]
       starts, ends   [first, last]; heavy: the start of its heaviest 3 hours, 'now' within 2 h
       snow       {'so', 'total'}: [low, high] whole inches, None under an inch; mostly: more of it than rain
@@ -492,7 +493,7 @@ def storm(lat, lon, now, pts):
     if not np.isfinite(rain[:DRY_H]).all():
         return None
     runs = [(p, nbm) for p in pts for nbm in [nbm_at(lat, lon, p['start'])] if nbm]
-    for run, nbm in reversed(runs):                 # an hour of snow comes 20 minutes after the radar's: a run's own till then
+    for run, nbm in runs:                           # an hour of snow comes later than the radar's: the newest run's own till then
         h = (t - run['start']) // 3600 - np.arange(len(snow))
         gap = np.isnan(snow) & (h > 0) & (h <= NBM_LAST) if nbm[1] is not None else []
         if np.any(gap):

@@ -112,6 +112,7 @@ const at = iso => Date.parse(iso);
     for (const c of [45, 60, 65]) assert.deepStrictEqual(oddsStep(st, o(c), 60, T), { send: false, st }, `the same storm back at ${c}%`);
     assert.deepStrictEqual(oddsStep(st, o(70), 60, T), { send: true, st: { by, chance: 70 } }, 'likelier than was told');
     assert.strictEqual(oddsStep(st, { ...o(60), by: by + 12 * 3600 }, 60, T).send, true, 'another storm');
+    assert.deepStrictEqual([60, 95].map(c => oddsStep({ by, fell: true }, o(c), 60, T).send), [true, true], 'told before chances were kept');
     assert.strictEqual(oddsStep(told.st, o(70), 60, T + 37 * 3600e3).send, true, 'half a day past the time told');
     assert.deepStrictEqual(oddsStep(told.st, o(50), 60, T + 37 * 3600e3), { send: false, st: {} });
     assert.strictEqual(oddsStep({ by, chance: 5 }, { chance: 5, notify: true, by }, 5, T).st.fell, undefined, 'a low chance has to halve');

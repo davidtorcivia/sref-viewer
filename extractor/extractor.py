@@ -1233,7 +1233,7 @@ RANGE_TAPER = 12                            # hours past the ensemble over which
 
 def hour_analysis(lat, lon, now):
     """(epoch, deg F) of the newest RTMA analysis of a whole hour, up to two old, without waiting for S3; None
-    before there is one. Those between the hours lose most of what this one gains."""
+    before there is one. Those between the hours lose up to half of what this one gains."""
     for date, cycle in reversed([f for f in rtma_frames() if f[1].endswith('00')]):
         t = frame_time('rtma', date, cycle, 0)
         if now - t > 2 * 3600:
@@ -1489,6 +1489,25 @@ def now_frame():
     return ('rtma', *newest, 0)
 
 
+def line_series(hrun, lat, lon, src, tile):
+    """hourly_series() of a run with NBM's hours in it: what the best line's hours are drawn from."""
+    hourly = hourly_series(*hrun, lat, lon, src['rrfs'])
+    brun = hourly and serving_run(src['nbmh'], tile)[0]
+    return blend_hourly(hourly, *brun, lat, lon, src['nbmh']) if brun else hourly
+
+
+def this_hour(pt, lat, lon):
+    """A lower 48 point() with its temperature corrected by the hour, as forecast() has it."""
+    src, tile = DOMAINS['conus'][1], forecast_tile(lat, lon)
+    try:
+        hrun = serving_run(src['rrfs'], tile)[0]
+        hourly = hrun and line_series(hrun, lat, lon, src, tile)
+        return members.nudged(pt, error_now(hourly, pt, hour_analysis(lat, lon, time.time()))) if hourly else pt
+    except Exception as err:  # noqa: BLE001 - the run's own line stands without it
+        print(f'[PLUME] this hour {lat},{lon}: {err}', flush=True)
+        return pt
+
+
 def forecast(lat, lon, tz=DAILY_TZ):
     """Overview payload: observed now (RTMA), hourly RRFS series, daily NBM
     rows from today on the place's calendar (zone tz), nearest plume station.
@@ -1510,13 +1529,10 @@ def forecast(lat, lon, tz=DAILY_TZ):
         now = {**vals, 'time': frame_time(*frame)} if vals else None
     tile = forecast_tile(lat, lon)
     (hrun, building), (drun, daily_building) = serving_run(src['rrfs'], tile), serving_run(src['nbm'], tile)
-    brun = serving_run(src['nbmh'], tile)[0] if hrun else None
     # Tiles the model grids do not reach get observations only, and are not kept
     if hrun or building or drun or daily_building:
         note_tile(tile)
-    hourly = hrun and hourly_series(*hrun, lat, lon, src['rrfs'])
-    if hourly and brun:
-        hourly = blend_hourly(hourly, *brun, lat, lon, src['nbmh'])
+    hourly = hrun and line_series(hrun, lat, lon, src, tile)
     pts, t = list(ensemble_points(lat, lon, dom)) if hourly else [], time.time()
     lines, hrrr, storm = pts, None, None            # pts, with their temperature corrected by the hour
     if pts:
@@ -3699,7 +3715,7 @@ class Handler(BaseHTTPRequestHandler):
             pt = members.point(date, cycle, lat, lon, dom)
             if pt is None:
                 return self.send_json(404, {'error': 'Outside the ensemble grid'})
-            return self.send_json(200, members.plume(pt))
+            return self.send_json(200, members.plume(this_hour(pt, lat, lon) if dom == 'conus' else pt))
         except ValueError:
             return self.send_json(400, {'error': 'Invalid date/cycle'})
         except Exception as err:  # noqa: BLE001 - report any failure upstream

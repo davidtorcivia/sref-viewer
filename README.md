@@ -33,8 +33,9 @@ A run comes every 6 hours. Between runs the forecast moves with the hour, where 
 
 - **Temperature**: what the newest hourly analysis says the forecast is off by comes off the next 9 hours, less
   each hour. At 801 airports the error went from 2.24 to 1.65 F 1-3 h ahead and from 2.35 to 2.11 F at 4-6 h.
-- **Rain amounts**: the members, NBM and the newest hourly HRRR in shares of 50, 25 and 25% (NBM 50% past HRRR's 18 hours).
-- Not wind or snow, which nothing hourly made better.
+- **Rain amounts**: the members, NBM and the newest hourly HRRR in shares of 50, 25 and 25% (past HRRR's
+  18 hours the members carry its share on).
+- Not wind, which gained under 0.1 mph, or snow, which nothing hourly made better.
 
 How often the 80% ranges held on forecasts from 2026 they had not learned from:
 
@@ -42,7 +43,7 @@ How often the 80% ranges held on forecasts from 2026 they had not learned from:
 |---|---|
 | Temperature, wind | 79-80%, 80-81% |
 | Rain in the next 24 h and 48 h, at gauges (October, November) | 86%, 84% |
-| Snow in 24 h (December) | 78% |
+| Snow in 24 h (November) | 84-86% |
 
 At those gauges the odds of 0.1 to 1 inch in 24 hours missed by 10-13% less than those of the members alone with the
 ranges learned everywhere, and what was said to be 50% happened 54-60% of the time instead of 62-69%.
@@ -66,7 +67,7 @@ gauge-corrected radar, September to December 2026 (snow against observers, some 
 
 | | |
 |---|---|
-| Fallen so far | hourly radar with gauges, good to about 30% |
+| Fallen so far | hourly radar with gauges, good to about 30% from an inch up, 50% at a quarter to half an inch |
 | Still to come | the range held 84% |
 | Ends | between the hours given 85-87% of the time, 81% at gauges. When it is wrong it is mostly later |
 | Starts | between the hours given 81% of the time |
@@ -78,14 +79,13 @@ Storm Events), on days not used to set them:
 
 | | |
 |---|---|
-| Thunderstorm, 6 h and day | NOAA's own probability, brought from "within about 19 miles" to lightning within 10. On 61 days not used to set it, 20-30% came true 24-25% of the time and 50-60% 55-56%; less is given in the Southeast and more in the West for the same NOAA number |
+| Thunderstorm, 6 h and day | NOAA's own probability, brought from "within about 19 miles" to lightning within 10. On 14 days, 20-30% came true 26% of the time and 50-60% 55%; less is given in the Southeast and more in the West for the same NOAA number |
 | "Thunderstorms possible" on an hour | 30% or more and rain in that hour: right 34% of the time and catches 18% of the hours, against 45% and 1% for the simulated echo it replaces |
 | Hail 1 in or more, within 25 miles | the Storm Prediction Center's day 1 and 2 outlooks. Their 5, 15, 30 and 45% came true 5, 16, 35 and 57% of the time, 2021 to May 2025 |
 | Damaging wind, within 25 miles | the same: 9, 25, 47 and 70%, and 2.5 times as often in the Northeast as in the West, so a place gets its own |
 | Lightning in the next 30 min, within 10 miles | the chance held within 5 points at every level |
 
 - REFS members are archived from September 10, 2026 on: spring and summer are untested. The ranges keep learning.
-- The odds of rain run a little low in the East (50% happened 59% of the time) and high in the West (30% happened 23%).
 - Chances are shown to 5 points, and never as 0 or 100%. With HRRR in them the odds of rain move by 3-4 points from
   an hour to the next, one time in ten by more than 10.
 - Storm mode says nothing of ice or sleet, and in the mountains the radar misses rain and snow.
@@ -149,7 +149,7 @@ The extractor keeps every REFS member of the last 30 hours in `data/`: about 220
 plus up to 6 older runs visitors ask for (another 1.3 GB) and about 2 GB of map fields and daily forecasts. There are four runs a
 day, each fetched once: 0.9 GB and a minute or two each, so about 3.5 GB a day before the map fields. The odds of
 thunderstorms add about 50 MB a day, lightning and the Storm Prediction Center's outlooks under 10, the hourly updates
-340 (temperature 145, NBM's rain and snow 75, HRRR's rain 120) and storm mode 180, or 270 from November to April. Leave
+340 (temperature 145, NBM's rain and snow 75, HRRR's rain 120) and storm mode 180, or 270 from October to May. Leave
 1 GB free for the fetching. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
 `extractor/seed.npz`. One from before the ranges were learned in the US only keeps its local errors and takes the
 rest from the seed. A `data/cache.json` left from the SREF days can be deleted.

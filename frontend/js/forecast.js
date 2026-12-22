@@ -121,7 +121,8 @@ export function nowcast(rows, now, clock = clock12) {
  * The next hours from /api/nowcast (the radar, then HRRR) in words, or '' when they stay dry:
  * "Heavy rain starting in 12 min, for about 20 min", "Light freezing rain ending in 1 h 25 min",
  * "Heavy snow for the next 2 hours, up to 1.2 in an hour". Minutes count from `now`, not the
- * scan; `snowDepth` words inches of snow (the page passes its units).
+ * scan; `snowDepth` words inches of snow (the page passes its units); `goesOn` when the storm outlasts
+ * them, and a pause is not its end.
  */
 const span = m => (m < 60 ? `${m} min` : `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`);
 export const WET_MMH = 0.45;   // liquid mm/h that counts as wet (the extractor's NC_WET_MMH)
@@ -132,7 +133,7 @@ export function rateClass(mmh, kind = 'rain') {
     const [mod, heavy] = snowy(kind) ? [1, 2.5] : [2.5, 7.6];
     return mmh >= heavy ? 'heavy' : mmh >= mod ? 'moderate' : 'light';
 }
-export function nextHour(nc, now, snowDepth = inches => `${inches.toFixed(1)} in`) {
+export function nextHour(nc, now, snowDepth = inches => `${inches.toFixed(1)} in`, goesOn = false) {
     const r = nc?.rain;
     if (!r) return '';
     const mins = t => span(Math.max(1, Math.round((t * 1000 - now) / 60000)));
@@ -144,9 +145,9 @@ export function nextHour(nc, now, snowDepth = inches => `${inches.toFixed(1)} in
     const depth = snowy(kind) && r.rate ? r.rate * 10 / 25.4 : 0;   // liquid mm/h as inches of snow an hour, at 10:1
     const rate = depth >= 0.1 ? `, up to ${snowDepth(depth)} an hour` : '';
     if (r.start != null && r.start * 1000 > now) {
-        return `${what} starting in ${mins(r.start)}${r.end != null ? `, for about ${span(Math.round((r.end - r.start) / 60))}` : ''}${rate}`;
+        return `${what} starting in ${mins(r.start)}${r.end != null && !goesOn ? `, for about ${span(Math.round((r.end - r.start) / 60))}` : ''}${rate}`;
     }
-    return `${what} ${r.end != null ? `ending in ${mins(r.end)}` : `for the next ${whole}`}${rate}`;
+    return `${what}${r.end == null ? ` for the next ${whole}` : goesOn ? '' : ` ending in ${mins(r.end)}`}${rate}`;
 }
 
 /**
@@ -236,7 +237,7 @@ export function stormCells(s, now, u) {
         if (b <= now) return '';
         if (b - now >= 2 * H24) return a > now ? `After ${on(a)}` : '';
         if (a <= now) return `By ${on(b)}`;
-        return b - a <= 13 * HOUR_MS ? within(a, b) : u.part(a) === u.part(b) ? u.part(a) : `${u.part(a)}\u2013${u.part(b)}`;
+        return b - a < 13 * HOUR_MS ? within(a, b) : u.part(a) === u.part(b) ? u.part(a) : `${u.part(a)}\u2013${u.part(b).replace(/^(Tonight|This)/, w => w.toLowerCase())}`;
     };
     const { snow } = s, mostly = !!snow?.mostly, kind = snow && !mostly ? 'Rain and melted snow' : '';
     const flakes = ([lo, hi]) => (lo > 0 ? u.span(u.snow(lo), u.snow(hi)) : `Up to ${u.snow(hi)}`);
@@ -244,11 +245,11 @@ export function stormCells(s, now, u) {
         return [!mostly && [kind ? `${kind} fell` : 'Fell', u.rain(s.so)], snow?.so && ['Snow fell', flakes(snow.so)]].filter(Boolean);
     }
     const [lo, mid, hi] = s.come;
-    const peak = s.heavy === 'now' || s.heavy * 1000 <= now ? 'Now' : s.heavy && within(ms(s.heavy), ms(s.heavy) + 3 * HOUR_MS);
+    const peak = s.heavy === 'now' || s.state === 'on' && s.heavy * 1000 <= now ? 'Now' : s.heavy * 1000 > now && within(ms(s.heavy), ms(s.heavy) + 3 * HOUR_MS);
     return [
         s.starts && s.state === 'soon' && ['Starts', window(s.starts)],
         s.state === 'on' && !mostly && [kind ? `${kind} so far` : 'So far', u.rain(s.so), `to ${u.hour(ms(s.time))}`],
-        !mostly && (mid < 0.05 ? ['To come', u.rain(mid), `up to ${u.rain(hi)}`] : ['To come', u.rain(mid), u.span(u.rain(lo, true), u.rain(hi))]),
+        !mostly && (mid < 0.05 ? ['To come', u.rain(mid), hi >= 0.1 && `up to ${u.rain(hi)}`] : ['To come', u.rain(mid), u.span(u.rain(lo, true), u.rain(hi))]),
         s.state === 'on' && snow?.so && ['Snow so far', flakes(snow.so), `to ${u.hour(ms(s.time))}`],
         snow && ['Snow total', flakes(snow.total)],
         !mostly && peak && ['Heaviest', peak],

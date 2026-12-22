@@ -414,6 +414,14 @@ seen = X.error_now(hours_of(t0, ensemble(t0, plus=3)), pt, (t0 + 15 * 3600, 47.0
 assert seen[0] == t0 + 15 * 3600 and abs(seen[1] - 3) < 0.11, seen       # through this run: whatever the line it is given
 raw = {'start': t0, 'tmp': [round(float(x), 1) for x in warmth(t0 + 3600 * np.arange(85))], 'wind': [50.0] * 85, 'gust': [50.0] * 85, 'dpt': [10.0] * 85}
 moved = X.with_ranges(raw, pt, (t0 + 15 * 3600, 3.0))
+# the plume's best line has the same correction, and stays as it was when the hour cannot be had
+real = X.serving_run, X.line_series, X.hour_analysis
+X.serving_run, X.line_series, X.hour_analysis = lambda *a: (('20260928', '00'), None), lambda *a: raw, lambda *a: (t0 + 15 * 3600, 47.0)
+near = X.this_hour(pt, 40.7, -74.0)['best']['tmp']['mid']
+assert abs(near[X.members.LEADS.index(15)] - (pt['best']['tmp']['mid'][X.members.LEADS.index(15)] - 2.7)) < 0.11 and near[-1] == pt['best']['tmp']['mid'][-1]
+X.hour_analysis = lambda *a: 1 / 0
+assert X.this_hour(pt, 40.7, -74.0) is pt
+X.serving_run, X.line_series, X.hour_analysis = real
 assert abs(moved['tmp'][15] - (at(15) - 2.7)) < 0.11 and moved['tmp'][27] == ln['tmp'][27] and moved['wind'] == ln['wind'], (moved['tmp'][15], at(15), moved['tmp'][27], ln['tmp'][27])
 assert moved['range']['tmp']['p90'][15] - moved['tmp'][15] < 0.5 * (p90[15] - at(15))
 # Today's rain: what fell since 06z and what is to come, unless one of them is unknown

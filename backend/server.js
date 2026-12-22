@@ -1506,7 +1506,7 @@ function oddsStep(st, o, chance, now) {
     const tell = { send: true, st: { by: o.by, chance: o.chance } };
     if (!st.by || now > st.by * 1000 + 12 * HOUR) return o.notify ? tell : { send: false, st: {} };
     const fell = st.fell || o.chance < Math.max(chance - 10, chance / 2);
-    if (fell && o.notify && (o.chance >= st.chance + 10 || o.by >= st.by + 12 * HOUR / 1000)) return tell;
+    if (fell && o.notify && (o.chance >= (st.chance ?? 0) + 10 || o.by >= st.by + 12 * HOUR / 1000)) return tell;
     return { send: false, st: fell ? { ...st, fell: true } : st };
 }
 

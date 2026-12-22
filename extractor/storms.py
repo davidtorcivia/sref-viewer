@@ -20,8 +20,8 @@ import numpy as np
 from grib import http_get
 
 # ============ The chance of one ============
-# NBM's TSTM says "within about 19 miles". Scored against flashes within 10 (61 days not used to set this), a 6 h
-# window's 10% came true 6% of the time, its 20% 16%, its 60% 69%, and hardly anything more than 70%. One curve for
+# NBM's TSTM says "within about 19 miles". Scored against flashes within 10 (14 days), a 6 h window's 10% came
+# true 4% of the time, its 20% 15%, its 60% 65%, and hardly anything more than 70%. One curve for
 # the whole country ran 8-13 points high in the Southeast and 10 low in the West: hence region().
 
 

@@ -173,7 +173,7 @@ NUDGE_H = 10                                # hours ahead at which the current e
 def nudge(t, line, q, at, err):
     """The temperature line and its ranges (last axis: epochs t) less the error `err` they have at the hour `at`,
     fading over NUDGE_H either side. At 801 airports: 2.24 F off without, 1.65 F with it 1-3 h ahead, 2.35 and 2.11
-    at 4-6 h. Nothing like it helped wind."""
+    at 4-6 h. Wind gained under 0.1 mph from the like."""
     c = 0.9 * np.clip(1 - np.abs(np.asarray(t) - at) / 3600 / NUDGE_H, 0, 1)
     return line - c * err, line - c * err + np.sqrt(1 - c * c) * (q - line)
 

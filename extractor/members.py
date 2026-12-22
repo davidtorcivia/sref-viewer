@@ -754,7 +754,7 @@ def point(date, cycle, lat, lon, dom):
 def since(pt, name, begin, hrrr=None):
     """C.looks() per lead of the 'rain' (all of it, melted) or 'snow' from `begin` (epoch s) on, NaN up to then: the
     members half of it, NBM the other half, and half of that HRRR's newest rain where given ({'start', 'hours',
-    'total'}: rain.hrrr_at()). At US gauges that took 11% off the error of the members alone, 24 h (Sep-Dec 2026)."""
+    'total'}: rain.hrrr_at()). At US gauges that took 5% off the error of the members alone, 24 h (Sep-Dec 2026)."""
     x = pt['vals'][VALS.index('qpf' if name == 'rain' else 'sno')][[*pt['members'], NBM]]
     a, n, leads = (begin - pt['start']) / 3600, len(pt['members']), np.array(LEADS)
     x = (x - np.array([[np.interp(a, [0, *LEADS], [0, *row])] for row in x])).clip(0)

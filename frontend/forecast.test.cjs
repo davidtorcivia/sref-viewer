@@ -106,6 +106,9 @@ const assert = require('node:assert/strict');
         'Heavy snow starting in 15 min, for about 1 h, up to 1.2 in an hour');
     assert.equal(f.nextHour(winter({ start: null, end: T + 1200, peak: 'light', kind: 'freezing rain', rate: 1 }), T * 1000),
         'Light freezing rain ending in 20 min', 'no snow depth for ice');
+    for (const [at, want] of [[{ start: null, end: T + 1200 }, 'Light rain'], [{ start: T + 600, end: T + 1200 }, 'Light rain starting in 10 min'], [{ start: null, end: null }, 'Light rain for the next 2 hours']]) {
+        assert.equal(f.nextHour({ ...two, rain: { ...at, peak: 'light' } }, T * 1000, undefined, true), want, 'a pause in a storm is not its end');
+    }
     assert.equal(f.nextHour(winter({ start: null, end: null, peak: 'moderate', kind: 'snow', rate: 1.5 }), T * 1000, i => `${(i * 2.54).toFixed(1)} cm`),
         'Snow for the next 2 hours, up to 1.5 cm an hour', 'depth in the page\'s units');
     assert.equal(f.rateClass(1.5, 'snow'), 'moderate');
@@ -368,6 +371,9 @@ const assert = require('node:assert/strict');
     const ends = (a, b) => cells({ ...on, heavy: undefined, ends: [hr0(a), hr0(b)] }).at(-1).slice(7);
     assert.deepEqual([[10, 18], [20, 26], [26, 30], [9, 25], [30, 40], [33, 47], [30, 55], [0, 26]].map(w => ends(...w)),
         ['10 PM\u20136 AM', 'Wed 8 AM\u20132 PM', 'Wed 2\u20136 PM', 'Tue night\u2013Wed afternoon', 'Wed 6 PM\u2013Thu 4 AM', 'Wed night\u2013Thu morning', 'After Wed 6 PM', 'By Wed 2 PM']);
+    assert.equal(ends(11, 24), 'Tue night\u2013Wed afternoon', '11 PM to noon is not 11\u201312');
+    assert.deepEqual(cells({ ...on, state: 'soon', heavy: hr0(-1) }).filter(c => c.startsWith('Heav')), [], 'nothing has fallen yet');
+    assert.equal(cells({ ...on, come: [0, 0.02, 0.05] })[1], 'To come | <0.1" | false');
     assert.equal(cells({ ...on, heavy: undefined, ends: [hr0(0), hr0(50)] }).length, 2, 'now or in two days says nothing');
     assert.equal(cells(on, US, N + 4 * H + 60000).length, 0, 'old news');
     assert.deepEqual(cells(on, US, N + 3 * H).at(-1), 'Ends | 5\u201311 PM');
