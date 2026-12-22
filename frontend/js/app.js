@@ -52,7 +52,7 @@ const COMPARE_CYCLES = 3;
 const isRunVisible = run => state.visibleRuns[run] ?? true;   // the previous runs show unless turned off
 
 // Each previous run has its own hue (--run-1 is the most recent previous
-// cycle): the Compare chips here, the lines and readout dots in charts.js
+// cycle): the Earlier runs chips here, the lines and readout dots in charts.js
 const runToken = i => `--run-${i + 1}`;
 
 const $ = id => document.getElementById(id);
@@ -534,8 +534,9 @@ function showMissing(failure) {
     const text = (tag, t) => Object.assign(document.createElement(tag), { textContent: t });
     const offline = navigator.onLine === false;
     box.append(text('p', offline ? 'The charts load again once you are back.'
+            : failure instanceof TypeError ? 'The charts did not load. Try again in a moment.'
             : 'REFS covers the lower 48 and Hawaii. This run may not be out yet, or may be too old to fetch.'));
-    if (failure?.message && !offline) box.append(text('small', failure.message));
+    if (failure?.message && !offline && !(failure instanceof TypeError)) box.append(text('small', failure.message));
     const row = Object.assign(document.createElement('div'), { className: 'missing-actions' });
     const act = (label, cls, fn) => { const b = Object.assign(text('button', label), { type: 'button', className: cls }); b.addEventListener('click', fn); row.append(b); };
     act('Try again', 'btn', loadAllCharts);
@@ -733,21 +734,56 @@ const PTYPE_DEFS = [
     { key: 'ip', label: 'Sleet', color: 'var(--c-sleet)' },
 ];
 
+/** The days under the strip, each where it starts */
+function stripDays(box, times) {
+    const dayName = x => new Date(x).toLocaleDateString('en-US', { weekday: 'short', timeZone: zone });
+    times.forEach((x, i) => {
+        if (!i || dayName(x) === dayName(times[i - 1])) return;
+        const d = span('', dayName(x));
+        d.style.left = `${i / times.length * 100}%`;
+        box.append(d);
+    });
+}
+
+/** Nothing falling: the run's temperatures as a line in their 8-in-10 range instead */
+function showTempStrip() {
+    const mean = state.data['3hrly-TMP']?.Mean;
+    if (!(mean?.length > 1)) return elements.ptypeStrip.replaceChildren();
+    const lo = p => p.p10 ?? p.y, hi = p => p.p90 ?? p.y;
+    const min = Math.min(...mean.map(lo)) - 1, max = Math.max(...mean.map(hi)) + 1;
+    const at = (p, i, v) => `${(i / (mean.length - 1) * 100).toFixed(2)} ${((max - v(p)) / (max - min) * 100).toFixed(2)}`;
+    const line = v => mean.map((p, i) => at(p, i, v)).join('L');
+    const band = `M${line(hi)}L${mean.map((p, i) => at(p, i, lo)).reverse().join('L')}Z`;
+    const temps = mean.map(p => p.y);
+    const text = Object.assign(document.createElement('h2'), {
+        className: 'ptype-text',
+        textContent: `Temperature between ${Math.round(Math.min(...temps))}\u00b0 and ${Math.round(Math.max(...temps))}\u00b0`,
+    });
+    const plot = Object.assign(document.createElement('div'), {
+        className: 'ptype-bar is-temp',
+        innerHTML: `<svg viewBox="0 0 100 100" preserveAspectRatio="none"><path class="t-band" d="${band}"/><path class="t-line" d="M${line(p => p.y)}"/></svg>`,
+    });
+    const days = Object.assign(document.createElement('div'), { className: 'ptype-days' });
+    plot.setAttribute('aria-hidden', 'true');
+    days.setAttribute('aria-hidden', 'true');
+    stripDays(days, mean.map(p => p.x));
+    elements.ptypeStrip.replaceChildren(text, plot, days);
+}
+
 /**
  * When it falls and as what: the dominant precip type per step (>=40% of the runs) over the
  * best estimate, under text like "Rain from Tue 7 PM > snow from Tue 11 PM" (caret-joined).
  */
 function showPtypeStrip(data) {
     const strip = elements.ptypeStrip;
-    const remove = () => strip.replaceChildren();
-    if (!Array.isArray(data)) return remove();
+    if (!Array.isArray(data)) return showTempStrip();
 
     const steps = data.map(pt => {
         const best = PTYPE_DEFS.reduce((a, t) => (pt[t.key] > (pt[a?.key] ?? 0) ? t : a), null);
         // (some: the leading type even when few runs have it yet, for the color of its bar)
         return { x: pt.x, type: best && pt[best.key] >= 0.4 ? best : null, some: best };
     });
-    if (!steps.some(h => h.type)) return remove();
+    if (!steps.some(h => h.type)) return showTempStrip();
 
     // Merge consecutive steps into segments
     const segments = [];
@@ -780,7 +816,7 @@ function showPtypeStrip(data) {
     const days = Object.assign(document.createElement('div'), { className: 'ptype-days' });
     bar.setAttribute('aria-hidden', 'true');
     days.setAttribute('aria-hidden', 'true');
-    const dayName = x => new Date(x).toLocaleDateString('en-US', { weekday: 'short', timeZone: zone });
+    stripDays(days, steps.map(h => h.x));
     steps.forEach((h, i) => {
         const amount = amounts.get(h.x) || 0;
         const el = Object.assign(document.createElement('i'), {
@@ -789,11 +825,6 @@ function showPtypeStrip(data) {
         el.style.setProperty('--h', `${Math.round(amount / top * 100)}%`);
         if (h.some) el.style.setProperty('--c', h.some.color);
         bar.append(el);
-        if (i && dayName(h.x) !== dayName(steps[i - 1].x)) {
-            const d = span('', dayName(h.x));
-            d.style.left = `${i / steps.length * 100}%`;
-            days.append(d);
-        }
     });
     strip.replaceChildren(text, bar, days);
 }
