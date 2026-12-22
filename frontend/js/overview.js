@@ -1843,7 +1843,7 @@ function drawPlume(box, readout, d, spec, prevs) {
         const r = interp(det, t);
         const when = `${zDate(t, { weekday: 'short' })} ${timeOf(t)}`;
         readout.replaceChildren(el('b', null, when), el('span', null, `Best estimate ${spec.fmt(c(m))}`),
-            el('span', null, `${U.span(spec.fmt(c(interp(mean, t, 'p10'))), spec.fmt(c(interp(mean, t, 'p90'))))}`),
+            el('span', null, `Range ${U.span(spec.fmt(c(interp(mean, t, 'p10'))), spec.fmt(c(interp(mean, t, 'p90'))))}`),
             ...(r != null ? [el('span', 'det', `RRFS ${spec.fmt(c(r))}`)] : []),
             ...prevs.map(p => { const v = interp(p.mean, t); return v == null ? null : el('span', 'prev', `${p.label} ${spec.fmt(c(v))}`); }).filter(Boolean));
     };
