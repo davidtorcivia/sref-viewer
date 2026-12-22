@@ -253,13 +253,14 @@ X.field_arrays = real_arrays
 assert [X.nbm_step(m, 24) for m in X.DAILY_MSGS] == \
     ['24 hour fcst', '24 hour fcst', '24 hour fcst', '18-24 hour acc fcst', '18-24 hour acc fcst',
      '18-24 hour acc fcst', '12-24 hour max fcst', '12-24 hour min fcst', '12-24 hour acc fcst:prob >0.254',
-     '12-24 hour max fcst:ens std dev', '12-24 hour min fcst:ens std dev']
+     '12-24 hour max fcst:ens std dev', '12-24 hour min fcst:ens std dev', '18-24 hour acc fcst:prob >0.254']
 assert X.nbm_step('APCP', 6) == '0-6 hour acc fcst' and X.nbm_step('TMAX', 264) == '252-264 hour max fcst'
 # 12 h windows end at 00z (TMAX, day PoP) and 12z (TMIN, night PoP), never before the run
 has = lambda c, m: [fh for fh in range(6, 49, 6) if X.nbm_has(c, m, fh)]
 assert has('00', 'TMAX') == [24, 48] and has('00', 'TMIN') == [12, 36] and has('00', 'POP12') == [12, 24, 36, 48]
 assert has('12', 'TMAX') == [12, 36] and has('12', 'TMIN') == [24, 48] and has('06', 'TMAX') == [18, 42]
 assert has('00', 'APCP') == list(range(6, 49, 6))
+assert X.nbm_has('00', 'ICE', 54) and not X.nbm_has('00', 'ICE', 60)
 
 # .idx matching: a probability row listed before the plain one, percentile
 # and std dev rows beside them; each wanted message gets its own byte range
@@ -292,7 +293,7 @@ assert ranges == ['bytes=400-499', 'bytes=200-299', 'bytes=600-699', 'bytes=700-
 hours = list(X.CROPS['nbm'][1])
 value = {'TMAX': lambda fh: 300 + fh / 12, 'TMIN': lambda fh: 280 + fh / 12, 'POP12': lambda fh: fh,
          'APCP': lambda fh: 2.54, 'ASNOW': lambda fh: 0.3 if fh == 42 else 0, 'FICEAC': lambda fh: 0,
-         'TMAXSD': lambda fh: 2, 'TMINSD': lambda fh: 1.5, 'TCDC': lambda fh: fh % 24 * 4, 'WIND': lambda fh: fh / 6, 'GUST': lambda fh: fh / 3}
+         'TMAXSD': lambda fh: 2, 'TMINSD': lambda fh: 1.5, 'TCDC': lambda fh: fh % 24 * 4, 'ICE': lambda fh: 50, 'WIND': lambda fh: fh / 6, 'GUST': lambda fh: fh / 3}
 series = lambda cycle, msgs: {m: np.array([value[m](fh) if X.nbm_has(cycle, m, fh) else np.nan for fh in hours])
                               for m in msgs}
 rows = X.daily_rows(X.frame_time('nbm', '20260928', '00', 0), hours, series('00', X.DAILY_MSGS))

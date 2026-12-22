@@ -220,8 +220,8 @@ def learn_wet(state, kind, lead, m, s, truth):
     o = np.asarray(truth)[ok]
     r = np.clip(np.sqrt(np.maximum(o, 0)) - m, -2.99, 2.99)
     k, L = KINDS.index(kind), lead_index(lead)
-    # The track record counts places where rain was forecast or fell: a dry day nobody
-    # doubted would flatter it
+    # The track record counts places where rain was forecast: dry days nobody doubted would
+    # flatter it, and picking places by what fell would count only the surprises
     for i in range(len(AMOUNT) - 1):
         for j in range(len(SPREAD) - 1):
             c = (a == i) & (b == j)
@@ -233,7 +233,7 @@ def learn_wet(state, kind, lead, m, s, truth):
                 lo, hi = np.interp((0.1, 0.9), cum + np.arange(len(cum)) * 1e-12, e)
                 lo2, hi2 = np.maximum(0, m[c] + lo), np.maximum(0, m[c] + hi)
                 g = np.sqrt(np.maximum(o[c], 0))
-                wet = (m[c] ** 2 > 0.05) | (o[c] > 0.05)
+                wet = m[c] ** 2 > 0.05
                 under, over = g < lo2 - 0.03, g > hi2 + 0.03
                 state['track'][len(VARS) + k, L] += [wet.sum(), (wet & ~under & ~over).sum(), (wet & under).sum(), (wet & over).sum()]
     np.add.at(state['wet'][k, L], (a, b, np.digitize(r, RESID) - 1), 1)

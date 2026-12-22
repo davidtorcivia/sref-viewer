@@ -108,8 +108,9 @@ for p in (grid, merc):
 # ---- The store: chunks overlap, so a point between two of them reads like any other
 R, L, sy, sx = M.RUNS, len(M.LEADS), 75, 100                           # every 2nd cell of the grid
 x, y, k, r = np.arange(sx), np.arange(sy)[:, None], np.arange(L)[:, None, None], np.arange(R)[:, None, None, None]
-vals = np.zeros((4, R, L, sy, sx), np.int16)
-real = {'tmp': 20 + 0.3 * x + 0.2 * y + k + r, 'wnd': 5 + 0.1 * x + 0 * k * r * y, 'qpf': 0.05 * (k + 1) * (1 + 0.1 * r) + 0 * x * y, 'sno': 0 * k * r * x * y}
+vals = np.zeros((len(M.VALS), R, L, sy, sx), np.int16)
+real = {'tmp': 20 + 0.3 * x + 0.2 * y + k + r, 'wnd': 5 + 0.1 * x + 0 * k * r * y, 'qpf': 0.05 * (k + 1) * (1 + 0.1 * r) + 0 * x * y, 'sno': 0 * k * r * x * y,
+        'gst': 20 + k + 0 * r * x * y}
 for n, v in enumerate(M.VALS):
     vals[n] = np.round(np.broadcast_to(real[v], vals[n].shape) * M.SCALE[n])
 vals[M.VALS.index('qpf'), M.NBM] = vals[M.VALS.index('sno'), M.NBM] = M.GONE
@@ -155,8 +156,8 @@ assert M.odds(pt, start + 58 * 3600) is None, 'nothing left to say at the end of
 # ---- Housekeeping: old runs go, the learning copies and the outcomes they are scored on stay longer
 day_ago, two, five = (M.run_name(start - h * 3600) for h in (12, 48, 120))
 files = {n: os.path.join(M.DIR, n) for n in (
-    f'{"".join(day_ago)}.conus.v1.bin', f'{"".join(two)}.conus.v1.bin', f'{"".join(two)}.coarse.v1.npz',
-    f'{"".join(two)}.truth.v1.npz', f'{"".join(five)}.truth.v1.npz', f'{"".join(day_ago)}.conus.v0.bin')}
+    f'{"".join(day_ago)}.conus.v2.bin', f'{"".join(two)}.conus.v2.bin', f'{"".join(two)}.coarse.v1.npz',
+    f'{"".join(two)}.truth.v1.npz', f'{"".join(five)}.truth.v1.npz', f'{"".join(day_ago)}.conus.v1.bin')}
 for f in files.values():
     open(f, 'wb').close()
     os.utime(f, (time.time() - 86400,) * 2)
@@ -174,7 +175,21 @@ assert len(old) == M.ASKED_KEPT and M.built()[0] == run, old
 # ---- Amounts over part of a run, as the day rows show them
 day = M.amount(pt, 'rain', start + 12 * 3600, start + 36 * 3600)
 assert len(day) == 3 and day == sorted(day)
-assert M.amount(pt, 'rain', start - 6 * 3600, start + 18 * 3600) is not None, 'the run began during the day'
+assert M.amount(pt, 'rain', start - 6 * 3600, start + 18 * 3600) is None, 'the run began during the day'
+totals = [M.amount(pt, 'rain', start, start + h * 3600) for h in M.LEADS]
+assert np.allclose(totals, np.array([pt['best']['total']['q'][k] for k in (0, 2, 4)]).T, atol=0.006), 'the same totals as the chart'
+
+# ---- Gusts, and rain turning to snow
+g = M.gust_chance(pt, -80, start + 3 * 3600)
+assert 0 < g[50] < g[40] < 1 and M.gust_chance(pt, -110, start + 3 * 3600)[40] > g[40]
+assert M.gust_chance(pt, -80, start + 45 * 3600) is None, 'the run ends before the day does'
+assert M.turns_to_snow(pt, start) is None and np.nanmax(M.snow_share(pt)[0]) <= 0.3, 'every run says rain'
+cold = {**pt, 'bits': pt['bits'].copy(), 'best': {**pt['best'], 'tmp': {'mid': np.linspace(40, 21, L)}}}
+cold['bits'][:, 5:] = 1                                                # snow from hour 18
+assert M.turns_to_snow(cold, start) == start + 16.5 * 3600
+assert M.turns_to_snow(cold, start + 17 * 3600) is None, 'already turned'
+cold['bits'][:3, 4:6] = 0
+assert M.turns_to_snow(cold, start) is None, 'too few runs have anything falling'
 assert M.amount(pt, 'rain', start + 48 * 3600, start + 72 * 3600) is None, 'past the end of the run'
 
 # ---- Fetching through failures: a dropped line is waited out, a member with a hole is done without
@@ -187,7 +202,7 @@ def hour(date, cycle, dom, r, fh):
     if (r, fh) in down or down == {'all'} and sum(tries.values()) < 60:
         raise OSError('down')
     a = np.full((30, 40), 50.0, np.float32)
-    return {'tmp': a, 'wnd': a / 10} if r == M.NBM else {'tmp': a, 'wnd': a / 10, 'qpf': a * 0 + fh / 100, 'sno': a * 0}, None if r == M.NBM else (a * 0).astype(np.uint8), small
+    return {'tmp': a, 'wnd': a / 10} if r == M.NBM else {'tmp': a, 'wnd': a / 10, 'gst': a / 5, 'qpf': a * 0 + fh / 100, 'sno': a * 0}, None if r == M.NBM else (a * 0).astype(np.uint8), small
 
 
 real_hour, M.fetch_hour, M.RETRY_S, sleep = M.fetch_hour, hour, (0, 0, 0), M.threading.Event.wait

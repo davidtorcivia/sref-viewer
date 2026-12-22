@@ -12,7 +12,11 @@ A coarse copy (~30 km) stays for four days and is scored against what happened
 (RTMA, gauge-corrected radar) as each hour comes in. calibrate.py turns those scores
 into the ranges and odds served from here.
 
-    python3 members.py train 20261201 20261220 seed.npz   # re-learn a starting state from the archive
+To make the starting state, seed.npz, again from the archive:
+
+    python3 members.py train 20260910 20260926 warm.npz
+    python3 members.py train 20261130 20261219 cold.npz
+    python3 members.py mix cold.npz warm.npz seed.npz     # then train_snow.py
 """
 
 import calendar
@@ -54,8 +58,8 @@ NM, RRFS, NBM = MEMBERS, MEMBERS, MEMBERS + 1       # member axis: 5 members, RR
 RUNS = MEMBERS + 2
 DOMS = {'conus': {'res': '3km', 'nbm': 'co', 'step': 2}, 'hi': {'res': '2p5km', 'nbm': 'hi', 'step': 1}}
 COARSE = 5                                          # stored cells per learning cell (30 km)
-VALS = ('tmp', 'wnd', 'qpf', 'sno')                 # deg F, mph, inches since the run began (both)
-SCALE = np.array([10, 10, 1000, 100], np.float32)   # int16 steps per unit
+VALS = ('tmp', 'wnd', 'qpf', 'sno', 'gst')          # deg F, mph, inches since the run began (both), mph
+SCALE = np.array([10, 10, 1000, 100, 10], np.float32)   # int16 steps per unit
 GONE = -32768
 CHUNK = 32
 PTYPES = ('CSNOW', 'CRAIN', 'CFRZR', 'CICEP')       # one bit each, in this order
@@ -65,7 +69,8 @@ ASKED_KEPT = 6                                      # older runs kept on disk (~
 LATE_H = 8                                          # a file still missing this long after the run is not coming
 MIN_MEMBERS = 3
 TRUTH_LAG_S = 80 * 60                               # gauge-corrected radar posts ~60 min after its hour
-VERSION = 1
+VERSION = 1                                         # of the coarse and truth files
+STORE_VERSION = 2
 
 _locks_guard = threading.Lock()
 _locks = {}
@@ -88,7 +93,7 @@ def run_name(t):
 
 
 def store_path(date, cycle, dom):
-    return os.path.join(DIR, f'{date}{cycle}.{dom}.v{VERSION}.bin')
+    return os.path.join(DIR, f'{date}{cycle}.{dom}.v{STORE_VERSION}.bin')
 
 
 def coarse_path(date, cycle, root=None):
@@ -165,11 +170,15 @@ def fetch_hour(date, cycle, dom, run, fh):
     if run == NBM:
         url = NBM_URL.format(date=date, cycle=cycle, fh=fh, nbm=d['nbm'])
         want = {'TMP': ('2 m above ground', inst), 'WIND': ('10 m above ground', inst)}
+        if dom == 'conus':
+            want['GUST'] = ('10 m above ground', inst)
     else:
         url = (DET_URL if run == RRFS else MEMBER_URL).format(date=date, cycle=cycle, m=run + 1, fh=fh, res=d['res'], dom=dom)
         want = {'TMP': ('2 m above ground', inst), 'UGRD': ('10 m above ground', inst), 'VGRD': ('10 m above ground', inst),
                 'APCP': ('surface', total_step(fh)), 'ASNOW': ('surface', total_step(fh)),
                 **{t: ('surface', inst) for t in PTYPES}}
+        if dom == 'conus' and run != RRFS:
+            want['GUST'] = ('surface', inst)
     raws = fetch_messages(url, want)
     if raws is None:
         return None
@@ -185,6 +194,8 @@ def fetch_hour(date, cycle, dom, run, fh):
         out['wnd'] = a['WIND'] * 2.23694
     if 'UGRD' in a and 'VGRD' in a:
         out['wnd'] = np.hypot(a['UGRD'], a['VGRD']) * 2.23694
+    if 'GUST' in a:
+        out['gst'] = a['GUST'] * 2.23694
     if 'APCP' in a:
         out['qpf'] = a['APCP'] / 25.4
     if 'ASNOW' in a:
@@ -360,7 +371,7 @@ def collect(date, cycle, dom, have, step, folder, tick=lambda: None):
             asked = {pool.submit(job, *f, stop): f for f in left}
             try:
                 for fut in as_completed(asked):
-                    run, k = asked[fut]
+                    run, k = asked.pop(fut)      # a finished file is ~150 MB while anything points at it
                     got = fut.result()
                     if got is None:
                         failed += 1
@@ -508,7 +519,7 @@ def built(dom='conus'):
         names = os.listdir(DIR)
     except OSError:
         return []
-    return [(n[:8], n[8:10]) for n in sorted(names, reverse=True) if re.fullmatch(rf'\d{{10}}\.{dom}\.v{VERSION}\.bin', n)]
+    return [(n[:8], n[8:10]) for n in sorted(names, reverse=True) if re.fullmatch(rf'\d{{10}}\.{dom}\.v{STORE_VERSION}\.bin', n)]
 
 
 def prune(now):
@@ -518,8 +529,9 @@ def prune(now):
         if not m or not os.path.isfile(path):
             continue
         age = (now - run_time(m[1], m[2])) / 3600
+        learning = m[3] in ('coarse', 'truth')
         # an older run someone asked for stays half a day
-        if int(m[4]) != VERSION or age > (COARSE_KEEP_H if m[3] in ('coarse', 'truth') else KEEP_H) and now - os.path.getmtime(path) > 12 * 3600:
+        if int(m[4]) != (VERSION if learning else STORE_VERSION) or age > (COARSE_KEEP_H if learning else KEEP_H) and now - os.path.getmtime(path) > 12 * 3600:
             os.remove(path)
 
 
@@ -590,8 +602,8 @@ def truth_file(t, grid, cell, root):
     return got
 
 
-def learn_hour(s, t, runs, truths):
-    """Score every run's forecast for time t, then learn from it. runs {start epoch: coarse arrays}."""
+def learn_hour(s, t, runs, truths, a_day=len(CYCLES)):
+    """Score every run's forecast for time t, then learn from it. runs {start epoch: coarse arrays}, a_day of them."""
     now = truths.get(t)
     if not now:
         return
@@ -603,7 +615,7 @@ def learn_hour(s, t, runs, truths):
             continue
         k = LEADS.index(lead)
         for n in C.VARS:
-            C.learn_smooth(s, n, t, lead, c[n][k].astype(np.float32), c[n + '_var'][k].astype(np.float32), now[n], weight=0.5, known=known[n])
+            C.learn_smooth(s, n, t, lead, c[n][k].astype(np.float32), c[n + '_var'][k].astype(np.float32), now[n], weight=0.25 / a_day, known=known[n])
         C.learn_wet(s, 'step', lead, c['step_m'][k].astype(np.float32), c['step_s'][k].astype(np.float32), now['step'])
         parts = [truths.get(t0 + h * 3600) for h in LEADS[:k + 1]]
         if all(parts):
@@ -616,7 +628,7 @@ def load_coarse(path):
         return c, json.loads(str(z['grid']))
 
 
-def learn(now=None, root=None, cell=None):
+def learn(now=None, root=None, cell=None, a_day=len(CYCLES)):
     """Learn every hour that has come in since the last time. Returns how many."""
     global _state
     now = now or time.time()
@@ -652,7 +664,7 @@ def learn(now=None, root=None, cell=None):
         truths[t] = truth_file(t, grid, cell, root)
         if not truths[t] and now - t < 12 * 3600:
             break                                   # not posted yet: learned in order, so wait for it
-        learn_hour(s, t, runs, truths)
+        learn_hour(s, t, runs, truths, a_day)
         done += bool(truths[t])
     if done:
         if root == DIR:
@@ -715,17 +727,60 @@ def point(date, cycle, lat, lon, dom):
 
 def amount(pt, name, begin, end):
     """[p10, p50, p90] inches of 'rain' (all of it, melted) or 'snow' between two times (epoch s), or
-    None where the run does not cover them. What fell before the run began is not in it."""
+    None where the run does not cover them."""
     a, b = (round((t - pt['start']) / 3600) for t in (begin, end))
-    a = max(a, 0)
     if b not in LEADS or a and a not in LEADS or a >= b:
         return None
     x = pt['vals'][VALS.index('qpf' if name == 'rain' else 'sno'), pt['members']]
-    x = (x[:, LEADS.index(b)] - (x[:, LEADS.index(a)] if a else 0)).clip(0)
-    m, s = C.looks(x)
-    # rain's table goes by how long the amounts add up, snow's by how far ahead the day ends
-    q = C.wet_quantiles(state(), 'total' if name == 'rain' else 'snow', b - a if name == 'rain' else b, m, s, (0.1, 0.5, 0.9)) if np.isfinite(m) else None
-    return q and [round(v, 2) for v in q]
+    m, s = C.looks((x - (x[:, [LEADS.index(a)]] if a else 0)).clip(0))
+    # rain's table goes by how long the amounts add up, snow's by how far ahead the day ends;
+    # a total never falls, so it is at least what any hour before it had
+    q = [C.wet_quantiles(state(), 'total' if name == 'rain' else 'snow', h - a if name == 'rain' else h, m[k], s[k], (0.1, 0.5, 0.9))
+         for k, h in enumerate(LEADS) if a < h <= b and np.isfinite(m[k])]
+    return None if not q or None in q or not np.isfinite(m[LEADS.index(b)]) else [round(float(v), 2) for v in np.max(q, 0)]
+
+
+def west(lon):
+    """0 east of 102 W to 1 west of 106 W, where gusts and cold nights go further past the forecast."""
+    return float(np.clip((-102 - lon) / 4, 0, 1))
+
+
+GUSTS_MPH = (40, 50)                                # 58 mph had no skill on the second day
+
+
+def gust_chance(pt, lon, begin):
+    """{mph: chance of a gust that strong} in the 24 h from begin (epoch s); None where the run does not cover them.
+    Learned from airports' peak winds, Oct-Dec 2026: 40 mph said 14% / happened 14%, 50 mph 12% / 10%."""
+    t = pt['start'] + 3600 * np.array(LEADS)
+    k = np.flatnonzero((t > begin) & (t <= begin + 86400))
+    g = pt['vals'][VALS.index('gst')][:, k]
+    if len(k) < 7 or not np.isfinite(g[[*pt['members'], NBM]]).all():
+        return None
+    x = (g[pt['members']].max(1).mean() + g[NBM].max()) / 2
+    return {mph: float(min(0.95, 1 / (1 + math.exp(-(3.2 + 1.5 * west(lon) + 1.03 * x - mph) / (0.103 * max(x, 5)))))) for mph in GUSTS_MPH}
+
+
+def snow_share(pt):
+    """Per lead, the chance that what falls is snow, or NaN where fewer than 3 runs have anything falling.
+    From the members' own types and the temperature line; checked against airport reports, Nov-Dec 2026."""
+    bits = pt['bits'][[*pt['members'], RRFS]]
+    wet, snow = (bits > 0).sum(0), bits & 1
+    share = np.where(snow, np.where(bits == 1, 1.0, 0.5), 0).sum(0) / np.maximum(wet, 1)
+    p = 1 / (1 + np.exp(1.22 - 3.11 * share + 0.332 * (pt['best']['tmp']['mid'] - 34)))
+    p = np.where(share == 0, np.minimum(p, 0.3), p)
+    return np.where(wet >= 3, p, np.nan), wet
+
+
+def turns_to_snow(pt, now):
+    """About when rain turns to snow (epoch s), or None. Good to a part of the day, and only for the first 24 h
+    of a run: within 6 h of it two times in three."""
+    p, wet = snow_share(pt)
+    sure = [k for k, h in enumerate(LEADS) if h < 24 and wet[k] >= 5 and np.isfinite(p[k])]
+    for a, b in zip(sure, sure[1:]):
+        t = pt['start'] + (LEADS[a] + LEADS[b]) * 1800
+        if LEADS[b] - LEADS[a] <= 6 and p[a] < 0.5 < p[b] and t > now:
+            return t
+    return None
 
 
 def plume(pt):
@@ -736,7 +791,7 @@ def plume(pt):
     names = [*(f'M{m + 1:02d}' for m in range(MEMBERS)), 'RRFS', 'NBM']
     runs = {}
     for k in [*pt['members'], RRFS, NBM]:
-        runs[names[k]] = {n: r(pt['vals'][v, k]) for v, n in enumerate(VALS) if np.isfinite(pt['vals'][v, k]).any()}
+        runs[names[k]] = {n: r(pt['vals'][v, k]) for v, n in enumerate(VALS) if n != 'gst' and np.isfinite(pt['vals'][v, k]).any()}
     typed = pt['bits'][[*pt['members'], RRFS]]
     return {'start': pt['start'], 'leads': LEADS, 'runs': runs,
             'best': {n: {'mid': r(b['mid']), **{f'p{round(p * 100)}': r(q) for p, q in zip(C.PCTS, b['q']) if p != 0.5}}
@@ -843,7 +898,7 @@ def train(first, last, out, root):
             save_npz(path, grid=json.dumps(grid), **summarize(vals, 1))
             print(date, cycle, 'collected', flush=True)
         shutil.rmtree(folder, ignore_errors=True)
-    print('learned', learn(run_time(last, '12') + 61 * 3600 + TRUTH_LAG_S, root, cell), 'hours')
+    print('learned', learn(run_time(last, '12') + 61 * 3600 + TRUTH_LAG_S, root, cell, 2), 'hours')
     s = state()
     print(json.dumps(C.track(s), indent=1))
     # Local errors are this month's weather, and the record is the archive's: neither ships
@@ -853,7 +908,19 @@ def train(first, last, out, root):
     C.save(out, s)
 
 
+def mix(cold, warm, out):
+    """The cold season's state with its rain tables half from the warm one: a December table alone ran too wet
+    in September. Temperature and wind do better on December's by themselves."""
+    a, b = C.load(cold), C.load(warm)
+    rain = [C.KINDS.index('step'), C.KINDS.index('total')]
+    a['wet'][rain] = (a['wet'][rain] + a['z'].sum() / b['z'].sum() * b['wet'][rain]) / 2
+    C.save(out, a)
+
+
 if __name__ == '__main__':
-    if len(sys.argv) != 5 or sys.argv[1] != 'train':
+    if len(sys.argv) != 5 or sys.argv[1] not in ('train', 'mix'):
         sys.exit(__doc__)
-    train(sys.argv[2], sys.argv[3], sys.argv[4], os.path.join(DIR, 'train'))
+    if sys.argv[1] == 'mix':
+        mix(*sys.argv[2:])
+    else:
+        train(*sys.argv[2:], os.path.join(DIR, 'train'))

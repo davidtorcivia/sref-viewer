@@ -5,8 +5,7 @@ There is no live, gridded truth for new snow, so unlike rain it is learned once,
 from the morning measurements of NWS cooperative and CoCoRaHS observers (GHCN-Daily)
 against each member's snow over the same 24 hours (12Z to 12Z). Not part of the image.
 
-    python3 members.py train 20261130 20261219 seed.npz     # temperature, wind, rain
-    python3 train_snow.py 20261129 20261219 seed.npz        # then this adds snow
+    python3 train_snow.py 20261129 20261219 seed.npz        # after members.py made the rest
 """
 
 import calendar

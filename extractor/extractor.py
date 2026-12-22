@@ -183,7 +183,7 @@ def nbm_step(msg, fh):
         return f'{fh - 12}-{fh} hour {msg[1:4].lower()} fcst:ens std dev'
     if msg == 'POP12':
         return f'{fh - 12}-{fh} hour acc fcst:prob >0.254'
-    if msg == 'POP06':
+    if msg in ('POP06', 'ICE'):
         return f'{fh - 6}-{fh} hour acc fcst:prob >0.254'
     if msg in ('APCP', 'ASNOW', 'FICEAC'):
         return f'{fh - 6}-{fh} hour acc fcst'
@@ -205,8 +205,8 @@ SOURCES = {
             'levels': {'TMAX': '2 m above ground', 'TMIN': '2 m above ground', 'POP12': 'surface',
                        'APCP': 'surface', 'ASNOW': 'surface', 'FICEAC': 'surface', 'TCDC': 'surface',
                        'WIND': '10 m above ground', 'GUST': '10 m above ground',
-                       'TMAXSD': '2 m above ground', 'TMINSD': '2 m above ground'},
-            'names': {'POP12': 'APCP', 'TMAXSD': 'TMAX', 'TMINSD': 'TMIN'},
+                       'TMAXSD': '2 m above ground', 'TMINSD': '2 m above ground', 'ICE': 'surface'},
+            'names': {'POP12': 'APCP', 'TMAXSD': 'TMAX', 'TMINSD': 'TMIN', 'ICE': 'FICEAC'},
             'step': nbm_step},
     # The same NBM runs' hourly guidance for the first hours of the hourly forecast
     'nbmh': {'url': NBM_URL,
@@ -775,7 +775,7 @@ _tiles_lock = threading.Lock()
 # NBM messages for the daily forecast, every 6 hours to the last. 12 h
 # windows (TMAX, TMIN and their spreads, POP12) end at 00z and 12z only; amounts are 6 h.
 # New messages go last: crops cut before them still read right.
-DAILY_MSGS = ('TCDC', 'WIND', 'GUST', 'APCP', 'ASNOW', 'FICEAC', 'TMAX', 'TMIN', 'POP12', 'TMAXSD', 'TMINSD')
+DAILY_MSGS = ('TCDC', 'WIND', 'GUST', 'APCP', 'ASNOW', 'FICEAC', 'TMAX', 'TMIN', 'POP12', 'TMAXSD', 'TMINSD', 'ICE')
 DAILY_LAST = 264
 # NBM hourly guidance (calibrated to observations) leads the hourly forecast; RRFS carries on past it
 # and keeps precipitation, snow and radar throughout.
@@ -791,7 +791,7 @@ def nbm_has(cycle, msg, fh):
     ends = {'TMAX': (0,), 'TMAXSD': (0,), 'TMIN': (12,), 'TMINSD': (12,), 'POP12': (0, 12)}.get(msg)
     if ends:
         return fh >= 12 and end in ends
-    return True
+    return msg != 'ICE' or fh <= 54
 
 
 # source -> messages, forecast hours, whether (cycle, msg, fh) exists; the first message at the first hour gives the grid
@@ -1044,7 +1044,7 @@ def daily_rows(start, hours, v, tz=DAILY_TZ):
     days = {}
     for msg, vals in v.items():
         for fh, x in zip(hours, vals):
-            if np.isnan(x):
+            if np.isnan(x) or msg == 'ICE':
                 continue
             if msg in ('TMP', 'POP06'):
                 at = datetime.fromtimestamp(start + (fh - (3 if msg == 'POP06' else 0)) * 3600, tz)
@@ -1091,6 +1091,15 @@ def daily_series(date, cycle, lat, lon, tz=DAILY_TZ, src='nbm'):
     s = crop_series(load_crop(crop_path(src, date, cycle, forecast_tile(lat, lon))), lat, lon)
     msgs, hours, _ = CROPS[src]
     return None if s is None else daily_rows(frame_time(src, date, cycle, 0), hours, dict(zip(msgs, s)), tz)
+
+
+def ice_windows(date, cycle, lat, lon, now):
+    """NBM's own chance (%) of 0.01 in of ice in each 6 h window not over yet, where it is 5 or more. Not ours to
+    vouch for: ice came in 18% of the windows it gave 5-20 and 37% of those it gave more."""
+    s = crop_series(load_crop(crop_path('nbm', date, cycle, forecast_tile(lat, lon))), lat, lon)
+    ice = {} if s is None else dict(zip(DAILY_MSGS, s)).get('ICE', [])
+    ends = [frame_time('nbm', date, cycle, fh) for fh in CROPS['nbm'][1]]
+    return [{'start': b - 6 * 3600, 'end': b, 'pct': round(float(x))} for b, x in zip(ends, ice) if b > now and x >= 5]
 
 
 def blend_hourly(hourly, date, cycle, lat, lon, src='nbmh'):
