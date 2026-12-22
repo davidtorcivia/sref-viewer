@@ -1,6 +1,6 @@
 // Run: node test.js
 const assert = require('assert');
-const { app, shapeNotify, oklchHex, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, chanceOf, shapeOddsNotify, pickSettings, takeToken, bucketObservations, zoneByLongitude, validZone } = require('./server');
+const { app, airportOf, parseLatLon, shapeNotify, oklchHex, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, chanceOf, shapeOddsNotify, pickSettings, takeToken, bucketObservations, zoneByLongitude, validZone } = require('./server');
 
 const at = iso => Date.parse(iso);
 
@@ -33,7 +33,7 @@ const at = iso => Date.parse(iso);
     assert.deepStrictEqual(shapePtype(plume)[1], { x: 6 * 3600e3, snow: 0.5, rain: 0.5, zr: 0, ip: 0 });
 }
 
-// Odds: any amount between the ones carried, the hour the chance is nearly settled, and a yes or no
+// Odds: any amount between the ones carried, the hour it reaches the percent named, and a yes or no
 {
     const odds = { from: 0, times: [3, 6, 9, 12].map(h => h * 3600),
         rain: { chance: { 0.1: [0.2, 0.8, 0.9, 0.9], 0.5: [0, 0.4, 0.68, 0.7], 1: [0, 0.1, 0.2, 0.3] }, range: [0.1, 0.6, 1.4] } };
@@ -43,13 +43,27 @@ const at = iso => Date.parse(iso);
     assert.strictEqual(chanceOf(odds, 'rain', 0.05), null, 'less than the smallest amount');
     assert.strictEqual(chanceOf(odds, 'rain', 2), null, 'more than the largest');
     assert.strictEqual(chanceOf(odds, 'snow', 1), null);
-    const forecast = { settled: by => by.findIndex(c => c >= 0.9 * by[by.length - 1]) };
-    const n = shapeOddsNotify(odds, 'rain', 0.5, 60, forecast, 'UTC');
-    assert.deepStrictEqual([n.notify, n.chance, n.by], [true, 70, 9 * 3600]);
-    assert.strictEqual(n.text, '70% chance of at least 0.5 in of rain by Thursday 9 AM');
+    const n = shapeOddsNotify(odds, 'rain', 0.5, 60, 'UTC');
+    assert.deepStrictEqual([n.notify, n.chance, n.by], [true, 70, 12 * 3600], '68% at 9 AM is not yet 70%');
+    assert.strictEqual(n.text, '70% chance of at least 0.5 in of rain by Thursday 12 PM');
+    assert.strictEqual(shapeOddsNotify(odds, 'rain', 0.1, 60, 'UTC').by, 9 * 3600, 'the first hour with the final percent');
+    // melted snow counts as rain, so the text says it when snow is in the odds too
+    const wintry = c => ({ ...odds, snow: { chance: { 1: [0, 0, 0, c] } } });
+    assert.match(shapeOddsNotify(wintry(0.1), 'rain', 0.5, 60, 'UTC').text, /0\.5 in of rain and melted snow by/);
+    assert.match(shapeOddsNotify(wintry(0.09), 'rain', 0.5, 60, 'UTC').text, /0\.5 in of rain by/);
+    assert.match(shapeOddsNotify(wintry(0.8), 'snow', 1, 60, 'UTC').text, /1 in of snow by/);
     const sure = { ...odds, rain: { chance: { 0.5: odds.times.map(() => 1) } } };
-    assert.strictEqual(shapeOddsNotify(sure, 'rain', 0.5, 60, forecast, 'UTC').chance, 99);        // never certain
-    assert.strictEqual(shapeOddsNotify(odds, 'rain', 0.5, 75, forecast, 'UTC').notify, false);
+    assert.strictEqual(shapeOddsNotify(sure, 'rain', 0.5, 60, 'UTC').chance, 99);        // never certain
+    assert.strictEqual(shapeOddsNotify(odds, 'rain', 0.5, 75, 'UTC').notify, false);
+}
+
+// Places: K codes win for the lower 48, Hawaii's three letters are mapped, coordinates stay on the globe
+{
+    const list = { KJFK: 1, JFK: 2, PHKO: 3, ABL: 4, KORD: 5 };
+    assert.deepStrictEqual(['JFK', 'KJFK', 'KOA', 'PHKO', 'ABL', 'ZZZ'].map(id => airportOf(list, id)), [1, 1, 3, 3, 4, null]);
+    assert.strictEqual(airportOf(null, 'JFK'), null);
+    assert.deepStrictEqual(parseLatLon('40.71,-74.01'), { lat: 40.71, lon: -74.01 });
+    for (const bad of ['91,0', '-90.1,0', '40,181', '40', '40;-74', '1e1,0']) assert.strictEqual(parseLatLon(bad), null, bad);
 }
 
 // Settings: unknown keys and wrong types dropped, stations validated

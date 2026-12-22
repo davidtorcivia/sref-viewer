@@ -256,10 +256,21 @@ app.get('/api/settings', (req, res) => {
 
 let airports = { list: null, at: 0 };
 
-/** A plume's place from its URL segment: an airport code (JFK, KJFK) or "lat,lon". Null when neither. */
-async function plumePlace(text) {
+// The list has ICAO codes; people type three letters. The lower 48 add a K; Hawaii's follow no rule
+const HAWAII_ICAO = { HNL: 'PHNL', OGG: 'PHOG', KOA: 'PHKO', LIH: 'PHLI', ITO: 'PHTO', MKK: 'PHMK', LNY: 'PHNY', JHM: 'PHJH', HNM: 'PHHN' };
+const airportOf = (list, id) => (id.length === 3 && (list?.[HAWAII_ICAO[id]] || list?.[`K${id}`])) || list?.[id] || null;
+
+/** "lat,lon" as a place, or null: malformed, or off the globe */
+function parseLatLon(text) {
     const m = /^(-?\d{1,2}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?)$/.exec(text);
-    if (m) return { lat: Number(m[1]), lon: Number(m[2]) };
+    const [lat, lon] = m ? [Number(m[1]), Number(m[2])] : [NaN, NaN];
+    return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
+}
+
+/** A plume's place from its URL segment: an airport code (JFK, KJFK, HNL) or "lat,lon". Null when neither. */
+async function plumePlace(text) {
+    const at = parseLatLon(text);
+    if (at) return at;
     const id = text.toUpperCase();
     if (!/^[A-Z]{3,4}$/.test(id)) return null;
     if (!airports.list || Date.now() - airports.at > 6 * HOUR) {
@@ -270,23 +281,24 @@ async function plumePlace(text) {
         }
     }
     if (!airports.list) throw new Error('Airport list unavailable');
-    // US airports go by three letters; the list has their ICAO code
-    return (id.length === 3 && airports.list[`K${id}`]) || airports.list[id] || null;
+    return airportOf(airports.list, id);
 }
 
 // A plume as the extractor gives it, shared for ten minutes: every param is cut from the same one
-const plumes = new Map();   // query -> {at, promise}
+const plumes = new Map();   // query -> {until, promise}
 const PLUMES_MAX = 300;     // ~20 KB each
 function fetchPlume(place, ymd, run) {
     const key = `lat=${place.lat.toFixed(3)}&lon=${place.lon.toFixed(3)}&date=${ymd}&cycle=${run}`;
     const hit = plumes.get(key);
-    if (hit && Date.now() - hit.at < 10 * MINUTE) return hit.promise;
+    if (hit && Date.now() < hit.until) return hit.promise;
     const promise = getJson(`${EXTRACTOR_URL}/plume?${key}`, 30000);
-    const forget = () => { if (plumes.get(key)?.promise === promise) plumes.delete(key); };
-    promise.then(p => { if (p.building) forget(); }, err => { if (err.status !== 404) forget(); });
+    const entry = { until: Date.now() + 10 * MINUTE, promise };
+    const forget = () => { if (plumes.get(key) === entry) plumes.delete(key); };
+    // 404: not published yet. Worth a minute, since each asking costs the extractor five requests to S3
+    promise.then(p => { if (p.building) forget(); }, err => { if (err.status === 404) entry.until = Date.now() + MINUTE; else forget(); });
     plumes.delete(key);
     if (plumes.size >= PLUMES_MAX) plumes.delete(plumes.keys().next().value);
-    plumes.set(key, { at: Date.now(), promise });
+    plumes.set(key, entry);
     return promise;
 }
 
@@ -335,11 +347,13 @@ const shapePtype = plume => plume.leads.map((h, i) => ({
 
 // Where a plume place is and its time zone: /api/place/JFK or /api/place/39.74,-104.99
 app.get('/api/place/:place', async (req, res) => {
+    if (rateLimited(req, res)) return;
     try {
         const place = await plumePlace(req.params.place);
-        if (!place) return res.status(404).json({ error: 'No such airport' });
-        const tz = await placeZone(place.lat, place.lon);
-        res.set('Cache-Control', 'public, max-age=3600').json({ lat: place.lat, lon: place.lon, tz });
+        if (!place) return res.status(404).json({ error: 'No such place' });
+        // Asked alongside the plume, so it can wait for NWS; a guess must not stick
+        const { tz, guess } = await findZone(place.lat, place.lon, 5000);
+        res.set('Cache-Control', guess ? 'no-store' : 'public, max-age=3600').json({ lat: place.lat, lon: place.lon, tz });
     } catch (err) {
         res.status(502).json({ error: 'Place unavailable', details: err.message });
     }
@@ -387,7 +401,7 @@ app.get('/api/refs/:place/:run/:param', async (req, res) => {
             .json(param === 'all' ? Object.fromEntries([...Object.keys(PLUME_PARAMS), 'ptype'].map(p => [p, shape(p)])) : shape(param));
     } catch (err) {
         console.error(`[PLUME] ${req.params.place} ${date} ${run}Z:`, err.message);
-        res.status(502).json({ error: 'Ensemble data unavailable', details: err.message });
+        res.status([400, 404].includes(err.status) ? err.status : 502).json({ error: 'Ensemble data unavailable', details: err.message });
     }
 });
 
@@ -905,13 +919,14 @@ const validZone = z => {
 // Indiana and Dakota splits come out wrong); NWS answers cover those
 const zoneByLongitude = lon => lon > -87.5 ? 'America/New_York' : lon > -101 ? 'America/Chicago'
     : lon > -114.5 ? 'America/Denver' : lon > -140 ? 'America/Los_Angeles' : 'Pacific/Honolulu';
-async function placeZone(lat, lon, waitMs = 1500) {
+async function findZone(lat, lon, waitMs = 1500) {
     let timer;
     const late = new Promise(r => { timer = setTimeout(r, waitMs, null); });
     const zone = await Promise.race([nwsPoint(lat, lon).then(p => p.timeZone, () => null), late]);
     clearTimeout(timer);
-    return validZone(zone) ? zone : zoneByLongitude(lon);
+    return validZone(zone) ? { tz: zone, guess: false } : { tz: zoneByLongitude(lon), guess: true };
 }
+const placeZone = async (lat, lon) => (await findZone(lat, lon)).tz;
 
 // OpenStreetMap Nominatim: identifying User-Agent, at most one request a
 // second across all users (its usage policy), answers cached for a day.
@@ -1100,7 +1115,7 @@ const kmBetween = (lat1, lon1, lat2, lon2) => {
 // NWS /points for a place (its station list and time zone) and place ->
 // station change only when NWS redraws its grid; observations every 10
 // minutes per station. Concurrent askers share one request.
-// ponytail: unbounded Maps, fine at personal-tool scale; add an LRU cap if traffic grows
+// ponytail: the last two are unbounded, fine at personal-tool scale; add an LRU cap if traffic grows
 const pointsCache = new Map();
 const stationCache = new Map();
 const obsCache = new Map();
@@ -1111,6 +1126,8 @@ function nwsPoint(lat, lon) {
     const promise = getJson(`https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`, 10000)
         .then(d => d.properties);
     const entry = { promise, pending: true };
+    pointsCache.delete(key);
+    if (pointsCache.size >= 2000) pointsCache.delete(pointsCache.keys().next().value);
     pointsCache.set(key, entry);
     promise.then(() => Object.assign(entry, { pending: false, ok: true, at: Date.now() }),
         err => {
@@ -1475,18 +1492,15 @@ async function ogSvg(place, body, hist, tz, now) {
 // that the cache or the rate limit answers must not queue a reverse geocode.
 function ogPlace(q) {
     if (typeof q.at === 'string') {
-        const m = /^(-?\d{1,2}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?)$/.exec(q.at);
-        if (!m) return null;
-        const lat = Number(m[1]), lon = Number(m[2]);
-        if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
-        return { lat, lon, name: null };
+        const at = parseLatLon(q.at);
+        return at && { ...at, name: null };
     }
     if (typeof q.station === 'string') {
         const id = q.station.toUpperCase();
         if (!/^[A-Z]{3,4}$/.test(id)) return null;
         let st = null;
         try { st = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'refs-stations.json'), 'utf8')).stations; } catch { /* list not built yet */ }
-        const hit = st?.[id] || st?.[`K${id}`];
+        const hit = airportOf(st, id);
         return hit ? { lat: hit.lat, lon: hit.lon, name: id } : { ...NYC };
     }
     return { ...NYC };
@@ -1542,4 +1556,4 @@ app.get('/api/og.png', async (req, res) => {
     }
 });
 
-module.exports = { app, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, shapeOddsNotify, chanceOf, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };
+module.exports = { app, airportOf, parseLatLon, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, shapeOddsNotify, chanceOf, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };
