@@ -9,8 +9,9 @@ successor, REFS: see [REFS-MIGRATION.md](REFS-MIGRATION.md).
 
 ## Features
 
-- **Overview** (`/`): observed conditions, the next hours by the minute, 48 hours, 11 days, alerts, and the
-  odds of each rain and snow amount
+- **Overview** (`/`): observed conditions, the next hours by the minute, 48 hours, 11 days with
+  ranges, alerts, the odds of each rain and snow amount, and of a freeze, strong gusts, ice, and rain turning to
+  snow; what changed in the forecast since your last visit
 - **Plumes** (`/plumes`) at any address in the lower 48 and Hawaii: every REFS member, the deterministic
   RRFS, a best estimate, and the range it lands in 8 times in 10; the three previous runs to compare;
   a precipitation-type timeline; share links and PNG export
@@ -26,24 +27,46 @@ the outcome 27-42% of the time in our tests, not 80%. So the extractor scores ev
 has been observed (RTMA for temperature and wind, gauge-corrected radar for rain) and builds the next
 ranges from those errors. The best estimate is the ensemble mean and NBM averaged, less the local error lately.
 
-Tested on forecasts for December 2026 that it had not learned from, at 6 to 60 hours:
+How often the 80% ranges held on forecasts from 2026 they had not learned from, at 6 to 60 hours:
 
-| | 80% range held | Best estimate's average error |
+| | September | December |
 |---|---|---|
-| Temperature | 76-81% | 1.4-2.0 F: 12-16% below NBM up to 36 h, 21-22% below RRFS after |
-| Wind | 77-81% | 2.0-2.5 mph: 9-17% below NBM up to 36 h, 21-22% below RRFS after |
-| Rain so far in a run | 75-82% | |
-| Rain in 3 hours | 71-75%: the misses are mostly heavier rain than the range | |
-| Snow in 24 h | 78% | median miss 0.96" (raw ensemble mean: 1.16") |
-| Daily highs and lows (NBM's own spread) | 72-81% | |
+| Temperature | 81% | 79% |
+| Wind | 80% | 80% |
+| Rain in 3 hours | 88% | 86% |
+| Rain so far in a run | 80% | 87% |
+| Rain so far, forecasts of 1 in or more | 73% | 83% |
+| Snow in 24 h | | 78% |
+
+In December the best estimate missed by 1.4-2.0 F and 2.0-2.5 mph on average: 9-17% less than NBM up to 36 h,
+21-22% less than RRFS after.
+
+Daily rows and the other odds, against airport stations in the lower 48, October to mid-December 2026 unless noted:
+
+| | |
+|---|---|
+| Lows, highs to 60 h | the range held 80-83%, 82-86% |
+| Freeze | what happened was within about 2 points of the odds |
+| Gusts over 40 and 50 mph, two days | from the members' and NBM's strongest gust; the same odds fit both |
+| Rain to snow, next 24 h | the part of the day was right 2 times in 3 |
+| Ice, to 54 h | NOAA's own chance. It came in 18% of windows marked "Slight chance", 37% marked "Possible" |
+| Rain, days 3-7 (May to December) | the range held 89%, but 33% on days with an inch or more |
+| Snow, days 3-7 (four seasons) | none to twice NBM's amount: held 85-91% |
 
 Know the limits:
 
-- One month of one winter. The ranges keep learning, but summer storms are untested.
-- Snow has no live observations to learn from. Its table is trained once (`extractor/train_snow.py`).
-- Hawaii uses the mainland's spreads with no local correction, untested there.
+- REFS members are archived from September 10, 2026 on: spring and summer are untested. The ranges keep learning.
+- High odds of heavy rain ran high: 40% or more for half an inch or an inch came true 5-15 points less often.
+- The range is for the hour as RTMA has it. Single thermometers land in the hourly one about 70% of the time;
+  the daily low and high are fitted to thermometers.
+- Gusts are the wind of the pattern, not of thunderstorms. Western mountains are the weakest spot for gusts and
+  temperature.
+- No ice shown does not mean no ice: 38-64% of the 6-hour windows that had some had no chance shown.
+- Snow has no live observations to learn from. Its table is trained once (`extractor/train_snow.py`), and the
+  odds of rain turning to snow were not tested in midwinter or spring.
+- Hawaii uses the mainland's spreads with no local correction, untested there, and has none of the odds in the
+  second table.
 - Plumes and odds need the REFS grid: not Alaska or Puerto Rico.
-- Rain ranges stop at 60 hours; later days show NBM's chance of rain and its amount.
 
 `curl extractor:3002/track` inside the network shows how often the ranges are holding now.
 
@@ -86,11 +109,14 @@ extractor (debian + ecCodes, internal)
 
 ### Disk and bandwidth
 
-The extractor keeps every REFS member of the last 30 hours in `data/`: about 165 MB a run, 1 GB in all,
-plus up to 6 older runs visitors ask for (another 1 GB) and about 2 GB of map fields. There are four runs a
+The extractor keeps every REFS member of the last 30 hours in `data/`: about 220 MB a run, 1.3 GB in all,
+plus up to 6 older runs visitors ask for (another 1.3 GB) and about 2 GB of map fields and daily forecasts. There are four runs a
 day, each fetched once: 0.9 GB and a minute or two each, so about 3.5 GB a day before the map fields. Leave
 1 GB free for the fetching. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
-`extractor/seed.npz`.
+`extractor/seed.npz`. A `data/cache.json` left from the SREF days can be deleted.
+
+To rebuild the seed: `members.py train` on a cold and on a warm month, `members.py mix` the two, then
+`train_snow.py`. Each file's first lines say how.
 
 ### Alerts
 
