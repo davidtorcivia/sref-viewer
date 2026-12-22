@@ -25,6 +25,7 @@
     <script type="application/ld+json">{"@context": "https://schema.org", "@type": "WebSite", "name": "WX-Plumes", "url": "__ORIGIN__/", "description": "Hyperlocal weather: observed conditions, hourly and 11-day forecasts, radar and ensemble plumes."}</script>
     <link rel="icon" href="/icons/favicon.svg" type="image/svg+xml">
     <link rel="apple-touch-icon" href="/icons/icon-180.png">
+    <link rel="stylesheet" href="/css/shared.css?v=__V__">
     <link rel="stylesheet" href="/css/overview.css?v=__V__">
     <link rel="manifest" href="/manifest.json">
     <meta name="theme-color" content="#f3f0e8">
@@ -58,6 +59,7 @@
     <link rel="modulepreload" href="/js/overview.js?v=__V__">
     <link rel="modulepreload" href="/js/config.js?v=__V__">
     <link rel="modulepreload" href="/js/site.js?v=__V__">
+    <link rel="modulepreload" href="/js/nav.js?v=__V__">
     <link rel="modulepreload" href="/js/forecast.js?v=__V__">
     <link rel="modulepreload" href="/js/signal.js?v=__V__">
     <link rel="modulepreload" href="/js/units.js?v=__V__">
@@ -73,14 +75,16 @@
 
 <body>
     <header class="sg-nav" id="header">
+        <nav class="wx-tabs" aria-label="Pages">
+            <a href="/" data-page="weather" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.4"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.5 1.5M17.1 17.1l1.5 1.5M5.4 18.6l1.5-1.5M17.1 6.9l1.5-1.5"/></svg>Weather</a>
+            <a href="/plumes" data-page="plumes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15c6 0 8-1.5 18-10M3 15c7 0 10-1 18-3.5M3 15c7 0 10 .5 18 3.5"/></svg>Plumes</a>
+            <a href="/radar" data-page="radar"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 12l6.3-6.3M12 7.2a4.8 4.8 0 1 0 4.8 4.8"/></svg>Radar</a>
+        </nav>
         <nav class="sg-chips" id="chips" aria-label="Places"></nav>
         <div class="sg-nav-actions">
             <button class="sg-find" id="searchBtn" aria-label="Find a place">
                 <svg class="ic ic-sm" aria-hidden="true"><use href="#i-search" /></svg><span>Find a place</span>
             </button>
-            <a href="/radar" class="wx-icon-btn" aria-label="Radar map">
-                <svg class="ic" aria-hidden="true"><use href="#i-radar" /></svg>
-            </a>
             <button class="wx-icon-btn" id="themeBtn" aria-label="Switch theme"></button>
             <button class="wx-icon-btn" id="settingsBtn" aria-label="Settings">
                 <svg class="ic" aria-hidden="true"><use href="#i-gear" /></svg>
@@ -162,6 +166,9 @@
         <symbol id="i-storm" viewBox="0 0 24 24">
             <use href="#g-cloud-up" fill="var(--wx-cloud-storm)" />
             <path fill="var(--wx-bolt)" d="M13.4 13.2l-4.3 5.6h3l-1.5 4.6 5-6.4h-3.1l1.9-3.8z" />
+        </symbol>
+        <symbol id="i-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6.5 9.5L12 15l5.5-5.5" />
         </symbol>
         <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <path d="M12 5v14M5 12h14" />
