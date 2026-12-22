@@ -53,6 +53,13 @@ const at = iso => Date.parse(iso);
     assert.match(shapeOddsNotify(wintry(0.09), 'rain', 0.5, 60, 'UTC').text, /0\.5 in of rain by/);
     assert.match(shapeOddsNotify(wintry(0.8), 'snow', 1, 60, 'UTC').text, /1 in of snow by/);
     const sure = { ...odds, rain: { chance: { 0.5: odds.times.map(() => 1) } } };
+    // In the units picked, as the overview words them
+    const text = (kind, amount, units) => shapeOddsNotify(wintry(0.8), kind, amount, 60, 'UTC', units).text;
+    const mm = { precip: 'mm', clock: '24' };
+    assert.match(text('rain', 0.5, mm), /at least 13 mm of rain and melted snow by \w+ \d\d:00$/);
+    assert.match(text('snow', 1, mm), /at least 3 cm of snow by \w+ \d\d:00$/);
+    assert.match(text('rain', 0.5, { precip: 'in', clock: '12' }), /at least 0\.5 in of .* by \w+ \d+ [AP]M$/);
+    assert.strictEqual(text('rain', 0.5), text('rain', 0.5, { precip: 'in', clock: '12' }), 'the defaults');
     assert.strictEqual(shapeOddsNotify(sure, 'rain', 0.5, 60, 'UTC').chance, 99);        // never certain
     assert.strictEqual(shapeOddsNotify(odds, 'rain', 0.5, 75, 'UTC').notify, false);
 }
@@ -105,7 +112,9 @@ for (const ok of ['https://fcm.googleapis.com/fcm/send/a:b', 'https://updates.pu
     assert.strictEqual(pushEndpoint(ok), ok);
 }
 for (const bad of ['http://fcm.googleapis.com/x', 'https://notify.windows.com/x', 'https://fcm.googleapis.com.evil.com/x', 'https://evil.com/fcm.googleapis.com', 'https://evil.com#.notify.windows.com',
-    'https://evil.com\\.push.apple.com/', 'https://localhost/x', 'https://169.254.169.254/', 'https://fcm.googleapis.com:444/', 'https://u:p@fcm.googleapis.com/', ' https://fcm.googleapis.com/x', '', null, {}]) {
+    'https://evil.com\\.push.apple.com/', 'https://localhost/x', 'https://169.254.169.254/', 'https://fcm.googleapis.com:444/', 'https://u:p@fcm.googleapis.com/',
+    'https://fcm.googleapis.com/fcm/send/a#1', 'https://fcm.googleapis.com/fcm/send/a#', 'https://fcm.googleapis.com/fcm/send/a?x=1', 'https://fcm.googleapis.com/fcm/send/a?', 'https://web.push.apple.com/Q?token=x',
+    'https://wns2-par02p.notify.windows.com/w/?token=x#1', 'https://wns2-par02p.notify.windows.com/w/?token=x&y=1', 'https://wns2-par02p.notify.windows.com/w/?y=1&token=x', ' https://fcm.googleapis.com/x', '', null, {}]) {
     assert.strictEqual(pushEndpoint(bad), null, String(bad));
 }
 assert.deepStrictEqual(cleanAlert({ type: 'odds', lat: 21.30694, lon: -157.85834, kind: 'snow', amount: 3, x: 1 }),

@@ -248,13 +248,14 @@ sref-viewer/
 - `/api/push/*` - Push alerts (`frontend/js/push.js` is the client). A device's push endpoint works like a
   password, so it goes in the body of a POST, never in a URL. Errors are `{error}`; 429 when asked too often.
   - `GET key` - `{key}`, the VAPID public key to subscribe with; 503 when alerts are off
-  - `POST save` `{subscription, alerts, quiet: true}` - Replaces the device's alerts and answers
-    `{alerts, quiet}` as stored. `subscription` is the browser's `PushSubscription`; an alert is
+  - `POST save` `{subscription, alerts, quiet: true, precip: "in" | "mm", clock: "12" | "24"}` - Replaces the
+    device's alerts and answers `{alerts, quiet, precip, clock}` as stored; the last two are the units its
+    messages are written in. `subscription` is the browser's `PushSubscription`; an alert is
     `{type: "soon", lat, lon, name, within: 20}` or `{type: "odds", lat, lon, name, kind: "rain" | "snow",
     amount, chance: 60}`, with the limits of the two endpoints above. Up to 20 alerts at 5 places. A new
     device is first sent "Weather alerts are on", and is not stored if that fails (410, 502). An empty list
     deletes the device.
-  - `POST get` `{endpoint}` - `{alerts, quiet}`; empty for a device it does not know
+  - `POST get` `{endpoint}` - `{alerts, quiet, precip, clock}`; no alerts for a device it does not know
   - `POST delete` `{endpoint}`, `POST test` `{endpoint}` - `{ok: true}`
   - `POST move` `{from, subscription}` - The alerts of the old endpoint `from` move to a new one
 

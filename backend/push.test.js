@@ -107,6 +107,7 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     for (const [i, bad] of [null, {}, { ...a.sub, endpoint: 'https://example.com/x' }, { ...a.sub, endpoint: a.endpoint.replace('https', 'http') },
         { ...a.sub, endpoint: 'https://127.0.0.1/' }, { ...a.sub, endpoint: 'https://fcm.googleapis.com.evil.com/' }, { ...a.sub, endpoint: 'https://fcm.googleapis.com@evil.com/' },
         { ...a.sub, endpoint: 'https://x@fcm.googleapis.com/' }, { ...a.sub, endpoint: 'https://fcm.googleapis.com:8443/' }, { ...a.sub, endpoint: 'https://evilpush.apple.com/' },
+        { ...a.sub, endpoint: `${a.endpoint}#1` }, { ...a.sub, endpoint: `${a.endpoint}#` }, { ...a.sub, endpoint: `${a.endpoint}?x=1` }, { ...a.sub, endpoint: `${a.endpoint}?` },
         { ...a.sub, endpoint: `${a.endpoint}${'x'.repeat(2048)}` }, { ...a.sub, endpoint: [a.endpoint] }, { ...a.sub, keys: { ...a.sub.keys, auth: 'short' } },
         { ...a.sub, keys: { ...a.sub.keys, p256dh: Buffer.alloc(65, 4).toString('base64url') } }].entries()) {
         assert.strictEqual((await call('save', { subscription: bad, alerts: [soon] })).status, 400, `subscription ${i}`);
@@ -114,6 +115,9 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     for (const bad of [null, 'x', { ...soon, lat: '40' }, { ...soon, lat: 61, lon: -150 }, { ...soon, lat: 1e999 }, { ...soon, type: 'x' }, { ...soon, within: 90 }, { ...soon, within: '20' },
         { ...half, kind: 'hail' }, { ...half, amount: 9 }, { ...half, amount: '0.5' }, { ...half, chance: 99 }, { ...half, chance: [60] }]) {
         assert.strictEqual((await call('save', { subscription: a.sub, alerts: [bad] })).status, 400, JSON.stringify(bad));
+    }
+    for (const bad of [{ precip: 'cm' }, { precip: ['mm'] }, { precip: null }, { clock: 24 }, { clock: '<b>' }]) {
+        assert.strictEqual((await call('save', { subscription: a.sub, alerts: [soon], ...bad })).status, 400, JSON.stringify(bad));
     }
     assert.strictEqual((await call('save', { subscription: a.sub, alerts: Array(21).fill(soon) })).status, 400);
     assert.strictEqual((await call('save', { subscription: a.sub, alerts: [0, 1, 2, 3, 4, 5].map(i => ({ ...soon, lat: 40 + i })) })).status, 400, 'too many places');
@@ -129,11 +133,11 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     assert.strictEqual((await call('save', { subscription: made.sub, alerts: [soon] })).status, 502, 'a redirect is not followed');
     assert.ok(!world.asked.includes('/stolen'));
     const saved = await call('save', { subscription: a.sub, alerts: [{ ...soon, evil: 1, name: ' Hoboken,\u202e\n New Jersey ' }, soon], extra: 'x' });
-    assert.deepStrictEqual(saved, { status: 200, quiet: true, alerts: [{ type: 'soon', name: 'Hoboken, New Jersey', lat: 40.74, lon: -74.03, within: 20 }] });
+    assert.deepStrictEqual(saved, { status: 200, quiet: true, precip: 'in', clock: '12', alerts: [{ type: 'soon', name: 'Hoboken, New Jersey', lat: 40.74, lon: -74.03, within: 20 }] });
     const [hello] = a.got();
     assert.deepStrictEqual([hello.title, hello.body], ['Weather alerts are on', 'For Hoboken, New Jersey']);
     assert.strictEqual(fs.statSync(path.join(dir, 'push.json')).mode & 0o777, 0o600);
-    assert.deepStrictEqual(Object.keys(stored()[0]).sort(), ['alerts', 'endpoint', 'failing', 'fails', 'keys', 'quiet', 'retryAt', 'site']);
+    assert.deepStrictEqual(Object.keys(stored()[0]).sort(), ['alerts', 'clock', 'endpoint', 'failing', 'fails', 'keys', 'precip', 'quiet', 'retryAt', 'site']);
     assert.deepStrictEqual((await call('get', { endpoint: a.endpoint })).alerts, saved.alerts);
     for (const other of [{}, { endpoint: made.endpoint }, { endpoint: 'a' }]) assert.deepStrictEqual((await call('get', other)).alerts, [], 'only for its holder');
 
@@ -240,6 +244,49 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     await call('save', { subscription: a.sub, alerts: [soon], quiet: false });
     await later(2 * MINUTE);
     assert.deepStrictEqual([a.got().length, (await call('get', { endpoint: a.endpoint })).quiet], [1, false], 'quiet hours off');
+
+    // ---- Each device in its own units ----
+    clock = Date.parse('2026-10-14T18:00:00Z');
+    const metric = browser('metric'), mm = { precip: 'mm', clock: '24' };
+    assert.deepStrictEqual((({ precip, clock }) => ({ precip, clock }))(await call('save', { subscription: metric.sub, alerts: [half, soon], ...mm })), mm);
+    await call('save', { subscription: a.sub, alerts: [half, soon] });
+    inbox.length = 0;
+    world.nowcast = () => ({ ...dry(), rain: { start: clock / 1000 + 720, end: null, peak: 'heavy', kind: 'snow', rate: 5.08 } });
+    world.odds = () => oddsOf(0.8, 0);
+    await start();   // the units are kept in the file
+    await later(2 * MINUTE);
+    const both = [...inbox];
+    const bodies = who => { inbox.push(...both.filter(m => m.url === who.at)); return who.got().map(m => m.body).sort(); };
+    inbox.length = 0;
+    assert.deepStrictEqual(bodies(a), ['80% chance of at least 0.5 in of rain by Friday 2 PM', 'Heavy snow starting in 12 min, up to 2.0 in an hour']);
+    assert.deepStrictEqual(bodies(metric), ['80% chance of at least 13 mm of rain by Friday 14:00', 'Heavy snow starting in 12 min, up to 5.1 cm an hour']);
+
+    // ---- What the app saves after its places or units change (push.js) ----
+    const { fitAlerts } = await import('../frontend/js/push.js');
+    const HOME = { id: '1', lat: 40.74383, lon: -74.03241, name: 'Home' }, NEXT = { ...HOME, id: '2', lat: 40.7441, name: 'Next door' };
+    const FAR = { id: '3', lat: 41.5, lon: -90.25, name: '  Far\u202e  away ' }, BARE = { id: '4', lat: 42, lon: -95, name: ' ' };
+    const at = (p, more) => ({ type: 'soon', lat: p.lat, lon: p.lon, name: p.name, within: 20, ...more });
+    const save = async list => { const { status, ...r } = await call('save', { subscription: metric.sub, ...list }); assert.strictEqual(status, 200); return r; };
+    const has = await save({ alerts: [at(HOME), at(HOME, { type: 'odds', kind: 'rain', amount: 0.5, chance: 60, within: undefined }), at(FAR), at(BARE)], quiet: false, ...mm });
+    const all = [HOME, NEXT, FAR, BARE], names = r => r.alerts.map(x => x.name);
+    assert.strictEqual(fitAlerts(has, all, mm), has, 'nothing to save, whatever the server made of the names');
+    assert.strictEqual(fitAlerts(has, all.toReversed(), { ...mm, temp: 'C' }), has);
+    const without = fitAlerts(has, [HOME, NEXT, BARE], mm);
+    assert.deepStrictEqual([names(without), without.quiet], [['Home', 'Home', '42.00, -95.00'], false]);
+    assert.deepStrictEqual(names(fitAlerts(has, [NEXT, FAR, BARE], mm)), ['Next door', 'Next door', 'Far away', '42.00, -95.00'], 'another place at the same spot keeps them');
+    assert.deepStrictEqual(fitAlerts(has, [], mm).alerts, [], 'the last place');
+    for (const [list, units] of [[[{ ...HOME, name: `Work\n ${'\u{1f3e0}'.repeat(70)}` }, FAR], mm], [all, { precip: 'in', clock: '24' }]]) {
+        const next = fitAlerts(has, list, units), stored = await save(next);
+        assert.notStrictEqual(next, has);
+        assert.deepStrictEqual(stored, next);
+        assert.strictEqual(fitAlerts(stored, list, units), stored, 'one save settles it');
+    }
+    const none = await call('get', { endpoint: made.endpoint });
+    assert.strictEqual(fitAlerts(none, all, mm), none, 'no alerts: units alone are not saved');
+    await call('delete', { endpoint: metric.endpoint });
+    world.odds = () => null;
+    world.nowcast = dry;
+    await call('save', { subscription: a.sub, alerts: [soon], quiet: false });
 
     // ---- The push service's answers: a pause and another try on errors, forgotten on 410 ----
     clock = Date.parse('2026-10-15T18:00:00Z');

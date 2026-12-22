@@ -440,20 +440,25 @@ function chanceOf(odds, kind, amount) {
     return c0.map((c, i) => c + (c1[i] - c) * w);
 }
 
-/** Whether to tell someone who asked about `amount` of `kind` at `chance` percent. */
-function shapeOddsNotify(odds, kind, amount, chance, tz) {
+// Amounts in a message, as the overview words them (amountText()): inches unless `precip` is 'mm'
+const amountIn = (inches, snow, precip) => (precip !== 'mm' ? `${inches} in`
+    : snow ? `${Math.round(inches * 2.54)} cm` : `${+(inches * 25.4).toFixed(inches < 0.3 ? 1 : 0)} mm`);
+
+/** Whether to tell someone who asked about `amount` of `kind` at `chance` percent. `units`: {precip, clock} for the text */
+function shapeOddsNotify(odds, kind, amount, chance, tz, units = {}) {
     const by = chanceOf(odds, kind, amount);
     if (!by) return null;
     const p = by[by.length - 1];
     // The first hour that already has the percent named: an earlier one would overstate it (forecast.js settled())
     const at = odds.times[by.findIndex(c => Math.round(c * 100) === Math.round(p * 100))];
-    const when = new Date(at * 1000).toLocaleString('en-US', { weekday: 'long', hour: 'numeric', timeZone: tz });
+    const when = new Date(at * 1000).toLocaleString('en-US', { weekday: 'long', timeZone: tz,
+        ...(units.clock === '24' ? { hour: '2-digit', hourCycle: 'h23' } : { hour: 'numeric' }) }) + (units.clock === '24' ? ':00' : '');
     const percent = Math.min(99, Math.round(p * 100));     // never certain
     // Rain counts melted snow: say so when there may be some (the overview's rule)
     const what = kind === 'rain' && (odds.snow?.chance?.['1']?.at(-1) ?? 0) >= 0.1 ? 'rain and melted snow' : kind;
     return {
         notify: p * 100 >= chance, chance: percent, kind, amount, by: at,
-        text: `${percent}% chance of at least ${amount} in of ${what} by ${when.replace(/ at |, /, ' ')}`,
+        text: `${percent}% chance of at least ${amountIn(amount, kind === 'snow', units.precip)} of ${what} by ${when.replace(/ at |, /, ' ')}`,
     };
 }
 
@@ -884,13 +889,14 @@ app.get('/api/nowcast', async (req, res) => {
 // whether anything is falling now, so a caller can notify once per wet spell. start/end: epoch s,
 // null = already started / past the lead; peak: light | moderate | heavy (snow on its own scale);
 // kind: rain | snow | wet snow | sleet | freezing rain (the spell's worst); rate: peak liquid mm/h.
-function shapeNotify(nc, now, within, nextHour) {
+function shapeNotify(nc, now, within, nextHour, units = {}) {
+    const depth = units.precip === 'mm' ? inches => `${(inches * 2.54).toFixed(1)} cm` : undefined;
     const r = nc?.rain;
     const soon = !!r && r.start != null && r.start * 1000 > now && r.start * 1000 - now <= within * 60000;
     const at = r ? Math.max(0, Math.round(((r.start ?? nc.time) - nc.time) / 60)) : 0;
     const kind = r ? r.kind ?? (nc.snow?.[at] ? 'snow' : 'rain') : null;
     return {
-        notify: soon, raining: !!r && r.start == null, text: r ? nextHour(nc, now) : '',
+        notify: soon, raining: !!r && r.start == null, text: r ? nextHour(nc, now, depth) : '',
         start: r?.start ?? null, end: r?.end ?? null, peak: r?.peak ?? null, kind, rate: r?.rate ?? null,
         snow: kind === 'snow' || kind === 'wet snow', scan: nc?.time ?? null,
     };
@@ -1417,11 +1423,15 @@ async function loadPush() {
     }
 }
 
-/** An endpoint this server may post to (https, a known push service, nothing odd), or null */
+/**
+ * An endpoint this server may post to (https, a known push service, nothing odd), or null. No fragment, and
+ * no query but Windows' own token: with those added, one subscription could pass for any number of devices.
+ */
 function pushEndpoint(v) {
     if (typeof v !== 'string' || v.length > 2048 || !/^https:\/\/[\x21-\x7e]+$/.test(v) || !URL.canParse(v)) return null;
     const u = new URL(v);
-    return PUSH_HOSTS.test(u.hostname) && !u.port && !u.username && !u.password ? u.href : null;
+    const bare = u.hostname.endsWith('.notify.windows.com') ? v.replace(/\?token=[^?&#]+$/, '') : v;
+    return PUSH_HOSTS.test(u.hostname) && !u.port && !u.username && !u.password && !/[?#]/.test(bare) ? u.href : null;
 }
 
 /** A browser's PushSubscription, checked and cut to what is needed, or null */
@@ -1458,6 +1468,11 @@ function cleanAlert(a) {
     const no = oddsAskError(kind, amount, chance);
     if (no) throw refuse(400, no);
     return { type: 'odds', ...place, kind, amount, chance };
+}
+/** The units a device's messages are written in */
+function cleanUnits({ precip = 'in', clock = '12' }) {
+    if (!['in', 'mm'].includes(precip) || !['12', '24'].includes(clock)) throw refuse(400, 'precip is in or mm, clock is 12 or 24');
+    return { precip, clock };
 }
 const placeKey = a => `${a.lat},${a.lon}`;
 const alertKey = a => [a.type, placeKey(a), a.kind, a.amount, a.chance].join('|');   // the same alert keeps what it was told
@@ -1583,7 +1598,7 @@ async function checkPushPlace(key, { lat, lon }, pass) {
         return send && (() => { a.st = was; });
     };
     if (nc && nc.rate?.[0] != null) for (const { d, a } of awake('soon')) {
-        const n = shapeNotify(nc, now, a.within, forecast.nextHour);
+        const n = shapeNotify(nc, now, a.within, forecast.nextHour, d);
         const undo = step(a, soonStep(a.st, n, now));
         // TTL: a phone that was off must not hear of rain that has already come
         if (undo) sends.push({ d, type: 'soon', undo: [undo], msg: pushMessage(a, n.text, `soon|${key}`),
@@ -1593,7 +1608,7 @@ async function checkPushPlace(key, { lat, lon }, pass) {
     if (odds && odds.times.at(-1) * 1000 - now > 30 * HOUR) {
         const told = new Map();   // device and kind -> its message: several amounts at once are one storm, the largest names it
         for (const { d, a } of awake('odds').sort((x, y) => y.a.amount - x.a.amount)) {
-            const o = shapeOddsNotify(odds, a.kind, a.amount, a.chance, seen.tz);
+            const o = shapeOddsNotify(odds, a.kind, a.amount, a.chance, seen.tz, d);
             const undo = o && step(a, oddsStep(a.st, o, a.chance, now));
             if (!undo) continue;
             const id = `${pushId(d.endpoint)}|${a.kind}`, one = told.get(id);
@@ -1637,7 +1652,8 @@ function pushRoute(name, handler) {
             }
         });
 }
-const shapeDevice = d => ({ alerts: (d?.alerts || []).map(({ st, ...a }) => a), quiet: d?.quiet ?? true });
+const shapeDevice = d => ({ alerts: (d?.alerts || []).map(({ st, ...a }) => a), quiet: d?.quiet ?? true,
+    precip: d?.precip ?? 'in', clock: d?.clock ?? '12' });
 const pushSite = req => { const h = String(req.headers.host || '').replace(/:\d+$/, ''); return `https://${/^[a-z0-9.-]{1,253}$/i.test(h) ? h : 'localhost'}`; };
 const newDevice = req => {
     if (pushStore.devices.size >= PUSH_DEVICES_MAX) throw refuse(503, 'This server has all the devices it can take');
@@ -1651,7 +1667,7 @@ pushRoute('save', async (body, req) => {
     const sub = pushSubscription(body.subscription);
     if (!sub) throw refuse(400, 'Not a push subscription this server can use');
     if (!Array.isArray(body.alerts) || body.alerts.length > DEVICE_ALERTS_MAX) throw refuse(400, `Give up to ${DEVICE_ALERTS_MAX} alerts`);
-    const id = pushId(sub.endpoint), { devices } = pushStore;
+    const id = pushId(sub.endpoint), { devices } = pushStore, units = cleanUnits(body);
     const alerts = [...new Map(body.alerts.map(cleanAlert).map(a => [alertKey(a), a])).values()];
     if (!alerts.length) {   // nothing to tell this device: nothing to keep
         if (devices.delete(id)) savePush();
@@ -1670,7 +1686,7 @@ pushRoute('save', async (body, req) => {
         if (!devices.has(id)) devices.set(id, dev);
     }
     const dev = devices.get(id), told = new Map(dev.alerts.map(a => [alertKey(a), a.st]));
-    Object.assign(dev, sub, { quiet: body.quiet !== false, alerts: alerts.map(a => ({ ...a, st: told.get(alertKey(a)) || {} })) });
+    Object.assign(dev, sub, units, { quiet: body.quiet !== false, alerts: alerts.map(a => ({ ...a, st: told.get(alertKey(a)) || {} })) });
     savePush();
     for (const key of mine) Object.assign(pushPlaces.get(key) || {}, { soon: 0, odds: 0 });   // looked at in the next pass
     return shapeDevice(dev);
