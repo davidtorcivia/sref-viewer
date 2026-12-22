@@ -2268,7 +2268,7 @@ function renderAlerts(note = !alertsBusy ? '' : mine ? 'Saving\u2026' : 'Loading
     const say = text => { const p = el('p', 'setting-note', text); p.setAttribute('role', 'status'); return p; };
     const support = pushSupport();
     if (!support.ok) return alertsBox.replaceChildren(say(support.message));
-    if (!mine || !places.length) return alertsBox.replaceChildren(say(note || 'Save a place to get alerts for it.'));
+    if (!mine || !places.length) return alertsBox.replaceChildren(say(note || 'No saved places'));
     const choice = (label, options, picked, pick) => {
         const row = el('div', 'setting'), seg = el('div', 'seg');
         seg.setAttribute('role', 'group');
@@ -2301,7 +2301,7 @@ function renderAlerts(note = !alertsBusy ? '' : mine ? 'Saving\u2026' : 'Loading
         parts.push(box);
     }
     if (mine.alerts.length) {
-        parts.push(choice('Quiet from 10 PM to 7 AM', [[false, 'Off'], [true, 'On']], mine.quiet, quiet => keepAlerts(now => ({ ...now, quiet }))));
+        parts.push(choice(units.clock === '24' ? 'Quiet from 22:00 to 07:00' : 'Quiet from 10 PM to 7 AM', [[false, 'Off'], [true, 'On']], mine.quiet, quiet => keepAlerts(now => ({ ...now, quiet }))));
         const test = el('button', 'seg-btn sg-test', 'Send a test');
         test.type = 'button';
         test.disabled = alertsBusy;

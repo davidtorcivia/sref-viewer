@@ -138,7 +138,7 @@ const soon = { type: 'soon', ...HOBOKEN }, half = { type: 'odds', ...HOBOKEN, ki
     assert.deepStrictEqual([hello.title, hello.body], ['Weather alerts are on', 'For Hoboken, New Jersey']);
     assert.strictEqual(fs.statSync(path.join(dir, 'push.json')).mode & 0o777, 0o600);
     assert.deepStrictEqual(Object.keys(stored()[0]).sort(), ['alerts', 'clock', 'endpoint', 'failing', 'fails', 'keys', 'precip', 'quiet', 'retryAt', 'site']);
-    assert.deepStrictEqual((await call('get', { endpoint: a.endpoint })).alerts, saved.alerts);
+    for (const same of [a.endpoint, a.endpoint.replace('S', '%53'), a.endpoint.replace(/-/, '%2d')]) assert.deepStrictEqual((await call('get', { endpoint: same })).alerts, saved.alerts, 'one device, however it is written');
     for (const other of [{}, { endpoint: made.endpoint }, { endpoint: 'a' }]) assert.deepStrictEqual((await call('get', other)).alerts, [], 'only for its holder');
 
     // Signed for the push service with the server's keys (RFC 8292)

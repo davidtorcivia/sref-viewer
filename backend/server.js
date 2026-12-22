@@ -1408,7 +1408,9 @@ function writePrivate(file, data) {
 }
 const savePush = () => writePrivate(PUSH_FILE, { devices: [...pushStore.devices.values()] });
 const readPrivate = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { if (err.code === 'ENOENT') return null; throw err; } };
-const pushId = endpoint => crypto.createHash('sha256').update(endpoint).digest('base64url');
+// Percent-decoded: %61 and a are one endpoint, so they are one device
+const pushId = endpoint => crypto.createHash('sha256')
+    .update(endpoint.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))).digest('base64url');
 
 async function loadPush() {
     try {
@@ -1640,7 +1642,7 @@ app.get('/api/push/key', (req, res) => {
 });
 
 function pushRoute(name, handler) {
-    app.post(`/api/push/${name}`, (req, res, next) => { if (!rateLimited(req, res, pushBuckets, 30, 0.2)) next(); },
+    app.post(`/api/push/${name}`, (req, res, next) => { if (!rateLimited(req, res, pushBuckets, 60, 0.4)) next(); },
         express.json({ limit: '16kb', inflate: false }), async (req, res) => {
             res.set('Cache-Control', 'no-store');
             try {
