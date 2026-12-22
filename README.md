@@ -10,13 +10,13 @@ successor, REFS: see [REFS-MIGRATION.md](REFS-MIGRATION.md).
 ## Features
 
 - **Overview** (`/`): observed conditions, the next hours by the minute, 48 hours, 11 days with
-  ranges, alerts, the odds of each rain and snow amount, and of a freeze, strong gusts, ice, and rain turning to
-  snow; what changed in the forecast since your last visit
+  ranges, alerts, the odds of each rain and snow amount, and of thunderstorms, hail, damaging wind, a freeze,
+  strong gusts, ice, and rain turning to snow; lightning nearby as it strikes; what changed in the forecast since your last visit
 - **Plumes** (`/plumes`) at any address in the lower 48 and Hawaii: every REFS member, the deterministic
   RRFS, a best estimate, and the range it lands in 8 times in 10; the three previous runs to compare;
   a precipitation-type timeline; share links and PNG export
 - **Radar** (`/radar`): MRMS and NEXRAD, model fields, a 2-hour nowcast; MapLibre GL + OpenFreeMap, no API keys
-- **Push alerts** on your phone or computer: rain or snow about to start, or the odds of an amount you choose
+- **Push alerts** on your phone or computer: rain or snow about to start, lightning nearby, or the odds of an amount you choose
 - **Alerts for your own app** to poll: rain about to start, or the odds of an amount passing a threshold
 - PWA with offline support, light and dark, self-hosted libraries and no CDNs
 
@@ -53,13 +53,26 @@ Daily rows and the other odds, against airport stations in the lower 48, October
 | Rain, days 3-7 (May to December) | the range held 89%, but 33% on days with an inch or more |
 | Snow, days 3-7 (four seasons) | none to twice NBM's amount: held 85-91% |
 
-Know the limits:
+Thunderstorms, in the lower 48, against flashes seen from space (GOES GLM) and reports of hail and wind (NCEI
+Storm Events), on days not used to set them:
+
+| | |
+|---|---|
+| Thunderstorm, 6 h and day | NOAA's own probability, brought from "within about 19 miles" to lightning within 10. To 48 h, 20-30% came true 24-25% of the time and 50-60% 55-56% |
+| "Thunderstorms" on an hour | 30% or more and rain in that hour: right 34% of the time and catches 18% of the hours, against 45% and 1% for the simulated echo it replaces |
+| Hail 1 in or more, within 25 miles | the Storm Prediction Center's day 1 and 2 outlooks. Their 5, 15, 30 and 45% came true 5, 16, 35 and 57% of the time, 2021 to May 2025 |
+| Damaging wind, within 25 miles | the same: 9, 25, 47 and 70%, and 2.5 times as often in the Northeast as in the West, so a place gets its own |
+| Lightning in the next 30 min, within 10 miles | the chance held within 5 points at every level |
 
 - REFS members are archived from September 10, 2026 on: spring and summer are untested. The ranges keep learning.
 - High odds of heavy rain ran high: 40% or more for half an inch or an inch came true 5-15 points less often.
 - The range is for the hour as RTMA has it. Single thermometers land in the hourly one about 70% of the time;
   the daily low and high are fitted to thermometers.
-- Gusts are the wind of the pattern, not of thunderstorms. Western mountains are the weakest spot for gusts and
+- Hail and wind odds count reports, which are fewer at night and where few people live. The wind ones are
+  mostly of damage. "Within 25 miles" is 7 to 15 times likelier than within 5.
+- Past day 5 the odds of a thunderstorm are barely better than the season's average. The West Coast's run low.
+- Live lightning is strikes that reach the ground. In 38% of storms none did within 10 miles in the first half hour.
+- Gusts over 40 and 50 mph are the wind of the pattern, not of thunderstorms. Western mountains are the weakest spot for gusts and
   temperature.
 - No ice shown does not mean no ice: 38-64% of the 6-hour windows that had some had no chance shown.
 - Snow has no live observations to learn from. Its table is trained once (`extractor/train_snow.py`), and the
@@ -111,7 +124,8 @@ extractor (debian + ecCodes, internal)
 
 The extractor keeps every REFS member of the last 30 hours in `data/`: about 220 MB a run, 1.3 GB in all,
 plus up to 6 older runs visitors ask for (another 1.3 GB) and about 2 GB of map fields and daily forecasts. There are four runs a
-day, each fetched once: 0.9 GB and a minute or two each, so about 3.5 GB a day before the map fields. Leave
+day, each fetched once: 0.9 GB and a minute or two each, so about 3.5 GB a day before the map fields. The odds of
+thunderstorms add about 50 MB a day, lightning and the Storm Prediction Center's outlooks under 10. Leave
 1 GB free for the fetching. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
 `extractor/seed.npz`. A `data/cache.json` left from the SREF days can be deleted.
 
@@ -121,12 +135,15 @@ To rebuild the seed: `members.py train` on a cold and on a warm month, `members.
 ### Alerts
 
 A device can ask to be told, per place, when rain or snow is about to start (5 to 60 minutes ahead), and
-when the chance of at least some amount reaches a percent. The backend checks each place every 2 to 4
-minutes for rain, every 30 for odds, and sends one alert per wet spell or storm. From 10 PM to 7 AM at the
+when the chance of at least some amount reaches a percent, or when lightning has struck within 15 miles
+(lower 48). The backend checks each place every 2 to 4 minutes for rain, 2 for lightning, 30 for odds, and
+sends one alert per wet spell or storm; one of lightning is over after half an hour without a strike that near. From 10 PM to 7 AM at the
 place it sends nothing: odds that still hold at 7 are told then. Quiet hours can be turned off.
 
 - **It needs HTTPS** (a tunnel or a reverse proxy; `localhost` works for trying it out).
 - **On iPhone and iPad** the app must be added to the Home Screen and opened from there (iOS 16.4 or later).
+- **Lightning alerts are not a safety system.** In ten summer days they came before the first flash within
+  10 miles 35% of the time and by ten minutes after it 70%; with 27% of them, none came within 10 miles.
 - **What is stored**: `data/push.json` has each device's push address and keys, the site address it signed up
   at, its alerts (the place's name and its position to 2 decimals, about a kilometer) and what it was last
   told. No accounts, no IP addresses. `data/vapid.json` has the server's keys: keep it, since without it every
@@ -196,6 +213,8 @@ sref-viewer/
     extractor.py       # HTTP service: forecasts, fields, radar, nowcast
     members.py         # The REFS members: fetch, store, read at a point, odds
     calibrate.py       # Learned ranges (pure numpy)
+    storms.py          # Thunderstorm odds, hail and wind outlooks, lightning
+    storm_wind.json    # How much likelier a report of damaging wind is, by place
     grib.py            # Fetching and grid math
     seed.npz           # The calibration it ships with
     train_snow.py      # Rebuilds the snow part of it
@@ -263,7 +282,10 @@ sref-viewer/
   `rain: {start, end, kind, rate, peak} | null` (epoch s; start null = falling now, end null = past
   2 hours; kind the spell's worst; rate its peak mm/h; peak light | moderate | heavy, snow on its own
   scale). `hrrr: {run, step: 900, times, rate, dbz, p, kind?, snow?} | null` is HRRR alone every 15
-  minutes to 6 hours ahead. Cached 60 s; `{stale: true}` when the radar feed is behind.
+  minutes to 6 hours ahead. `lightning: {time, km, bearing, recent, coming, p30, p60} | null` (lower 48): the
+  nearest strike of the last 5 minutes (`recent`), else of the last 30, whether the storm is on its way, and the
+  chance (%) of one within 10 miles in the next 30 and 60 minutes; `km` null with none anywhere, null as a whole
+  when there is no fresh news of any. Cached 60 s; `{stale: true}` when the radar feed is behind.
 - `GET /api/nowcast/notify?lat=&lon=&within=20` - For app notifications: `{notify, raining, text,
   start, end, peak, kind, rate, snow, scan}`. `notify` is true when rain, snow or ice starts within
   `within` minutes (5-60) and it is dry now; `text` is the page's sentence ("Heavy snow starting in
@@ -277,7 +299,7 @@ sref-viewer/
   - `POST save` `{subscription, alerts, quiet: true, precip: "in" | "mm", clock: "12" | "24"}` - Replaces the
     device's alerts and answers `{alerts, quiet, precip, clock}` as stored; the last two are the units its
     messages are written in. `subscription` is the browser's `PushSubscription`; an alert is
-    `{type: "soon", lat, lon, name, within: 20}` or `{type: "odds", lat, lon, name, kind: "rain" | "snow",
+    `{type: "soon", lat, lon, name, within: 20}`, `{type: "lightning", lat, lon, name}` or `{type: "odds", lat, lon, name, kind: "rain" | "snow",
     amount, chance: 60}`, with the limits of the two endpoints above. Up to 20 alerts at 5 places. A new
     device is first sent "Weather alerts are on", and is not stored if that fails (410, 502). An empty list
     deletes the device.
@@ -312,6 +334,7 @@ sref-viewer/
 
 - REFS members, RRFS: [NOAA RRFS on AWS Open Data](https://registry.opendata.aws/noaa-rrfs/)
 - NBM, RTMA, HRRR, MRMS: NOAA on AWS Open Data; NEXRAD Level 3: Unidata on AWS
+- Hail and wind outlooks: [Storm Prediction Center](https://www.spc.noaa.gov/); lightning strikes: MRMS (NLDN)
 - Snow measurements for training: [GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily)
 - Radar tiles: [LibreWXR](https://librewxr.net/) (CC-BY-4.0, self-hostable)
 - Basemap: [OpenFreeMap](https://openfreemap.org/) (OpenMapTiles / OpenStreetMap)
