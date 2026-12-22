@@ -123,7 +123,7 @@ cd frontend
 npx serve .
 ```
 
-Tests (also run by GitHub Actions on every pull request):
+Tests (GitHub Actions runs them on every push):
 ```bash
 (cd backend && npm test)
 for t in forecast charts radar-gl; do node frontend/$t.test.cjs; done
@@ -190,7 +190,7 @@ sref-viewer/
   `rain` includes melted snow.
 - `GET /api/odds/notify?lat=&lon=&rain=0.5&chance=60` - For app notifications: `{notify, chance, kind,
   amount, by, text}`. `rain` 0.1-3 or `snow` 1-12 (inches); `notify` is true when the chance is at least
-  `chance` percent (5-95, 60 by default); `text` reads "70% chance of 0.5 in or more of rain by Thursday
+  `chance` percent (5-95, 60 by default); `text` reads "70% chance of at least 0.5 in of rain by Thursday
   9 AM". Odds change with each run, every 6 hours: poll every 30 minutes or so, and after notifying wait
   for `notify` to go false before notifying again. 503 when there are no odds.
 - `GET /api/place/:place` - `{lat, lon, tz}` of an airport code or `lat,lon`

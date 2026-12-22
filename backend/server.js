@@ -430,9 +430,10 @@ function shapeOddsNotify(odds, kind, amount, chance, forecast, tz) {
     const p = by[by.length - 1];
     const at = odds.times[forecast.settled(by)];
     const when = new Date(at * 1000).toLocaleString('en-US', { weekday: 'long', hour: 'numeric', timeZone: tz });
+    const percent = Math.min(99, Math.round(p * 100));     // never certain
     return {
-        notify: p * 100 >= chance, chance: Math.round(p * 100), kind, amount, by: at,
-        text: `${Math.round(p * 100)}% chance of ${amount} in or more of ${kind} by ${when.replace(/ at |, /, ' ')}`,
+        notify: p * 100 >= chance, chance: percent, kind, amount, by: at,
+        text: `${percent}% chance of at least ${amount} in of ${kind} by ${when.replace(/ at |, /, ' ')}`,
     };
 }
 

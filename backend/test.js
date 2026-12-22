@@ -46,7 +46,9 @@ const at = iso => Date.parse(iso);
     const forecast = { settled: by => by.findIndex(c => c >= 0.9 * by[by.length - 1]) };
     const n = shapeOddsNotify(odds, 'rain', 0.5, 60, forecast, 'UTC');
     assert.deepStrictEqual([n.notify, n.chance, n.by], [true, 70, 9 * 3600]);
-    assert.strictEqual(n.text, '70% chance of 0.5 in or more of rain by Thursday 9 AM');
+    assert.strictEqual(n.text, '70% chance of at least 0.5 in of rain by Thursday 9 AM');
+    const sure = { ...odds, rain: { chance: { 0.5: odds.times.map(() => 1) } } };
+    assert.strictEqual(shapeOddsNotify(sure, 'rain', 0.5, 60, forecast, 'UTC').chance, 99);        // never certain
     assert.strictEqual(shapeOddsNotify(odds, 'rain', 0.5, 75, forecast, 'UTC').notify, false);
 }
 
