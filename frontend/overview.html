@@ -52,6 +52,7 @@
             if (p) {
                 const url = `/api/forecast?lat=${p.lat.toFixed(4)}&lon=${p.lon.toFixed(4)}`;
                 window.earlyForecast = { url, res: fetch(url) };
+                window.earlyForecast.res.catch(() => { });   // overview.js reports a failure when it takes it
             }
         } catch { /* overview.js asks itself */ }
     </script>
