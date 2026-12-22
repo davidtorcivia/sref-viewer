@@ -22,7 +22,7 @@ import { store, getLatestRunWithDate, previousCycle } from './config.js?v=__V__'
 import { applySiteSettings } from './site.js?v=__V__';
 import {
     hourlyRows, condition, nowcast, sunAltitude, sunPosition, sunTimes, moonPhase, moonPath, humidity, feelsLike,
-    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, likely, settled, interp, rebase, rememberDays, whatChanged, near5,
+    compass, monotonePath, nbmDays, sunCross, solarNoon, moonTimes, nextPhases, uvIndex, uvCategory, sky, outlook, nextHour, rateClass, WET_MMH, oddsPick, dayPart, likely, stormCells, percent, settled, interp, rebase, rememberDays, whatChanged, near5,
 } from './forecast.js?v=__V__';
 import { rampColor, lineColor, windArrow, spiral, spiralTimeAt, SPIRAL, fieldColor } from './signal.js?v=__V__';
 import * as U from './units.js?v=__V__';
@@ -526,10 +526,18 @@ async function renderPlace(place, quiet = false) {
         sentence.textContent = s.rest;
     };
     tell(null);
+    const storm = el('dl', 'sg-storm');
+    storm.append(...stormCells(f.raw.storm, Date.now(), stormUnits).filter(([k]) => k !== 'Starts').map(([k, v, small]) => {
+        const c = el('div'), dd = el('dd', null, v);
+        if (small) dd.append(el('small', null, small));
+        c.append(el('dt', null, k), dd);
+        return c;
+    }));
     const minutes = el('div', 'sg-minutes');   // empty (hidden) unless rain is due within the nowcast's two hours
     const bolt = el('p', 'sg-bolt');           // empty (hidden) unless lightning struck within 30 miles
     bolt.setAttribute('role', 'status');
     storyBox.append(bolt);
+    storyBox.append(...(storm.firstChild ? [storm] : []));
     heroText.append(storyBox, minutes);
     const showMinutes = nc => {
         if (seq !== renderSeq) return;
@@ -786,6 +794,16 @@ function strikeParts(l, now = Date.now()) {
     return out;
 }
 
+// How stormCells() words amounts and times
+const stormUnits = {
+    rain: (v, low) => U.stormRain(v, units, low), snow: v => U.stormSnow(v, units), span: U.span,
+    hour: t => hourText(t), day: t => zDate(t, { weekday: 'short' }),
+    part: t => {
+        const p = dayPart(t, x => zDate(x, { weekday: 'short' }), zHour), today = zDate(Date.now(), { weekday: 'short' });
+        return !p.startsWith(`${today} `) ? p : p.endsWith('night') ? 'Tonight' : `This ${p.split(' ')[1]}`;
+    },
+};
+
 // The next hours (the radar, then HRRR) as a bar a minute, from now: height the rain rate;
 // nothing when they stay dry
 function minuteBars(box, nc, now = Date.now()) {
@@ -822,13 +840,16 @@ function story(f, nc = null) {
     const now = Date.now();
     // dry on the radar: the model counts from the first hour the radar does not mostly cover
     const radarEnd = nc && !nc.rain ? (nc.time + (nc.dbz.length - 1) * 60) * 1000 : 0;
-    const soon = nextHour(nc, now, v => rain(v, true)) || nowcast(f.rows.map(r => (r.t + HOUR / 2 < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText);
-    const wetSoon = !!soon && !soon.startsWith('Dry');
+    const [first] = stormCells(f.raw.storm, now, stormUnits), live = !!first && f.raw.storm.state !== 'over';
+    const starts = first?.[0] === 'Starts' && `${f.raw.storm.snow?.mostly ? 'Snow' : 'Rain'} starting ${first[1].replace(/^(By|After|Tonight|This)/, w => w.toLowerCase())}`;
+    // a storm's hours are a window: the one line's would say otherwise
+    const soon = nextHour(nc, now, v => rain(v, true)) || (live ? starts || '' : nowcast(f.rows.map(r => (r.t + HOUR / 2 < radarEnd ? { ...r, qpf: 0, dbz: -30 } : r)), now, hourText));
+    const wetSoon = live || !!soon && !soon.startsWith('Dry');
     // the weekday within six days, else the date
     const name = d => (Math.round((d.t - zNoon(now)) / 86400000) <= 6 ? zDate(d.t, { weekday: 'long' }) : zDate(d.t, { month: 'short', day: 'numeric' }));
     const days = outlook(f.days, zDay(now), name, wetSoon);
-    // the radar knows better than the model's hour whether it is raining now
-    const radarSays = nc && ['rain', 'snow', 'storm'].includes(f.cond.key);
+    // the radar knows better than the model's hour whether it is raining now, but sees little of the snow in the mountains
+    const radarSays = nc && !(live && f.raw.storm.snow?.mostly) && ['rain', 'snow', 'storm'].includes(f.cond.key);
     const cond = nc?.lightning?.recent && nc.lightning.km <= 16 ? 'Thunderstorms' : radarSays ? (nc.rain ? '' : sky(f.nowRow?.cloud ?? 0, f.night)) : f.cond.label;
     const pick = oddsPick(f.raw.odds);
     const odds = pick && pick.by > now ? oddsText(pick) : '';
@@ -863,15 +884,14 @@ function changeText(place, f) {
     return `${name}\u2019s ${what} is ${c.to > c.from ? 'up' : 'down'} to ${say(c.to)} from ${say(c.from)} when you looked at ${when}.`;
 }
 
-// "70% chance of at least 1" by Thursday night"
-const percent = (p, short) => (p > 0.99 ? (short ? '>99%' : 'Over 99%') : p < 0.01 ? (short ? '<1%' : 'Under 1%') : `${Math.round(p * 100)}%`);
 // A whole-percent chance from the days: certainty is never claimed at either end
 const popText = (p, short) => (p >= 100 ? (short ? '>99%' : 'Over 99%') : p <= 0 ? (short ? '<1%' : 'Under 1%') : `${p}%`);
 const zPart = ms => dayPart(ms, t => zDate(t, { weekday: 'long' }), zHour);
+// "70% chance of at least 1" by Thursday night"
 const oddsText = o => `${percent(o.chance)} chance of at least ${amountText(o.amount, o.kind === 'snow')}${o.kind === 'snow' ? ' of snow' : ''} by ${zPart(o.by)}`;
 // A round threshold in the reader's units: 1" / 25 mm, 6" / 15 cm
 function amountText(inches, snow) {
-    if (units.precip === 'mm') return snow ? `${Math.round(inches * 2.54)} cm` : `${+(inches * 25.4).toFixed(inches < 0.3 ? 1 : 0)} mm`;
+    if (units.precip === 'mm') return snow ? `${Math.round(inches * 2.54)} cm` : `${+(inches * 25.4).toFixed(inches < 0.2 ? 1 : 0)} mm`;
     return `${inches}"`;
 }
 

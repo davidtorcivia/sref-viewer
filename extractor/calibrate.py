@@ -39,6 +39,7 @@ def new_state(ny, nx):
     nl = len(LEADS)
     return {
         't': np.array(0.0),                                                   # newest outcome learned (epoch s)
+        'land': np.array(1),                                                  # spreads and tables from US land alone
         'err': np.zeros((len(VARS), 8, ny, nx), np.float32),                  # by hour of day (UTC / 3)
         'cnt': np.zeros((len(VARS), 8, ny, nx), np.float32),
         'reg': np.zeros((len(VARS), nl, 5)),                                  # sums of 1, s2, s2^2, r2, s2*r2
@@ -55,15 +56,23 @@ def save(path, state):
     os.replace(tmp, path)
 
 
-def load(path):
+def load(path, seed=None):
     """The saved state, or None when there is none, it is damaged, or it was made for another layout."""
     try:
         with np.load(path) as z:
             s = {k: z[k] for k in z.files}
+        if seed is not None and 'land' not in s:
+            s = renew(s, seed)
         want = new_state(*s['err'].shape[2:])
     except Exception:  # noqa: BLE001 - a truncated zip raises its own kinds
         return None
     return s if s.keys() == want.keys() and all(s[k].shape == want[k].shape for k in want) else None
+
+
+def renew(old, seed):
+    """What a server learned before 'land' was kept: its spreads and tables were part sea, Canada and Mexico, which
+    made the odds of rain too low and the temperature ranges too narrow in the US. Its local errors stay."""
+    return {**seed, **{k: old[k] for k in ('err', 'cnt', 't')}}
 
 
 def lead_index(h):
@@ -125,13 +134,14 @@ def z_quantiles(state, var, lead, pcts=PCTS):
     return np.interp(pcts, np.concatenate([[0], np.cumsum(h) / n]) + np.arange(len(ZBINS)) * 1e-12, ZBINS)
 
 
-def learn_smooth(state, var, valid, lead, mean, s2, truth, weight=1.0, known=None):
+def learn_smooth(state, var, valid, lead, mean, s2, truth, weight=1.0, known=None, where=True):
     """Score, then learn from, one forecast field against its analysis (same shape; NaN is skipped).
     weight: what it adds to the local error, as runs verifying at the same hour share one outcome.
     known: bias() from before that hour's first run was learned, or the later runs would be scored
-    with their own answer in hand."""
+    with their own answer in hand. where: the cells the spread is learned from; the local error is learned in all."""
     v, L, vh = VARS.index(var), lead_index(lead), int(valid // 3600 % 24)
-    ok = np.isfinite(mean) & np.isfinite(truth) & np.isfinite(s2)
+    seen = np.isfinite(mean) & np.isfinite(truth) & np.isfinite(s2)
+    ok = seen & where
     if not ok.any():
         return
     c = mean - (bias(state, var, vh) if known is None else known)
@@ -143,8 +153,8 @@ def learn_smooth(state, var, valid, lead, mean, s2, truth, weight=1.0, known=Non
     r2, x = ((truth - c)[ok].astype(float)) ** 2, s2[ok].astype(float)
     state['reg'][v, L] += [x.size, x.sum(), (x * x).sum(), r2.sum(), (x * r2).sum()]
     k = vh // 3
-    state['err'][v, k][ok] += weight * (mean - truth)[ok]
-    state['cnt'][v, k][ok] += weight
+    state['err'][v, k][seen] += weight * (mean - truth)[seen]
+    state['cnt'][v, k][seen] += weight
 
 
 def smooth_quantiles(state, var, valid, lead, mean, s2, at=None, center=None, pcts=PCTS):
@@ -157,6 +167,17 @@ def smooth_quantiles(state, var, valid, lead, mean, s2, at=None, center=None, pc
     return c, q
 
 
+NUDGE_H = 10                                # hours ahead at which the current error has nothing left to say
+
+
+def nudge(t, line, q, at, err):
+    """The temperature line and its ranges (last axis: epochs t) less the error `err` they have at the hour `at`,
+    fading over NUDGE_H either side. At 801 airports: 2.24 F off without, 1.65 F with it 1-3 h ahead, 2.35 and 2.11
+    at 4-6 h. Nothing like it helped wind."""
+    c = 0.9 * np.clip(1 - np.abs(np.asarray(t) - at) / 3600 / NUDGE_H, 0, 1)
+    return line - c * err, line - c * err + np.sqrt(1 - c * c) * (q - line)
+
+
 def west(lon):
     """0 east of 102 W to 1 west of 106 W, where cold nights and gusts go further past the forecast."""
     return float(np.clip((-102 - lon) / 4, 0, 1))
@@ -167,8 +188,8 @@ def windows(day, lon):
     `day`. A thermometer's extremes go past the line, which is learned from analyses on the hour: by 2 F, and
     further on western nights (METAR and GHCN, 800 airports, Oct-Dec 2026)."""
     w = west(lon)
-    return ((-1, day, day + 15 * 3600, 3 * 3600 if lon > -104 else 0, 2 + w, 1.45 + 0.4 * w),
-            (1, day + 12 * 3600, day + 86400, 0, 2, 1.15))
+    return ((-1, day, day + 15 * 3600, 3 * 3600 if lon > -104 else 0, 2 + w, 1.2 + 0.35 * w),
+            (1, day + 12 * 3600, day + 86400, 0, 2, 1))
 
 
 def bend(t, line, q, knots, lon):
@@ -195,10 +216,14 @@ def bend(t, line, q, knots, lon):
 
 # ============ Precipitation and snow ============
 
-def looks(members):
-    """(mean, sd) across members (first axis) of the square root of inches."""
+def looks(members, weights=None):
+    """(mean, sd) across members (first axis) of the square root of inches. weights: like members, 0 for one to leave out."""
     g = np.sqrt(np.maximum(members, 0))
-    return g.mean(0), g.std(0)
+    if weights is None:
+        return g.mean(0), g.std(0)
+    g = np.where(weights > 0, g, 0)
+    m = (weights * g).sum(0)
+    return m, np.sqrt((weights * (g - m) ** 2).sum(0))
 
 
 def cell(m, s):

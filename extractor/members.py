@@ -50,6 +50,7 @@ QPE_URL = os.environ.get('QPE_URL', 'https://noaa-mrms-pds.s3.amazonaws.com/CONU
 DIR = os.environ.get('MEMBERS_DIR', os.path.join(os.environ.get('CACHE_DIR', '/data/refs-cache'), 'members'))
 STATE_FILE = os.environ.get('CALIBRATION_FILE', '/data/refs-calibration.npz')
 SEED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'seed.npz')
+LAND_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'us_mask.npz')     # train_snow.py makes it
 
 CYCLES = ('00', '06', '12', '18')
 LEADS = [int(h) for h in C.LEADS]
@@ -172,6 +173,8 @@ def fetch_hour(date, cycle, dom, run, fh):
         want = {'TMP': ('2 m above ground', inst), 'WIND': ('10 m above ground', inst)}
         if dom == 'conus':
             want['GUST'] = ('10 m above ground', inst)
+            if fh % 6 == 0:                         # by 6 hours: add_up() makes run totals of them
+                want.update(dict.fromkeys(('APCP', 'ASNOW'), ('surface', f'{fh - 6}-{fh} hour acc fcst')))
     else:
         url = (DET_URL if run == RRFS else MEMBER_URL).format(date=date, cycle=cycle, m=run + 1, fh=fh, res=d['res'], dom=dom)
         want = {'TMP': ('2 m above ground', inst), 'UGRD': ('10 m above ground', inst), 'VGRD': ('10 m above ground', inst),
@@ -409,7 +412,19 @@ def collect(date, cycle, dom, have, step, folder, tick=lambda: None):
                 vals[:, run], bits[run] = GONE, 0
         if vals is None or len(have) < MIN_MEMBERS:
             raise Holes(f'{date}/{cycle}Z {dom}: only {len(have)} members could be read')
+    add_up(vals)
     return vals, bits, grid, have
+
+
+def add_up(vals):
+    """NBM's 6-hourly rain and snow, as fetched, to totals since the run began, half of each piece at the hours between."""
+    for n in ('qpf', 'sno'):
+        v = vals[VALS.index(n), NBM]
+        piece = v[1::2].astype(np.float32)
+        piece[piece == GONE] = np.nan
+        total = np.cumsum(piece, 0)
+        for k, a in ((slice(1, None, 2), total), (slice(0, None, 2), total - piece / 2)):
+            v[k] = np.where(np.isfinite(a), np.minimum(np.nan_to_num(a), 32000), GONE).round().astype(np.int16)
 
 
 def center(ens, nbm):
@@ -541,11 +556,10 @@ def state():
     """The calibration in use: what this server learned, else the one shipped with it."""
     global _state
     if _state is None:
-        s = C.load(STATE_FILE)
-        if s is None:
-            s = C.load(SEED_FILE)
-            if s is not None:
-                s['t'] = np.array(0.0)              # the shipped one does not fade until there is news
+        seed = C.load(SEED_FILE)
+        s = C.load(STATE_FILE, seed)
+        if s is None and seed is not None:
+            s = {**seed, 't': np.array(0.0)}        # the shipped one does not fade until there is news
         _state = s if s is not None else C.new_state(1, 1)
     return _state
 
@@ -553,6 +567,16 @@ def state():
 def coarse_points(grid, cell):
     jj, ii = np.mgrid[0:grid['Ny']:cell, 0:grid['Nx']:cell]
     return lat_lon(grid, ii, jj)
+
+
+def on_land(lat, lon):
+    """Whether points are within 20 km of a US weather station (GHCN), lower 48. Learned over the sea, Canada and
+    Mexico as well, a 50% chance of rain came true 65% of the time at US gauges (Sep-Dec 2026)."""
+    with np.load(LAND_FILE) as z:
+        m = np.unpackbits(z['us'], axis=1)[:, :int(z['nx'])].astype(bool)
+        j, i = (np.round((x - x0) / z['step']).astype(int) for x, x0 in ((lat, z['lat0']), (lon, z['lon0'])))
+    ok = (j >= 0) & (i >= 0) & (j < m.shape[0]) & (i < m.shape[1])
+    return ok & m[np.where(ok, j, 0), np.where(ok, i, 0)]
 
 
 def truth(t, lat, lon):
@@ -602,8 +626,9 @@ def truth_file(t, grid, cell, root):
     return got
 
 
-def learn_hour(s, t, runs, truths, a_day=len(CYCLES)):
-    """Score every run's forecast for time t, then learn from it. runs {start epoch: coarse arrays}, a_day of them."""
+def learn_hour(s, t, runs, truths, a_day=len(CYCLES), land=True):
+    """Score every run's forecast for time t, then learn from it. runs {start epoch: coarse arrays}, a_day of them;
+    land: on_land() of their cells."""
     now = truths.get(t)
     if not now:
         return
@@ -615,11 +640,11 @@ def learn_hour(s, t, runs, truths, a_day=len(CYCLES)):
             continue
         k = LEADS.index(lead)
         for n in C.VARS:
-            C.learn_smooth(s, n, t, lead, c[n][k].astype(np.float32), c[n + '_var'][k].astype(np.float32), now[n], weight=0.25 / a_day, known=known[n])
-        C.learn_wet(s, 'step', lead, c['step_m'][k].astype(np.float32), c['step_s'][k].astype(np.float32), now['step'])
+            C.learn_smooth(s, n, t, lead, c[n][k].astype(np.float32), c[n + '_var'][k].astype(np.float32), now[n], weight=0.25 / a_day, known=known[n], where=land)
+        C.learn_wet(s, 'step', lead, c['step_m'][k].astype(np.float32), c['step_s'][k].astype(np.float32), np.where(land, now['step'], np.nan))
         parts = [truths.get(t0 + h * 3600) for h in LEADS[:k + 1]]
         if all(parts):
-            C.learn_wet(s, 'total', lead, c['total_m'][k].astype(np.float32), c['total_s'][k].astype(np.float32), sum(p['step'] for p in parts))
+            C.learn_wet(s, 'total', lead, c['total_m'][k].astype(np.float32), c['total_s'][k].astype(np.float32), np.where(land, sum(p['step'] for p in parts), np.nan))
 
 
 def load_coarse(path):
@@ -657,6 +682,7 @@ def learn(now=None, root=None, cell=None, a_day=len(CYCLES)):
     if not times:
         return 0
     runs, truths, done = {t0: c for t0, (c, _) in copies.items()}, {}, 0
+    land = on_land(*coarse_points(grid, cell))
     # rain totals reach back to the runs' starts
     for t in range(min(runs) + 10800, times[0], 10800):
         truths[t] = truth_file(t, grid, cell, root)
@@ -664,7 +690,7 @@ def learn(now=None, root=None, cell=None, a_day=len(CYCLES)):
         truths[t] = truth_file(t, grid, cell, root)
         if not truths[t] and now - t < 12 * 3600:
             break                                   # not posted yet: learned in order, so wait for it
-        learn_hour(s, t, runs, truths, a_day)
+        learn_hour(s, t, runs, truths, a_day, land)
         done += bool(truths[t])
     if done:
         if root == DIR:
@@ -717,22 +743,44 @@ def point(date, cycle, lat, lon, dom):
                 c[h] -= float((C.bias(st, n, int((t0 // 3600 + lead) % 24), near[0]) * near[1]).sum())
             q[:, h] = C.smooth_quantiles(st, n, 0, lead, None, ens[k][:, h].var(), center=c[h])[1]
         out['best'][n] = {'mid': np.maximum(c, 0) if n == 'wnd' else c, 'q': q}
-    rain, snow = ens[VALS.index('qpf')], ens[VALS.index('sno')]
-    for name, kind, x in (('total', 'total', rain), ('step', 'step', np.diff(rain, axis=1, prepend=0).clip(0)), ('snow', 'snow', snow)):
-        q = quantiles(kind, *C.looks(x), st)
+    for name, x in (('total', since(out, 'rain', t0)), ('snow', since(out, 'snow', t0)),
+                    ('step', C.looks(np.diff(ens[VALS.index('qpf')], axis=1, prepend=0)))):
+        q = quantiles(name, *x, st)
         if q is not None:
             out['best'][name] = {'mid': q[C.PCTS.index(0.5)], 'q': q}
     return out
 
 
-def amount(pt, name, begin, end):
-    """[p10, p50, p90] inches of 'rain' (all of it, melted) or 'snow' between two times (epoch s), or
-    None where the run does not cover them."""
+def since(pt, name, begin, hrrr=None):
+    """C.looks() per lead of the 'rain' (all of it, melted) or 'snow' from `begin` (epoch s) on, NaN up to then: the
+    members half of it, NBM the other half, and half of that HRRR's newest rain where given ({'start', 'hours',
+    'total'}: rain.hrrr_at()). At US gauges that took 11% off the error of the members alone, 24 h (Sep-Dec 2026)."""
+    x = pt['vals'][VALS.index('qpf' if name == 'rain' else 'sno')][[*pt['members'], NBM]]
+    a, n, leads = (begin - pt['start']) / 3600, len(pt['members']), np.array(LEADS)
+    x = (x - np.array([[np.interp(a, [0, *LEADS], [0, *row])] for row in x])).clip(0)
+    x[:, leads <= a] = np.nan
+    new = np.full(len(LEADS), np.nan)
+    if hrrr and begin in (t := hrrr['start'] + 3600 * np.array(hrrr['hours'])):
+        knots = pt['start'] + 3600 * leads
+        k = np.flatnonzero((knots > begin) & np.isin(knots, t))
+        if len(k):
+            total = np.asarray(hrrr['total'], float)
+            new[k] = (total[np.searchsorted(t, knots[k])] - total[np.searchsorted(t, begin)]).clip(0)
+            new[k[-1] + 1:] = new[k[-1]] + (x[:n, k[-1] + 1:] - x[:n, [k[-1]]]).clip(0).mean(0)      # on with the members past its end
+    blend, all3 = np.isfinite(x[n]), np.isfinite(x[n]) & np.isfinite(new)
+    w = np.vstack([np.tile(np.where(blend, 0.5, 1) / n, (n, 1)), np.where(all3, 0.25, 0.5 * blend), 0.25 * all3])
+    m, s = C.looks(np.vstack([x, new]), w)
+    gone = ~np.isfinite(x[:n]).all(0)
+    m[gone] = s[gone] = np.nan
+    return m, s
+
+
+def amount(pt, name, begin, end, hrrr=None):
+    """[p10, p50, p90] inches of 'rain' or 'snow' between two times (epoch s), or None where the run does not cover them."""
     a, b = (round((t - pt['start']) / 3600) for t in (begin, end))
-    if b not in LEADS or a and a not in LEADS or a >= b:
+    if b not in LEADS or not 0 <= a < b:
         return None
-    x = pt['vals'][VALS.index('qpf' if name == 'rain' else 'sno'), pt['members']]
-    m, s = C.looks((x - (x[:, [LEADS.index(a)]] if a else 0)).clip(0))
+    m, s = since(pt, name, begin, hrrr)
     # rain's table goes by how long the amounts add up, snow's by how far ahead the day ends;
     # a total never falls, so it is at least what any hour before it had
     q = [C.wet_quantiles(state(), 'total' if name == 'rain' else 'snow', h - a if name == 'rain' else h, m[k], s[k], (0.1, 0.5, 0.9))
@@ -778,6 +826,15 @@ def turns_to_snow(pt, now):
     return None
 
 
+def nudged(pt, fix):
+    """point() with its temperature less today's error: fix = (epoch of the analysis, line minus analysis then), or None."""
+    if not fix:
+        return pt
+    b = pt['best']['tmp']
+    mid, q = C.nudge(pt['start'] + 3600 * np.array(LEADS), b['mid'], b['q'], *fix)
+    return {**pt, 'best': {**pt['best'], 'tmp': {'mid': mid, 'q': q}}}
+
+
 def bent(pt):
     """The best temperature line and its ranges through each day's high and low, as the overview's hours have them.
     Not in Hawaii, where nothing was tested."""
@@ -797,7 +854,8 @@ def plume(pt):
     names = [*(f'M{m + 1:02d}' for m in range(MEMBERS)), 'RRFS', 'NBM']
     runs = {}
     for k in [*pt['members'], RRFS, NBM]:
-        runs[names[k]] = {n: r(pt['vals'][v, k]) for v, n in enumerate(VALS) if n != 'gst' and np.isfinite(pt['vals'][v, k]).any()}
+        runs[names[k]] = {n: r(pt['vals'][v, k]) for v, n in enumerate(VALS)
+                          if n not in (('gst', 'qpf', 'sno') if k == NBM else ('gst',)) and np.isfinite(pt['vals'][v, k]).any()}
     typed = pt['bits'][[*pt['members'], RRFS]]
     return {'start': pt['start'], 'leads': LEADS, 'runs': runs,
             'best': {n: {'mid': r(b['mid']), **{f'p{round(p * 100)}': r(q) for p, q in zip(C.PCTS, b['q']) if p != 0.5}}
@@ -809,31 +867,29 @@ RAIN_IN = (0.1, 0.25, 0.5, 1, 2, 3)
 SNOW_IN = (1, 3, 6, 12)
 
 
-def odds(pt, now):
-    """Chances of rain and snow amounts from now on: for each amount, the chance reached by each hour ahead."""
-    t = np.array([pt['start'] + h * 3600 for h in LEADS])
-    k0 = int(np.searchsorted(t, now, side='right')) - 1      # the last hour already past, -1 for the run's start
-    st, ahead = state(), range(k0 + 1, len(LEADS))
+def odds(pt, now, hrrr=None):
+    """Chances of rain and snow amounts from the current whole hour on: for each amount, the chance reached by each
+    hour ahead. hrrr: rain.hrrr_at()."""
+    begin = max(pt['start'], int(now // 3600) * 3600)
+    gone = (begin - pt['start']) // 3600
+    st, ahead = state(), [k for k, h in enumerate(LEADS) if h > gone]
     if len(ahead) < 2:
         return None
-    out = {'from': int(t[k0]) if k0 >= 0 else pt['start'], 'times': [int(t[k]) for k in ahead]}
+    out = {'from': begin, 'times': [pt['start'] + LEADS[k] * 3600 for k in ahead]}
     for name, levels in (('rain', RAIN_IN), ('snow', SNOW_IN)):
-        x = pt['vals'][VALS.index('qpf' if name == 'rain' else 'sno'), pt['members']]
-        x = (x - (x[:, [k0]] if k0 >= 0 else 0)).clip(0)
-        m, s = C.looks(x)
+        new = hrrr if name == 'rain' else None
+        m, s = since(pt, name, begin, new)
         if not np.isfinite(m[ahead[0]:]).all():
             continue
-        # Rain errors go by how long the amounts add up; the first 3 hours have a table of their own.
-        # Snow's was learned on whole days
-        since = LEADS[k0] if k0 >= 0 else 0
-        table = lambda k: (('step', LEADS[k]) if k == ahead[0] else ('total', LEADS[k] - since)) if name == 'rain' else ('snow', LEADS[k])
+        # Rain errors go by how long the amounts add up; snow's were learned on whole days
+        table = lambda k: ('total', LEADS[k] - gone) if name == 'rain' else ('snow', LEADS[k])
         rows = {}
         for inches in levels:
             p = [C.wet_chance(st, *table(k), m[k], s[k], inches) for k in ahead]
             if None in p:
                 break
             rows[f'{inches:g}'] = [round(float(y), 3) for y in np.maximum.accumulate(p)]
-        q = amount(pt, name, out['from'], int(t[-1]))
+        q = amount(pt, name, begin, out['times'][-1], new)
         if len(rows) == len(levels) and q:
             # more rain is never likelier than less
             for a, b in zip(list(rows), list(rows)[1:]):

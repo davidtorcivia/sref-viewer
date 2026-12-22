@@ -14,14 +14,17 @@ import numpy as np
 import storms as S
 
 # ---- The odds: NBM's own come down below about 30%, up above, and stop where they stopped being right
-assert [round(S.window_chance(p)) for p in (0, 5, 10, 20, 30, 40, 60, 100)] == [0, 3, 7, 17, 29, 42, 67, 70]
+assert [round(S.window_chance(p)) for p in (0, 5, 10, 20, 30, 40, 60, 100)] == [0, 2, 6, 16, 28, 42, 69, 70]
+assert [S.region(*p) for p in ((40, -95), (33, -84), (40, -110), (37, -91), (33, -106))] == [0, -0.5, 0.3, -0.125, 0.3]
+assert S.window_chance(30, -0.5) < 20 < 34 < S.window_chance(30, 0.3) < 36, 'fewer come true in the Southeast, more in the West'
 T = calendar.timegm((2026, 7, 1, 7, 0, 0))
 ends = [T - 3600 + 6 * 3600 * k for k in (1, 2, 3, 4)]
 day = lambda ps, now=T: S.day_chance(list(zip(ends, ps)), now)
 assert 45 < day((20, 20, 40, 20)) < 65 and day((90,) * 4) == 85, (day((20, 20, 40, 20)), day((90,) * 4))
 assert day((0, 10, 40, 5)) == S.window_chance(40), 'no less than its likeliest part'
 assert S.day_chance([(b + 5 * 86400, 90) for b in ends], T) == 75, 'further out, less sure'
-assert day((80, 10, 20, 5), T + 6 * 3600) == S.window_chance(20), 'the morning is over: what is left of the day'
+assert S.window_chance(20) < day((80, 10, 20, 5), T + 6 * 3600) < 25, 'the morning is over: what is left of the day'
+assert S.day_chance(list(zip(ends, (20, 20, 40, 20))), T, -0.5) < day((20, 20, 40, 20)) - 5
 assert day((80, 10, 20, 5), T + 25 * 3600) is None
 assert S.day_chance([(ends[3] + 86400, 50)], T) is None, 'a day the run only reaches in part'
 

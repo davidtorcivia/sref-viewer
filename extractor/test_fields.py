@@ -304,7 +304,7 @@ by = {r['date']: r for r in rows}
 _run = X.frame_time('nbm', '20260928', '00', 0)
 _tstm = [(_run + fh * 3600, 40.0 if fh == 24 else 5.0) for fh in range(6, 193, 6)]
 _h, _d = X.with_thunder({'start': _run, 'step': 3600, 'tmp': [60] * 200}, rows, _tstm, X.DAILY_TZ, _run)
-assert _h['thunder'][:1] + _h['thunder'][18:26] == [None, 3, 42, 42, 42, 42, 42, 42, 3] and _h['thunder'][193:] == [None] * 7, _h['thunder']
+assert _h['thunder'][:1] + _h['thunder'][18:26] == [None, 2, 42, 42, 42, 42, 42, 42, 2] and _h['thunder'][193:] == [None] * 7, _h['thunder']
 _t = {d['date']: d.get('thunder') for d in _d}
 assert _t['2026-09-28'] > 35 > 20 > _t['2026-09-29'] and _t['2026-10-04'] and not any(v for k, v in _t.items() if k > '2026-10-04'), _t
 assert X.with_thunder(None, None, _tstm, X.DAILY_TZ, _run) == (None, None) and X.with_thunder(None, rows, [], X.DAILY_TZ, _run) == (None, rows)
@@ -389,11 +389,11 @@ at = lambda h: ln['tmp'][h]
 assert at(21) == 67 and at(9) == 33 and at(15) == 50 and at(5) == round(float(warmth(5 * 3600)), 1), 'a thermometer goes 2 F past the line at the extremes, and only there'
 assert ln['tmp'][70] == round(float(warmth(t0 + 70 * 3600)), 1), 'past the ensemble the line is left alone'
 p10, p90 = (ln['range']['tmp'][k] for k in ('p10', 'p90'))
-assert p10[21] == round(67 - 4 * 1.15, 1) and p90[9] == round(33 + 4 * 1.45, 1) and p90[15] == 54
+assert p10[21] == 63 and p90[9] == round(33 + 4 * 1.2, 1) and p90[15] == 54
 real_amount, X.members.amount = X.members.amount, lambda pt, name, a, b: [0.1, 0.32, 0.9] if name == 'rain' else [0, 0, 0.04]
 got = {r['date']: r for r in X.with_line(rows, ln, [pt], now=t0)}
 d = got['2026-09-29']
-assert (d['hi'], d['hi_range'], d['lo'], d['lo_range']) == (67, [62, 72], 33, [27, 39]), d
+assert (d['hi'], d['hi_range'], d['lo'], d['lo_range']) == (67, [63, 71], 33, [28, 38]), d
 assert d['hi'] == max(ln['tmp'][36:49]) and d['lo'] == min(ln['tmp'][24:40]), 'the printed ones are the line\'s own'
 assert 40 < d['freeze'] < 50 and 'freeze' not in got['2026-10-02'], d
 # rain adds up 06z-06z: the 28th and 29th lie inside a 00z run's 60 hours, the 30th does not
@@ -408,6 +408,37 @@ assert (got['2026-09-28']['lo'], got['2026-09-28']['hi'], got['2026-09-28']['qpf
 alone = {r['date']: r for r in X.with_line(rows, ln2, [new], now=late)}
 assert all(alone['2026-09-28'][k] == by['2026-09-28'][k] for k in ('hi', 'lo', 'qpf')) and alone['2026-09-29']['hi'] == 67
 X.members.amount = real_amount
+# What the hour's analysis says of the line's error comes off it for ten hours; one too big or off the line is left
+assert X.error_now(ln, pt, None) is None and X.error_now(ln, pt, (t0 - 3600, 50.0)) is None and X.error_now(ln, pt, (t0 + 15 * 3600, 10.0)) is None
+seen = X.error_now(hours_of(t0, ensemble(t0, plus=3)), pt, (t0 + 15 * 3600, 47.0))
+assert seen[0] == t0 + 15 * 3600 and abs(seen[1] - 3) < 0.11, seen       # through this run: whatever the line it is given
+raw = {'start': t0, 'tmp': [round(float(x), 1) for x in warmth(t0 + 3600 * np.arange(85))], 'wind': [50.0] * 85, 'gust': [50.0] * 85, 'dpt': [10.0] * 85}
+moved = X.with_ranges(raw, pt, (t0 + 15 * 3600, 3.0))
+assert abs(moved['tmp'][15] - (at(15) - 2.7)) < 0.11 and moved['tmp'][27] == ln['tmp'][27] and moved['wind'] == ln['wind'], (moved['tmp'][15], at(15), moved['tmp'][27], ln['tmp'][27])
+assert moved['range']['tmp']['p90'][15] - moved['tmp'][15] < 0.5 * (p90[15] - at(15))
+# Today's rain: what fell since 06z and what is to come, unless one of them is unknown
+real_fell, X.rain.fell = X.rain.fell, lambda la, lo, a, b: 0.5 if (a, b) == (t0 + 6 * 3600, t0 + 13 * 3600) else None
+X.members.amount = lambda pt, name, a, b, hrrr=None: [0.1, 0.3, 0.8] if (name, a, b) == ('rain', t0 + 13 * 3600, t0 + 30 * 3600) else None
+today = lambda now: X.rain_today([{'date': '2026-09-28', 'qpf': 9}, {'date': '2026-09-29', 'qpf': 8}], pt, 40.7, -74.0, X.DAILY_TZ, now, None)
+for minutes in (13 * 60 + 5, 14 * 60 + 1):                             # the last hour's radar is not in yet
+    assert today(t0 + minutes * 60) == [{'date': '2026-09-28', 'qpf': 0.8, 'qpf_range': [0.45, 1.45]}, {'date': '2026-09-29', 'qpf': 8}]
+assert today(t0 + 16 * 3600)[0]['qpf'] == 9 and today(t0 + 5 * 3600)[0]['qpf'] == 9
+X.rain.fell, X.members.amount = real_fell, real_amount
+# The newest whole hour, without waiting: the one before it until it is here, none older than two hours
+real = X.rtma_frames, X.msg_path, X.decoded, X.warm_one, X._now_pool
+X.rtma_frames = lambda: [('20260928', c) for c in ('1000', '1100', '1115', '1200', '1215')]
+X._now_pool = type('P', (), {'submit': lambda self, fn, key: asked.append(key[2])})()
+asked, have = [], '1100'
+X.msg_path = lambda src, d, c, fh, m: __file__ if c == have else '/none'
+X.decoded = lambda path: (np.full((3, 3), 283.15), None)
+real_sample, X.sample = X.sample, lambda a, p, la, lo: ([a[0][:1, 0]], np.array([True]))
+assert X.hour_analysis(40, -90, t0 + 12.4 * 3600) == (t0 + 11 * 3600, 50.0) and asked == ['1200']
+assert X.hour_analysis(40, -90, t0 + 12.5 * 3600) and asked == ['1200'], 'asked for once'
+have = '1000'
+assert X.hour_analysis(40, -90, t0 + 12.4 * 3600) is None
+X.rtma_frames, X.msg_path, X.decoded, X.warm_one, X._now_pool = real
+X.sample = real_sample
+X._warming.clear()
 # A day that only cools: no invented turn at the window's edge
 fall = 60 - np.arange(85) / 2
 flat = C.bend(t0 + 3600.0 * np.arange(85), fall, np.array([fall - 4, fall - 2, fall + 2, fall + 4]), t0 + 3600 * L3, -74)

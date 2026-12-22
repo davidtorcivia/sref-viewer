@@ -9,10 +9,12 @@
 
 import * as Z from './zone.js?v=__V__';
 
+const HOUR_MS = 3600000;
 const PRECIP_IN = 0.01;     // in/hr that counts as precipitating
 const ECHO_DBZ = 20;        // simulated reflectivity that counts as precipitating
 const STORM_DBZ = 50;       // convective cores: says little, for where there is no chance of thunder (Hawaii)
 const STORM_HOUR = 30, STORM_DAY = 40;   // % chance of lightning within 10 miles that names an hour with rain, a day
+const STORM_DAYS = 4;       // of the days ahead: later ones have the number only
 
 /** Hourly rows {t (ms), tmp, dpt, wind, dir, gust, cloud, qpf, snow, snowy, dbz, thunder (%, null not given)} */
 export function hourlyRows(h) {
@@ -46,7 +48,7 @@ const isWet = r => r.qpf >= PRECIP_IN || r.dbz >= ECHO_DBZ;
  */
 export function condition(r, night) {
     if (isWet(r)) {
-        if (!r.snowy && (r.thunder == null ? r.dbz >= STORM_DBZ : r.dbz >= ECHO_DBZ && r.thunder >= STORM_HOUR)) return { key: 'storm', label: 'Thunderstorms' };
+        if (!r.snowy && (r.thunder == null ? r.dbz >= STORM_DBZ : r.dbz >= ECHO_DBZ && r.thunder >= STORM_HOUR)) return { key: 'storm', label: r.thunder == null ? 'Thunderstorms' : 'Thunderstorms possible' };
         if (r.snowy) return { key: 'snow', label: r.qpf >= 0.1 ? 'Heavy snow' : r.qpf >= 0.03 ? 'Snow' : 'Light snow' };
         return { key: 'rain', label: r.qpf >= 0.3 ? 'Heavy rain' : r.qpf >= 0.1 ? 'Rain' : 'Light rain' };
     }
@@ -102,18 +104,15 @@ export function dailyRows(rows) {
 const clock12 = ms => new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric' });
 
 /**
- * One sentence about precipitation over the next 12 hours from `now`:
- * when it starts, or when it ends if it is already falling. `clock`
- * formats the hour (the user's 12/24-hour choice).
+ * One sentence about precipitation over the next 12 hours from `now`: when it
+ * starts, '' when it is already falling (one line's end is seldom the real one:
+ * stormCells()). `clock` formats the hour (the user's 12/24-hour choice).
  */
 export function nowcast(rows, now, clock = clock12) {
     const ahead = rows.filter(r => r.t + 3600000 > now && r.t < now + 12 * 3600000);
     if (!ahead.length) return '';
     const kind = r => (r.snowy ? 'Snow' : 'Rain');
-    if (isWet(ahead[0])) {
-        const end = ahead.find(r => !isWet(r));
-        return end ? `${kind(ahead[0])} ending around ${clock(end.t)}` : `${kind(ahead[0])} continuing for the next 12 hours`;
-    }
+    if (isWet(ahead[0])) return '';
     const start = ahead.find(isWet);
     return start ? `${kind(start)} starting around ${clock(start.t)}` : 'Dry for the next 12 hours';
 }
@@ -191,8 +190,17 @@ export function totalChange(run, older, now) {
     return last ? { diff: last.y - interp(like, last.x), x: last.x } : null;
 }
 
-/** Index of the first hour a rising chance reads what it ends at, in whole percent: "60% by then" is true then */
-export const settled = by => by.findIndex(c => Math.round(c * 100) >= Math.round(by[by.length - 1] * 100));
+/** A chance (%) as shown: none is good to a point */
+export const near5 = p => 5 * Math.round(p / 5);
+
+/** The same of 0-1 in words, never certain either way: "60%", "Over 95%" (">95%" where short) */
+export const percent = (p, short) => {
+    const n = near5(p * 100);
+    return n >= 100 ? `${short ? '>' : 'Over '}95%` : n <= 0 ? `${short ? '<' : 'Under '}5%` : `${n}%`;
+};
+
+/** Index of the first hour a rising chance reads what it ends at: "60% by then" is true then */
+export const settled = by => by.findIndex(c => near5(c * 100) >= near5(by[by.length - 1] * 100));
 
 /**
  * The amount worth naming from the odds: {kind, amount (in), chance (0-1), by (ms)}, or null when
@@ -208,6 +216,44 @@ export function oddsPick(odds) {
         if (top) return { kind, amount: top.amount, chance: top.chance, by: odds.times[settled(top.by)] * 1000 };
     }
     return null;
+}
+
+/**
+ * The storm on or about to be (the forecast's `storm`, rain.py) as [label, value, detail] cells, [] without one or
+ * once it is old news. The first is 'Starts' until it has. u: { rain(in), snow(in), span(a, b), hour(ms), part(ms) "Tonight", day(ms) "Thu" }
+ */
+export function stormCells(s, now, u) {
+    if (!s || now - s.time * 1000 > 4 * HOUR_MS) return [];
+    const ms = x => x * 1000, H24 = 24 * HOUR_MS;
+    const within = (a, b) => {
+        const [x, y] = [a, b].map(t => u.day(t));
+        return b - now < H24 ? u.span(u.hour(a), u.hour(b)) : x === y ? `${x} ${u.span(u.hour(a), u.hour(b))}` : `${x} ${u.hour(a)}\u2013${y} ${u.hour(b)}`;
+    };
+    const on = t => (t - now < H24 ? u.hour(t) : `${u.day(t)} ${u.hour(t)}`);
+    // clock hours while the window is short, parts of the day (outward) while it is not, and only from when once it is days off
+    const window = w => {
+        const [a, b] = w.map(ms);
+        if (b <= now) return '';
+        if (b - now >= 2 * H24) return a > now ? `After ${on(a)}` : '';
+        if (a <= now) return `By ${on(b)}`;
+        return b - a <= 13 * HOUR_MS ? within(a, b) : u.part(a) === u.part(b) ? u.part(a) : `${u.part(a)}\u2013${u.part(b)}`;
+    };
+    const { snow } = s, mostly = !!snow?.mostly, kind = snow && !mostly ? 'Rain and melted snow' : '';
+    const flakes = ([lo, hi]) => (lo > 0 ? u.span(u.snow(lo), u.snow(hi)) : `Up to ${u.snow(hi)}`);
+    if (s.state === 'over') {
+        return [!mostly && [kind ? `${kind} fell` : 'Fell', u.rain(s.so)], snow?.so && ['Snow fell', flakes(snow.so)]].filter(Boolean);
+    }
+    const [lo, mid, hi] = s.come;
+    const peak = s.heavy === 'now' || s.heavy * 1000 <= now ? 'Now' : s.heavy && within(ms(s.heavy), ms(s.heavy) + 3 * HOUR_MS);
+    return [
+        s.starts && s.state === 'soon' && ['Starts', window(s.starts)],
+        s.state === 'on' && !mostly && [kind ? `${kind} so far` : 'So far', u.rain(s.so), `to ${u.hour(ms(s.time))}`],
+        !mostly && (mid < 0.05 ? ['To come', u.rain(mid), `up to ${u.rain(hi)}`] : ['To come', u.rain(mid), u.span(u.rain(lo, true), u.rain(hi))]),
+        s.state === 'on' && snow?.so && ['Snow so far', flakes(snow.so), `to ${u.hour(ms(s.time))}`],
+        snow && ['Snow total', flakes(snow.total)],
+        !mostly && peak && ['Heaviest', peak],
+        s.ends && ['Ends', window(s.ends)],
+    ].filter(c => c && c[1]);
 }
 
 const SEEN_EVERY = 3 * 3600000, SEEN_MAX = 48 * 3600000;
@@ -245,9 +291,6 @@ export function whatChanged(seen, days, todayKey, now) {
     if (top) delete top.weight;
     return top;
 }
-
-/** A chance (%) as shown for thunderstorms: they are not good to a point */
-export const near5 = p => 5 * Math.round(p / 5);
 
 /** "Thursday night": the part of the day holding ms, small hours counted with the evening before */
 export function dayPart(ms, weekday, hour) {
@@ -509,12 +552,12 @@ export function moonPath(cx, cy, r, phase) {
  * null: it is not a dry day (whatChanged()).
  */
 export function nbmDays(daily) {
-    return daily.map(d => {
+    return daily.map((d, i) => {
         const [y, m, day] = d.date.split('-').map(Number);
         const t = new Date(y, m - 1, day, 12).getTime();
         const wet = (d.pop_day ?? 0) >= 30 && (d.qpf ?? 0) >= 0.01;
         const c = d.cloud ?? 50;
-        const cond = d.thunder >= STORM_DAY && d.ptype !== 'snow' ? { key: 'storm', label: 'Thunderstorms' } : wet ? (d.ptype === 'snow' ? { key: 'snow', label: 'Snow' } : { key: 'rain', label: d.ptype === 'ice' ? 'Freezing rain' : 'Rain' })
+        const cond = i < STORM_DAYS && d.thunder >= STORM_DAY && d.ptype !== 'snow' ? { key: 'storm', label: 'Thunderstorms' } : wet ? (d.ptype === 'snow' ? { key: 'snow', label: 'Snow' } : { key: 'rain', label: d.ptype === 'ice' ? 'Freezing rain' : 'Rain' })
             : c < 25 ? { key: 'clear', label: 'Sunny' } : c < 60 ? { key: 'partly', label: 'Partly cloudy' } : { key: 'cloudy', label: 'Cloudy' };
         const snowy = (d.snow ?? 0) >= 0.1 && (d.ptype == null || d.ptype === 'snow');
         return { key: dayKey(t), t, hi: d.hi, lo: d.lo, hiRange: d.hi_range ?? null, loRange: d.lo_range ?? null,

@@ -144,7 +144,7 @@ assert tot['p90'] == sorted(tot['p90']) and tot['mid'] == sorted(tot['mid']), 'a
 assert out['ptype']['rain'] == [1.0] * L and out['ptype']['snow'] == [0.0] * L
 
 odds = M.odds(pt, start + 7 * 3600)
-assert odds['from'] == start + 6 * 3600 and odds['times'][0] == start + 9 * 3600 and len(odds['times']) == L - 2
+assert odds['from'] == start + 7 * 3600 and odds['times'][0] == start + 9 * 3600 and len(odds['times']) == L - 2
 ch = odds['rain']['chance']
 assert list(ch) == ['0.1', '0.25', '0.5', '1', '2', '3']
 for a in ch.values():
@@ -152,6 +152,66 @@ for a in ch.values():
 assert all(x >= y for a, b in zip(list(ch.values()), list(ch.values())[1:]) for x, y in zip(a, b)), 'more is never likelier'
 assert odds['rain']['range'] == sorted(odds['rain']['range'])
 assert M.odds(pt, start + 58 * 3600) is None, 'nothing left to say at the end of the run'
+
+# ---- The blend: members half, NBM half, HRRR a quarter where it reaches; counted from any hour
+q, z = M.VALS.index('qpf'), start + 7 * 3600
+mix = {**pt, 'vals': pt['vals'].copy()}
+mix['vals'][q, :5] = np.linspace(0.1, 2.0, L)                          # every member 0.1 in each 3 h
+m, s = M.since(mix, 'rain', z)
+assert np.isnan(m[:2]).all() and np.allclose(m[2:4] ** 2, (0.2 / 3, 0.1 + 0.2 / 3)) and np.allclose(s[2:], 0), 'no NBM: the members'
+mix['vals'][q, M.NBM] = 4 * np.linspace(0.1, 2.0, L)
+m, s = M.since(mix, 'rain', z)
+assert np.allclose(m[2:], 1.5 * np.sqrt(0.1 * np.arange(1, L - 1) - 0.1 / 3)) and np.allclose(s[2:], m[2:] / 3)
+new = {'start': start + 6 * 3600, 'hours': [1, 2, 3, 6, 9, 18], 'total': [0.5, 0.5, 0.5 + 0.2 / 3, 0.7, 0.8, 1.5]}
+m3, _ = M.since(mix, 'rain', z, new)
+near = lambda k: np.sqrt(0.1 * (k - 1) - 0.1 / 3)
+assert np.isclose(m3[2], near(2) * (0.5 + 0.5 + 0.25)) and np.isclose(m3[7], 1.0 * near(7) + 0.25 * 1.0), 'three sources'
+assert np.isclose(m3[9], near(9) + 0.25 * np.sqrt(1.0 + 0.2)), "past HRRR's end it goes on with the members"
+assert np.allclose(M.since(mix, 'rain', z + 1800, new)[0][2:], M.since(mix, 'rain', z + 1800)[0][2:]), 'HRRR does not know that hour'
+mix['vals'][q, M.NBM, 5:] = np.nan
+m, s = M.since(mix, 'rain', z)
+assert np.allclose(m[5:], near(np.arange(5, L))) and np.allclose(s[5:], 0), 'NBM cut short'
+assert M.odds(pt, z, new)['rain']['chance'] != odds['rain']['chance'] or np.isnan(pt['vals'][q, M.NBM]).all()
+pieces = np.full((len(M.VALS), R, L, 1, 2), M.GONE, np.int16)
+pieces[q, M.NBM, 1::2, 0, 0] = 60
+pieces[q, M.NBM, 1::2, 0, 1] = [60] * 4 + [M.GONE] + [60] * 5
+M.add_up(pieces)
+assert pieces[q, M.NBM, :, 0, 0].tolist() == [30 * k for k in range(1, L + 1)]
+assert pieces[q, M.NBM, :8, 0, 1].tolist() == [30 * k for k in range(1, 9)] and (pieces[q, M.NBM, 8:, 0, 1] == M.GONE).all()
+
+# ---- This hour's error, taken off the line for the ten hours either side
+at = start + 9 * 3600
+fixed, b0 = M.nudged(pt, (at, 4.0))['best']['tmp'], pt['best']['tmp']
+off, k = b0['mid'] - fixed['mid'], M.LEADS.index(9)
+assert np.allclose(off[[k - 1, k, k + 1, k + 2, k + 3, k + 4]], 4 * 0.9 * np.array([0.7, 1, 0.7, 0.4, 0.1, 0]))
+wide = lambda b: b['q'][4] - b['q'][0]
+assert np.isclose(wide(fixed)[k] / wide(b0)[k], np.sqrt(1 - 0.81)) and np.allclose(wide(fixed)[k + 4:], wide(b0)[k + 4:]) and M.nudged(pt, None) is pt
+
+# ---- Where it learns the spread and the rain: US land, not the sea, Canada or Mexico
+assert M.on_land(np.array([40.7, 39.0, 40.0, 55.0, 46.8, 25.8, 28.0]), np.array([-74.0, -98.0, -70.0, -100.0, -76.0, -80.3, -105.5])).tolist() == [True, True, False, False, False, True, False]
+half = np.arange(4000).reshape(40, 100) % 2 == 0
+g2 = np.random.default_rng(3)
+f2, e2 = g2.normal(50, 5, half.shape), np.where(half, 4.0, 1.0) * g2.normal(0, 1, half.shape)
+a, b = C.new_state(40, 100), C.new_state(40, 100)
+C.learn_smooth(a, 'tmp', 0, 24, f2, f2 * 0 + 1, f2 + e2, where=half)
+C.learn_smooth(b, 'tmp', 0, 24, f2, f2 * 0 + 1, f2 + e2)
+assert a['reg'][0, 7, 0] == half.sum() and a['reg'][0, 7, 3] / a['reg'][0, 7, 0] > 1.5 * b['reg'][0, 7, 3] / b['reg'][0, 7, 0]
+assert np.array_equal(a['err'], b['err']) and np.array_equal(a['cnt'], b['cnt']), 'the local error is learned everywhere'
+# what a server learned before that keeps its local errors only
+seed = C.load(M.SEED_FILE)
+past = {k: v for k, v in C.new_state(3, 4).items() if k != 'land'}
+past['err'] += 2
+past['wet'] += 7
+past['t'] = np.array(5.0)
+C.save(M.STATE_FILE, past)
+M._state = None
+got = M.state()
+assert got['err'].shape[2:] == (3, 4) and (got['err'] == 2).all() and float(got['t']) == 5 and np.array_equal(got['wet'], seed['wet'])
+C.save(M.STATE_FILE, {**got, 'wet': past['wet']})
+M._state = None
+assert np.array_equal(M.state()['wet'], past['wet']), 'once'
+os.remove(M.STATE_FILE)
+M._state = wet
 
 # ---- Housekeeping: old runs go, the learning copies and the outcomes they are scored on stay longer
 day_ago, two, five = (M.run_name(start - h * 3600) for h in (12, 48, 120))
@@ -202,7 +262,8 @@ def hour(date, cycle, dom, r, fh):
     if (r, fh) in down or down == {'all'} and sum(tries.values()) < 60:
         raise OSError('down')
     a = np.full((30, 40), 50.0, np.float32)
-    return {'tmp': a, 'wnd': a / 10} if r == M.NBM else {'tmp': a, 'wnd': a / 10, 'gst': a / 5, 'qpf': a * 0 + fh / 100, 'sno': a * 0}, None if r == M.NBM else (a * 0).astype(np.uint8), small
+    amounts = {'qpf': a * 0 + 0.06, 'sno': a * 0} if fh % 6 == 0 else {}
+    return {'tmp': a, 'wnd': a / 10, **amounts} if r == M.NBM else {'tmp': a, 'wnd': a / 10, 'gst': a / 5, 'qpf': a * 0 + fh / 100, 'sno': a * 0}, None if r == M.NBM else (a * 0).astype(np.uint8), small
 
 
 real_hour, M.fetch_hour, M.RETRY_S, sleep = M.fetch_hour, hour, (0, 0, 0), M.threading.Event.wait
@@ -227,6 +288,9 @@ except M.Holes:
 down = set()
 open(M.store_path(*older, 'conus'), 'wb').close()                     # cut short by a power cut: fetched again
 assert M.build(*older, 'conus', [0, 1, 2, 3, 4]) and M.store_index(M.store_path(*older, 'conus'))['ny'] == 15
+full = M.point(*older, *(float(v) for v in M.lat_lon(small, 10, 10)), 'conus')
+assert np.allclose(full['vals'][q, M.NBM], 0.01 * np.array(M.LEADS), atol=0.002), "NBM's 6 h amounts as totals"
+assert 'qpf' not in M.plume(full)['runs']['NBM']
 M.fetch_hour, M.threading.Event.wait = real_hour, sleep
 
 # ---- Learning goes on past a damaged file

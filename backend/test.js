@@ -36,15 +36,15 @@ const at = iso => Date.parse(iso);
 // Odds: any amount between the ones carried, the hour it reaches the percent named, and a yes or no
 {
     const odds = { from: 0, times: [3, 6, 9, 12].map(h => h * 3600),
-        rain: { chance: { 0.1: [0.2, 0.8, 0.9, 0.9], 0.5: [0, 0.4, 0.68, 0.7], 1: [0, 0.1, 0.2, 0.3] }, range: [0.1, 0.6, 1.4] } };
-    assert.deepStrictEqual(chanceOf(odds, 'rain', 0.5), [0, 0.4, 0.68, 0.7]);
+        rain: { chance: { 0.1: [0.2, 0.8, 0.9, 0.9], 0.5: [0, 0.4, 0.67, 0.7], 1: [0, 0.1, 0.2, 0.3] }, range: [0.1, 0.6, 1.4] } };
+    assert.deepStrictEqual(chanceOf(odds, 'rain', 0.5), [0, 0.4, 0.67, 0.7]);
     const mid = chanceOf(odds, 'rain', 0.75);
     assert.ok(mid[3] < 0.7 && mid[3] > 0.3, 'between its neighbours');
     assert.strictEqual(chanceOf(odds, 'rain', 0.05), null, 'less than the smallest amount');
     assert.strictEqual(chanceOf(odds, 'rain', 2), null, 'more than the largest');
     assert.strictEqual(chanceOf(odds, 'snow', 1), null);
     const n = shapeOddsNotify(odds, 'rain', 0.5, 60, 'UTC');
-    assert.deepStrictEqual([n.notify, n.chance, n.by], [true, 70, 12 * 3600], '68% at 9 AM is not yet 70%');
+    assert.deepStrictEqual([n.notify, n.chance, n.by], [true, 70, 12 * 3600], '67% at 9 AM is not yet 70%');
     assert.strictEqual(n.text, '70% chance of at least 0.5 in of rain by Thursday 12 PM');
     assert.strictEqual(shapeOddsNotify(odds, 'rain', 0.1, 60, 'UTC').by, 9 * 3600, 'the first hour with the final percent');
     // melted snow counts as rain, so the text says it when snow is in the odds too
@@ -60,7 +60,8 @@ const at = iso => Date.parse(iso);
     assert.match(text('snow', 1, mm), /at least 3 cm of snow by \w+ \d\d:00$/);
     assert.match(text('rain', 0.5, { precip: 'in', clock: '12' }), /at least 0\.5 in of .* by \w+ \d+ [AP]M$/);
     assert.strictEqual(text('rain', 0.5), text('rain', 0.5, { precip: 'in', clock: '12' }), 'the defaults');
-    assert.strictEqual(shapeOddsNotify(sure, 'rain', 0.5, 60, 'UTC').chance, 99);        // never certain
+    assert.strictEqual(shapeOddsNotify(sure, 'rain', 0.5, 60, 'UTC').chance, 95);        // never certain
+    assert.match(shapeOddsNotify(sure, 'rain', 0.5, 60, 'UTC').text, /^Over 95% chance/);
     assert.strictEqual(shapeOddsNotify(odds, 'rain', 0.5, 75, 'UTC').notify, false);
 }
 
@@ -104,12 +105,16 @@ const at = iso => Date.parse(iso);
 {
     const T = 1.8e12, by = T / 1000 + 86400, o = chance => ({ chance, notify: chance >= 60, by });
     const told = oddsStep({}, o(60), 60, T);
-    assert.deepStrictEqual(told, { send: true, st: { by } });
+    assert.deepStrictEqual(told, { send: true, st: { by, chance: 60 } });
     for (const c of [59, 50, 99]) assert.deepStrictEqual(oddsStep(told.st, o(c), 60, T), { send: false, st: told.st }, `${c}%`);
-    assert.deepStrictEqual(oddsStep(told.st, o(49), 60, T), { send: false, st: {} });
+    const { st } = oddsStep(told.st, o(45), 60, T);
+    assert.deepStrictEqual(st, { by, chance: 60, fell: true });
+    for (const c of [45, 60, 65]) assert.deepStrictEqual(oddsStep(st, o(c), 60, T), { send: false, st }, `the same storm back at ${c}%`);
+    assert.deepStrictEqual(oddsStep(st, o(70), 60, T), { send: true, st: { by, chance: 70 } }, 'likelier than was told');
+    assert.strictEqual(oddsStep(st, { ...o(60), by: by + 12 * 3600 }, 60, T).send, true, 'another storm');
     assert.strictEqual(oddsStep(told.st, o(70), 60, T + 37 * 3600e3).send, true, 'half a day past the time told');
-    assert.deepStrictEqual(oddsStep({ by }, { chance: 3, notify: false, by }, 5, T).st, { by }, 'a low chance resets at half of it');
-    assert.deepStrictEqual(oddsStep({ by }, { chance: 2, notify: false, by }, 5, T).st, {});
+    assert.deepStrictEqual(oddsStep(told.st, o(50), 60, T + 37 * 3600e3), { send: false, st: {} });
+    assert.strictEqual(oddsStep({ by, chance: 5 }, { chance: 5, notify: true, by }, 5, T).st.fell, undefined, 'a low chance has to halve');
 }
 
 // Quiet hours are the place's own, on summer time or not

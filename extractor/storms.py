@@ -20,8 +20,15 @@ import numpy as np
 from grib import http_get
 
 # ============ The chance of one ============
-# NBM's TSTM says "within about 19 miles". Scored against flashes within 10, a 6 h window's 10% came true 7%
-# of the time, its 20% 17%, its 60% 67%, and hardly anything more than 70%.
+# NBM's TSTM says "within about 19 miles". Scored against flashes within 10 (61 days not used to set this), a 6 h
+# window's 10% came true 6% of the time, its 20% 16%, its 60% 69%, and hardly anything more than 70%. One curve for
+# the whole country ran 8-13 points high in the Southeast and 10 low in the West: hence region().
+
+
+def region(lat, lon):
+    """What a place adds to the odds (logit): 0.3 west of 106 W, -0.5 south of 36 N and east of 90 W, less near those lines."""
+    ramp = lambda x: min(max(x, 0), 1)
+    return 0.3 * ramp((-102 - lon) / 4) - 0.5 * ramp((38 - lat) / 2) * ramp((lon + 92) / 2)
 
 
 def _curve(p, a, b):
@@ -29,22 +36,20 @@ def _curve(p, a, b):
     return 1 / (1 + math.exp(-(a + b * math.log(p / (1 - p)))))
 
 
-def window_chance(tstm):
-    """% chance of lightning within 10 miles in a 6 h window, from NBM's TSTM (%)."""
-    return 100 * min(0.70, _curve(tstm / 100, 0.2, 1.3))
+def window_chance(tstm, where=0):
+    """% chance of lightning within 10 miles in a 6 h window, from NBM's TSTM (%). where: region()."""
+    return 100 * min(0.70, _curve(tstm / 100, 0.25 + where, 1.4))
 
 
-def day_chance(tstm, now):
-    """The same for a whole day, from its four 6 h windows [(end, TSTM %)]; None when one is missing. Once
-    part of the day is over, the likeliest window of what is left."""
+def day_chance(tstm, now, where=0):
+    """The same for what is left of a day, from its 6 h windows [(end, TSTM %)], and no less than the likeliest of
+    them; None when a day still ahead lacks one."""
     left = [(b, p) for b, p in tstm if b > now]
-    if not left or (len(left) < 4 and left[0][0] - now > 6 * 3600):   # a run that starts mid-day lacks the windows before it
+    if not left or len(left) < 4 and left[0][0] - now > 6 * 3600:   # a run that starts mid-day lacks the windows before it
         return None
-    top = max(window_chance(p) for _, p in left)
-    if len(left) < 4:
-        return top
     u = 1 - math.prod(1 - p / 100 for _, p in left)
-    return max(top, 100 * min(0.85 if left[-1][0] - now < 4.5 * 86400 else 0.75, _curve(u, -0.45, 1.2)))
+    day = 100 * min(0.85 if left[-1][0] - now < 4.5 * 86400 else 0.75, _curve(u, -0.45 + where, 1.2))
+    return max(day, *(window_chance(p, where) for _, p in left))
 
 
 # ============ Hail and damaging wind: SPC's outlooks ============
@@ -278,6 +283,6 @@ def lightning(lat, lon, path, now):
     for way, (c0, c1, c2, c3, c4) in ((half, (5.233, -3.669, 0.602, 0.295, -0.637)), (hour, (3.588, -2.255, 0.311, 0.435, -0.597))):
         x, y = (math.log(1 + min(_nearest(c, way), 150) / 5) for c in (last5, last30))
         odds.append(1 / (1 + math.exp(-(c0 + c1 * x + c2 * x * x + c3 * y + c4 * y * y))))
-    out['p30'] = round(100 * min(0.97, odds[0]))
-    out['p60'] = round(100 * min(0.97, max(odds)))
+    out['p30'] = round(100 * min(0.95, odds[0]))
+    out['p60'] = round(100 * min(0.95, max(odds)))
     return out

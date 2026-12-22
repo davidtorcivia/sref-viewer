@@ -43,6 +43,16 @@ export function precip(inches, u, snow = false) {
     return `${inches.toFixed(snow ? 1 : 2)}"`;
 }
 
+/** The same of a storm, as closely as radar knows it: 0.05" steps to half an inch, then 0.1"; whole mm */
+export function stormRain(inches, u, zero = false) {
+    const mm = u.precip === 'mm', least = mm ? '<3 mm' : '<0.1"';
+    if (inches < (zero ? 0.05 : 0.1)) return zero ? (mm ? '0 mm' : '0"') : least;
+    if (mm) return `${Math.round(inches * 25.4)} mm`;
+    const step = inches < 0.525 ? 0.05 : 0.1;
+    return `${+(Math.round(inches / step) * step).toFixed(2)}"`;
+}
+export const stormSnow = (inches, u) => (u.precip === 'mm' ? `${Math.round(inches * 2.54)} cm` : `${Math.round(inches)}"`);
+
 // Distances go with the amounts: miles beside inches, km beside mm
 export const distanceUnit = u => (u.precip === 'mm' ? 'km' : 'mi');
 export const distance = (km, u) => (u.precip === 'mm' ? km : km / 1.609344);

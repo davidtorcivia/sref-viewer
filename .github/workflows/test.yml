@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t extractor extractor
       - run: |
-          for t in test_members test_storms test_fields test_forecast_crops; do
+          for t in test_members test_rain test_storms test_fields test_forecast_crops; do
             docker run --rm -v "$PWD/extractor:/src:ro" -e PYTHONDONTWRITEBYTECODE=1 extractor python3 /src/$t.py
           done
 

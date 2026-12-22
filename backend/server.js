@@ -442,7 +442,9 @@ function chanceOf(odds, kind, amount) {
 
 // Amounts in a message, as the overview words them (amountText()): inches unless `precip` is 'mm'
 const amountIn = (inches, snow, precip) => (precip !== 'mm' ? `${inches} in`
-    : snow ? `${Math.round(inches * 2.54)} cm` : `${+(inches * 25.4).toFixed(inches < 0.3 ? 1 : 0)} mm`);
+    : snow ? `${Math.round(inches * 2.54)} cm` : `${+(inches * 25.4).toFixed(inches < 0.2 ? 1 : 0)} mm`);
+
+const near5 = p => 5 * Math.round(p / 5);   // as the page shows them (forecast.js percent())
 
 /** Whether to tell someone who asked about `amount` of `kind` at `chance` percent. `units`: {precip, clock} for the text */
 function shapeOddsNotify(odds, kind, amount, chance, tz, units = {}) {
@@ -450,15 +452,15 @@ function shapeOddsNotify(odds, kind, amount, chance, tz, units = {}) {
     if (!by) return null;
     const p = by[by.length - 1];
     // The first hour that already has the percent named: an earlier one would overstate it (forecast.js settled())
-    const at = odds.times[by.findIndex(c => Math.round(c * 100) === Math.round(p * 100))];
+    const at = odds.times[by.findIndex(c => near5(c * 100) >= near5(p * 100))];
     const when = new Date(at * 1000).toLocaleString('en-US', { weekday: 'long', timeZone: tz,
         ...(units.clock === '24' ? { hour: '2-digit', hourCycle: 'h23' } : { hour: 'numeric' }) }) + (units.clock === '24' ? ':00' : '');
-    const percent = Math.min(99, Math.round(p * 100));     // never certain
+    const near = near5(p * 100), percent = Math.min(95, Math.max(5, near));   // never certain
     // Rain counts melted snow: say so when there may be some (the overview's rule)
     const what = kind === 'rain' && (odds.snow?.chance?.['1']?.at(-1) ?? 0) >= 0.1 ? 'rain and melted snow' : kind;
     return {
-        notify: p * 100 >= chance, chance: percent, kind, amount, by: at,
-        text: `${percent}% chance of at least ${amountIn(amount, kind === 'snow', units.precip)} of ${what} by ${when.replace(/ at |, /, ' ')}`,
+        notify: near >= chance, chance: percent, kind, amount, by: at,
+        text: `${near > 95 ? 'Over ' : near < 5 ? 'Under ' : ''}${percent}% chance of at least ${amountIn(amount, kind === 'snow', units.precip)} of ${what} by ${when.replace(/ at |, /, ' ')}`,
     };
 }
 
@@ -1496,14 +1498,16 @@ function soonStep(st, n, now) {
 }
 
 /**
- * The same for the odds of an amount. Told once, then again only after the chance has dropped well under
- * the one asked for (10 points, so odds hovering around it stay quiet), or half a day past the storm told
- * of, when it must be another. st: {by: when that one was due (epoch s)}, {} when nothing was told
+ * The same for the odds of an amount. Told once a storm: again only when the chance had dropped well under the one
+ * asked for (10 points) and is back 10 above what was told, or is of another storm, half a day past that one.
+ * st: {by: when that one was due (epoch s), chance: what was told, fell: it dropped}, {} when nothing was told
  */
 function oddsStep(st, o, chance, now) {
-    const done = o.chance < Math.max(chance - 10, chance / 2) || now > st.by * 1000 + 12 * HOUR;
-    if (st.by && !done) return { send: false, st };
-    return o.notify ? { send: true, st: { by: o.by } } : { send: false, st: {} };
+    const tell = { send: true, st: { by: o.by, chance: o.chance } };
+    if (!st.by || now > st.by * 1000 + 12 * HOUR) return o.notify ? tell : { send: false, st: {} };
+    const fell = st.fell || o.chance < Math.max(chance - 10, chance / 2);
+    if (fell && o.notify && (o.chance >= st.chance + 10 || o.by >= st.by + 12 * HOUR / 1000)) return tell;
+    return { send: false, st: fell ? { ...st, fell: true } : st };
 }
 
 // One alert per storm: over after 30 minutes with no strike this near. The strikes it hears of are those that reach
