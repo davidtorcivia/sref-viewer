@@ -41,7 +41,7 @@ async function httpGet(url, timeoutMs) {
 const getJson = async (url, timeoutMs) => (await httpGet(url, timeoutMs)).json();
 
 // ============ Files ============
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');   // (the tests use their own)
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -256,10 +256,21 @@ app.get('/api/settings', (req, res) => {
 
 let airports = { list: null, at: 0 };
 
-/** A plume's place from its URL segment: an airport code (JFK, KJFK) or "lat,lon". Null when neither. */
-async function plumePlace(text) {
+// The list has ICAO codes; people type three letters. The lower 48 add a K; Hawaii's follow no rule
+const HAWAII_ICAO = { HNL: 'PHNL', OGG: 'PHOG', KOA: 'PHKO', LIH: 'PHLI', ITO: 'PHTO', MKK: 'PHMK', LNY: 'PHNY', JHM: 'PHJH', HNM: 'PHHN' };
+const airportOf = (list, id) => (id.length === 3 && (list?.[HAWAII_ICAO[id]] || list?.[`K${id}`])) || list?.[id] || null;
+
+/** "lat,lon" as a place, or null: malformed, or off the globe */
+function parseLatLon(text) {
     const m = /^(-?\d{1,2}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?)$/.exec(text);
-    if (m) return { lat: Number(m[1]), lon: Number(m[2]) };
+    const [lat, lon] = m ? [Number(m[1]), Number(m[2])] : [NaN, NaN];
+    return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : null;
+}
+
+/** A plume's place from its URL segment: an airport code (JFK, KJFK, HNL) or "lat,lon". Null when neither. */
+async function plumePlace(text) {
+    const at = parseLatLon(text);
+    if (at) return at;
     const id = text.toUpperCase();
     if (!/^[A-Z]{3,4}$/.test(id)) return null;
     if (!airports.list || Date.now() - airports.at > 6 * HOUR) {
@@ -270,23 +281,24 @@ async function plumePlace(text) {
         }
     }
     if (!airports.list) throw new Error('Airport list unavailable');
-    // US airports go by three letters; the list has their ICAO code
-    return (id.length === 3 && airports.list[`K${id}`]) || airports.list[id] || null;
+    return airportOf(airports.list, id);
 }
 
 // A plume as the extractor gives it, shared for ten minutes: every param is cut from the same one
-const plumes = new Map();   // query -> {at, promise}
+const plumes = new Map();   // query -> {until, promise}
 const PLUMES_MAX = 300;     // ~20 KB each
 function fetchPlume(place, ymd, run) {
     const key = `lat=${place.lat.toFixed(3)}&lon=${place.lon.toFixed(3)}&date=${ymd}&cycle=${run}`;
     const hit = plumes.get(key);
-    if (hit && Date.now() - hit.at < 10 * MINUTE) return hit.promise;
+    if (hit && Date.now() < hit.until) return hit.promise;
     const promise = getJson(`${EXTRACTOR_URL}/plume?${key}`, 30000);
-    const forget = () => { if (plumes.get(key)?.promise === promise) plumes.delete(key); };
-    promise.then(p => { if (p.building) forget(); }, err => { if (err.status !== 404) forget(); });
+    const entry = { until: Date.now() + 10 * MINUTE, promise };
+    const forget = () => { if (plumes.get(key) === entry) plumes.delete(key); };
+    // 404: not published yet. Worth a minute, since each asking costs the extractor five requests to S3
+    promise.then(p => { if (p.building) forget(); }, err => { if (err.status === 404) entry.until = Date.now() + MINUTE; else forget(); });
     plumes.delete(key);
     if (plumes.size >= PLUMES_MAX) plumes.delete(plumes.keys().next().value);
-    plumes.set(key, { at: Date.now(), promise });
+    plumes.set(key, entry);
     return promise;
 }
 
@@ -335,11 +347,13 @@ const shapePtype = plume => plume.leads.map((h, i) => ({
 
 // Where a plume place is and its time zone: /api/place/JFK or /api/place/39.74,-104.99
 app.get('/api/place/:place', async (req, res) => {
+    if (rateLimited(req, res)) return;
     try {
         const place = await plumePlace(req.params.place);
-        if (!place) return res.status(404).json({ error: 'No such airport' });
-        const tz = await placeZone(place.lat, place.lon);
-        res.set('Cache-Control', 'public, max-age=3600').json({ lat: place.lat, lon: place.lon, tz });
+        if (!place) return res.status(404).json({ error: 'No such place' });
+        // Asked alongside the plume, so it can wait for NWS; a guess must not stick
+        const { tz, guess } = await findZone(place.lat, place.lon, 5000);
+        res.set('Cache-Control', guess ? 'no-store' : 'public, max-age=3600').json({ lat: place.lat, lon: place.lon, tz });
     } catch (err) {
         res.status(502).json({ error: 'Place unavailable', details: err.message });
     }
@@ -387,7 +401,7 @@ app.get('/api/refs/:place/:run/:param', async (req, res) => {
             .json(param === 'all' ? Object.fromEntries([...Object.keys(PLUME_PARAMS), 'ptype'].map(p => [p, shape(p)])) : shape(param));
     } catch (err) {
         console.error(`[PLUME] ${req.params.place} ${date} ${run}Z:`, err.message);
-        res.status(502).json({ error: 'Ensemble data unavailable', details: err.message });
+        res.status([400, 404].includes(err.status) ? err.status : 502).json({ error: 'Ensemble data unavailable', details: err.message });
     }
 });
 
@@ -406,7 +420,8 @@ app.get('/api/odds', async (req, res) => {
     if (!place) return res.status(400).json({ error: 'Invalid lat/lon' });
     if (rateLimited(req, res)) return;
     try {
-        res.set('Cache-Control', 'public, max-age=600').json(await fetchOdds(place));
+        const odds = await fetchOdds(place);   // before the header: an error must not be cached
+        res.set('Cache-Control', 'public, max-age=600').json(odds);
     } catch (err) {
         res.status(err.status === 400 ? 400 : 503).json({ error: 'Odds unavailable', details: err.message });
     }
@@ -424,17 +439,27 @@ function chanceOf(odds, kind, amount) {
 }
 
 /** Whether to tell someone who asked about `amount` of `kind` at `chance` percent. */
-function shapeOddsNotify(odds, kind, amount, chance, forecast, tz) {
+function shapeOddsNotify(odds, kind, amount, chance, tz) {
     const by = chanceOf(odds, kind, amount);
     if (!by) return null;
     const p = by[by.length - 1];
-    const at = odds.times[forecast.settled(by)];
+    // The first hour that already has the percent named: an earlier one would overstate it (forecast.js settled())
+    const at = odds.times[by.findIndex(c => Math.round(c * 100) === Math.round(p * 100))];
     const when = new Date(at * 1000).toLocaleString('en-US', { weekday: 'long', hour: 'numeric', timeZone: tz });
     const percent = Math.min(99, Math.round(p * 100));     // never certain
+    // Rain counts melted snow: say so when there may be some (the overview's rule)
+    const what = kind === 'rain' && (odds.snow?.chance?.['1']?.at(-1) ?? 0) >= 0.1 ? 'rain and melted snow' : kind;
     return {
         notify: p * 100 >= chance, chance: percent, kind, amount, by: at,
-        text: `${percent}% chance of at least ${amount} in of ${kind} by ${when.replace(/ at |, /, ' ')}`,
+        text: `${percent}% chance of at least ${amount} in of ${what} by ${when.replace(/ at |, /, ' ')}`,
     };
+}
+
+/** What is wrong with an ask for `amount` inches of `kind` at `chance` percent, or null */
+function oddsAskError(kind, amount, chance) {
+    const [least, most] = kind === 'snow' ? [1, 12] : [0.1, 3];
+    if (!['rain', 'snow'].includes(kind) || !(amount >= least && amount <= most)) return 'Give rain (0.1 to 3) or snow (1 to 12), in inches';
+    return chance >= 5 && chance <= 95 ? null : 'chance is 5 to 95 (percent)';
 }
 
 app.get('/api/odds/notify', async (req, res) => {
@@ -442,18 +467,17 @@ app.get('/api/odds/notify', async (req, res) => {
     const kind = req.query.snow !== undefined ? 'snow' : 'rain';
     const amount = Number(req.query[kind]);
     const chance = req.query.chance === undefined ? 60 : Number(req.query.chance);
-    const [least, most] = kind === 'snow' ? [1, 12] : [0.1, 3];
     if (!place) return res.status(400).json({ error: 'Invalid lat/lon' });
-    if (!(amount >= least && amount <= most)) return res.status(400).json({ error: `Give rain (0.1 to 3) or snow (1 to 12), in inches` });
-    if (!(chance >= 5 && chance <= 95)) return res.status(400).json({ error: 'chance is 5 to 95 (percent)' });
+    const no = oddsAskError(kind, amount, chance);
+    if (no) return res.status(400).json({ error: no });
     if (rateLimited(req, res)) return;
     try {
-        const [odds, [, forecast], tz] = await Promise.all([fetchOdds(place), sharedModules(), placeZone(place.lat, place.lon)]);
-        const out = shapeOddsNotify(odds, kind, amount, chance, forecast, tz);
+        const [odds, tz] = await Promise.all([fetchOdds(place), placeZone(place.lat, place.lon)]);
+        const out = shapeOddsNotify(odds, kind, amount, chance, tz);
         if (!out) return res.status(503).json({ error: 'Odds unavailable' });
         res.set('Cache-Control', 'no-store').json(out);
     } catch (err) {
-        res.status(503).json({ error: 'Odds unavailable', details: err.message });
+        res.status(err.status === 400 ? 400 : 503).json({ error: 'Odds unavailable', details: err.message });
     }
 });
 
@@ -870,22 +894,23 @@ function shapeNotify(nc, now, within, nextHour) {
     };
 }
 
+// The newest nowcast. A stale ring says nothing about the next hour: nobody is ever told anything from it
+async function fetchNowcast(p) {
+    const nc = await getJson(`${EXTRACTOR_URL}/nowcast?lat=${p.lat.toFixed(4)}&lon=${p.lon.toFixed(4)}`, 20000);
+    if (!(Date.now() / 1000 - nc.time < MRMS_STALE_S)) throw Object.assign(new Error('Radar is stale'), { status: 503 });
+    return nc;
+}
+
 app.get('/api/nowcast/notify', async (req, res) => {
     const [lat, lon] = [Number(req.query.lat), Number(req.query.lon)];
     const within = req.query.within === undefined ? 20 : Number(req.query.within);
     if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180) || !(within >= 5 && within <= 60)) return res.status(400).json({ error: 'Invalid lat/lon/within' });
     if (rateLimited(req, res)) return;
     try {
-        const up = await fetch(`${EXTRACTOR_URL}/nowcast?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, { signal: AbortSignal.timeout(20000) });
-        const nc = await up.json();
-        res.set('Cache-Control', 'no-store');
-        if (!up.ok) return res.status(up.status >= 500 ? 502 : up.status).json(nc);
-        // a stale ring says nothing about the next hour: never notify from it
-        if (!(Date.now() / 1000 - nc.time < MRMS_STALE_S)) return res.status(503).json({ error: 'Radar is stale' });
-        const [, forecast] = await sharedModules();
-        res.json(shapeNotify(nc, Date.now(), within, forecast.nextHour));
+        const [nc, [, forecast]] = await Promise.all([fetchNowcast({ lat, lon }), sharedModules()]);
+        res.set('Cache-Control', 'no-store').json(shapeNotify(nc, Date.now(), within, forecast.nextHour));
     } catch (err) {
-        res.status(502).json({ error: 'Nowcast unavailable', details: err.message });
+        res.status([400, 503].includes(err.status) ? err.status : 502).json({ error: err.status ? err.message : 'Nowcast unavailable', details: err.message });
     }
 });
 
@@ -901,13 +926,14 @@ const validZone = z => {
 // Indiana and Dakota splits come out wrong); NWS answers cover those
 const zoneByLongitude = lon => lon > -87.5 ? 'America/New_York' : lon > -101 ? 'America/Chicago'
     : lon > -114.5 ? 'America/Denver' : lon > -140 ? 'America/Los_Angeles' : 'Pacific/Honolulu';
-async function placeZone(lat, lon, waitMs = 1500) {
+async function findZone(lat, lon, waitMs = 1500) {
     let timer;
     const late = new Promise(r => { timer = setTimeout(r, waitMs, null); });
     const zone = await Promise.race([nwsPoint(lat, lon).then(p => p.timeZone, () => null), late]);
     clearTimeout(timer);
-    return validZone(zone) ? zone : zoneByLongitude(lon);
+    return validZone(zone) ? { tz: zone, guess: false } : { tz: zoneByLongitude(lon), guess: true };
 }
+const placeZone = async (lat, lon) => (await findZone(lat, lon)).tz;
 
 // OpenStreetMap Nominatim: identifying User-Agent, at most one request a
 // second across all users (its usage policy), answers cached for a day.
@@ -1096,7 +1122,7 @@ const kmBetween = (lat1, lon1, lat2, lon2) => {
 // NWS /points for a place (its station list and time zone) and place ->
 // station change only when NWS redraws its grid; observations every 10
 // minutes per station. Concurrent askers share one request.
-// ponytail: unbounded Maps, fine at personal-tool scale; add an LRU cap if traffic grows
+// ponytail: the last two are unbounded, fine at personal-tool scale; add an LRU cap if traffic grows
 const pointsCache = new Map();
 const stationCache = new Map();
 const obsCache = new Map();
@@ -1107,6 +1133,8 @@ function nwsPoint(lat, lon) {
     const promise = getJson(`https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`, 10000)
         .then(d => d.properties);
     const entry = { promise, pending: true };
+    pointsCache.delete(key);
+    if (pointsCache.size >= 2000) pointsCache.delete(pointsCache.keys().next().value);
     pointsCache.set(key, entry);
     promise.then(() => Object.assign(entry, { pending: false, ok: true, at: Date.now() }),
         err => {
@@ -1345,11 +1373,345 @@ app.get('/api/radar/alerts', async (req, res) => {
     }
 });
 
+// ============ Push alerts ============
+// Rain or snow about to start, and the odds of an amount, sent to the devices that asked (Web Push).
+// A device is known by its push endpoint, which works like a password: whoever holds it can read and
+// change that device's alerts. So it comes in request bodies only, and is never logged or listed.
+const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');   // what every subscription is tied to: losing it loses them all
+const PUSH_FILE = path.join(DATA_DIR, 'push.json');     // the devices: endpoint, keys, alerts and what each was last told
+// Who push services can contact about these messages; unset, the address the person subscribed at
+const PUSH_CONTACT = process.env.PUSH_CONTACT || '';
+const PUSH_CONTACT_OK = /^(https:\/\/|mailto:)[^\s<>"]+$/.test(PUSH_CONTACT);
+if (PUSH_CONTACT && !PUSH_CONTACT_OK) console.warn('[PUSH] PUSH_CONTACT ignored: give an https:// or mailto: address');
+// The browsers' push services (Chrome, Firefox, Safari, Edge): the only hosts this server posts to
+const PUSH_HOSTS = /^(fcm\.googleapis\.com|([a-z0-9-]+\.)+(push\.services\.mozilla\.com|push\.apple\.com|notify\.windows\.com))$/;
+const PUSH_DEVICES_MAX = 500, PUSH_PLACES_MAX = 200;    // in all: 200 places cost the extractor under a minute of work every 4
+const DEVICE_ALERTS_MAX = 20, DEVICE_PLACES_MAX = 5;
+const PUSH_EVERY_MS = 2 * MINUTE;                       // a radar scan every 2
+const ODDS_EVERY_MS = 30 * MINUTE;                      // new odds every 6 hours
+const QUIET_FROM = 22, QUIET_TO = 7;                    // hours at the place
+const pushBuckets = new Map(), pushNewBuckets = new Map(), pushTestBuckets = new Map();
+let pushStore = null;   // { keys, devices: id -> device }; null while the files cannot be used, and alerts are off
+
+function writePrivate(file, data) {
+    fs.rmSync(`${file}.tmp`, { force: true });   // a leftover one would keep its own mode
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
+}
+const savePush = () => writePrivate(PUSH_FILE, { devices: [...pushStore.devices.values()] });
+const readPrivate = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { if (err.code === 'ENOENT') return null; throw err; } };
+const pushId = endpoint => crypto.createHash('sha256').update(endpoint).digest('base64url');
+
+async function loadPush() {
+    try {
+        // A damaged file turns alerts off rather than being replaced: new keys would orphan every device
+        let keys = readPrivate(VAPID_FILE);
+        if (!keys) writePrivate(VAPID_FILE, keys = (await import('web-push')).generateVAPIDKeys());
+        const devices = readPrivate(PUSH_FILE)?.devices || [];
+        pushStore = { keys, devices: new Map(devices.map(d => [pushId(d.endpoint), d])) };
+        console.log(`[PUSH] ${devices.length} devices`);
+    } catch (err) {
+        console.error('[PUSH] Alerts are off:', err.code || err.name, 'reading or writing', DATA_DIR);
+    }
+}
+
+/** An endpoint this server may post to (https, a known push service, nothing odd), or null */
+function pushEndpoint(v) {
+    if (typeof v !== 'string' || v.length > 2048 || !/^https:\/\/[\x21-\x7e]+$/.test(v) || !URL.canParse(v)) return null;
+    const u = new URL(v);
+    return PUSH_HOSTS.test(u.hostname) && !u.port && !u.username && !u.password ? u.href : null;
+}
+
+/** A browser's PushSubscription, checked and cut to what is needed, or null */
+function pushSubscription(s) {
+    const endpoint = pushEndpoint(s?.endpoint);
+    const { p256dh, auth } = s?.keys || {};
+    if (!endpoint || ![p256dh, auth].every(k => typeof k === 'string' && /^[\w-]{22,88}$/.test(k))) return null;
+    if (Buffer.from(auth, 'base64url').length !== 16) return null;
+    try {   // throws when the key is not a point on the curve: no message could be encrypted to it
+        const own = crypto.createECDH('prime256v1');
+        own.generateKeys();
+        own.computeSecret(p256dh, 'base64url');
+    } catch { return null; }
+    return { endpoint, keys: { p256dh, auth } };
+}
+
+const refuse = (status, message) => Object.assign(new Error(message), { status });
+const inForecastArea = (lat, lon) => (lat > 24 && lat < 50 && lon > -126 && lon < -66) || (lat > 18 && lat < 23.5 && lon > -161.5 && lon < -154);
+
+/** One alert as it is stored: known fields only, the place to 2 decimals (about a kilometer) */
+function cleanAlert(a) {
+    const [lat, lon] = [a?.lat, a?.lon].map(v => (typeof v === 'number' ? round2(v) : NaN));
+    if (!inForecastArea(lat, lon)) throw refuse(400, 'Alerts cover the lower 48 and Hawaii');
+    const name = [...(typeof a.name === 'string' ? a.name : '').slice(0, 300).replace(/[\p{C}\p{Z}]+/gu, ' ').trim()].slice(0, 60).join('');
+    const place = { name: name || `${lat.toFixed(2)}, ${lon.toFixed(2)}`, lat, lon };
+    if (a.type === 'soon') {
+        const { within = 20 } = a;
+        if (!Number.isInteger(within) || within < 5 || within > 60) throw refuse(400, 'within is 5 to 60 (minutes)');
+        return { type: 'soon', ...place, within };
+    }
+    if (a.type !== 'odds') throw refuse(400, 'type is soon or odds');
+    const { kind } = a, amount = typeof a.amount === 'number' ? round2(a.amount) : NaN;
+    const chance = Number.isInteger(a.chance ?? 60) ? a.chance ?? 60 : NaN;
+    const no = oddsAskError(kind, amount, chance);
+    if (no) throw refuse(400, no);
+    return { type: 'odds', ...place, kind, amount, chance };
+}
+const placeKey = a => `${a.lat},${a.lon}`;
+const alertKey = a => [a.type, placeKey(a), a.kind, a.amount, a.chance].join('|');   // the same alert keeps what it was told
+
+/**
+ * Whether to tell of rain starting, and the alert's state after. One alert per wet spell: a spell is
+ * over after 30 minutes with none falling or about to, or 2 hours when the rain told of never came.
+ * st: {at: last falling or about to, wet: it did fall}
+ */
+function soonStep(st, n, now) {
+    const over = !st.at || now - st.at >= (st.wet ? 30 * MINUTE : 2 * HOUR);
+    if (n.raining) return { send: false, st: { at: now, wet: true } };
+    if (!n.notify) return { send: false, st };
+    return over ? { send: true, st: { at: now, wet: false } } : { send: false, st: { ...st, at: now } };
+}
+
+/**
+ * The same for the odds of an amount. Told once, then again only after the chance has dropped well under
+ * the one asked for (10 points, so odds hovering around it stay quiet), or half a day past the storm told
+ * of, when it must be another. st: {by: when that one was due (epoch s)}, {} when nothing was told
+ */
+function oddsStep(st, o, chance, now) {
+    const done = o.chance < Math.max(chance - 10, chance / 2) || now > st.by * 1000 + 12 * HOUR;
+    if (st.by && !done) return { send: false, st };
+    return o.notify ? { send: true, st: { by: o.by } } : { send: false, st: {} };
+}
+
+const localMinutes = (now, tz) => {
+    const [h, m] = new Date(now).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: tz }).split(':');
+    return h * 60 + Number(m);
+};
+const quietAt = (now, tz) => { const m = localMinutes(now, tz); return m >= QUIET_FROM * 60 || m < QUIET_TO * 60; };
+
+/** Send one message: 'ok', 'gone' (the device is forgotten), or 'failed' (left alone for a while) */
+async function sendPush(dev, msg, { ttl, urgency = 'normal' }) {
+    const id = pushId(dev.endpoint), now = Date.now();
+    const { host } = new URL(dev.endpoint);
+    let status, wait = 0;
+    try {
+        if (!pushEndpoint(dev.endpoint)) throw new Error('Not a push service');   // the file was edited
+        const { endpoint, headers, body } = (await import('web-push')).generateRequestDetails(dev, JSON.stringify({ ...msg, at: now }), {
+            vapidDetails: { subject: PUSH_CONTACT_OK ? PUSH_CONTACT : dev.site, ...pushStore.keys },
+            TTL: Math.round(ttl / 1000), urgency,
+            // a newer message replaces an undelivered one. Keyed: the service must not read the place from it
+            topic: crypto.createHmac('sha256', dev.keys.auth).update(msg.tag).digest('base64url').slice(0, 32),
+        });
+        delete headers['Content-Length'];   // fetch sets it
+        const res = await fetch(endpoint, { method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(10000) });
+        res.body?.cancel().catch(() => {});
+        status = res.status;
+        wait = Number(res.headers.get('retry-after')) * 1000 || 0;
+    } catch (err) {
+        status = err.cause?.code || err.name;   // not the message, which may quote the endpoint
+    }
+    if (status >= 200 && status < 300) {
+        Object.assign(dev, { fails: 0, failing: 0, retryAt: 0 });
+        return 'ok';
+    }
+    dev.fails += 1;
+    dev.failing ||= now;
+    const gone = status === 404 || status === 410 || (dev.fails >= 5 && now - dev.failing > 7 * DAY);
+    dev.retryAt = now + Math.min(6 * HOUR, Math.max(wait, 2 * MINUTE * 2 ** Math.min(dev.fails - 1, 8)));
+    console.log(`[PUSH] ${host} answered ${status} for device ${id.slice(0, 6)}${gone ? ': forgotten' : ''}`);
+    if (gone) pushStore.devices.delete(id);
+    return gone ? 'gone' : 'failed';
+}
+
+// ---- The checking loop: each place once, however many devices ask about it ----
+const pushPlaces = new Map();   // place -> { soon, odds: when to look again, tz, tzUntil }
+let pushChecking = false;
+async function checkPush() {
+    if (!pushStore || pushChecking) return;
+    pushChecking = true;
+    const pass = { down: 0, dirty: false };
+    try {
+        const places = new Map([...pushStore.devices.values()].flatMap(d => d.alerts).map(a => [placeKey(a), a]));
+        for (const key of pushPlaces.keys()) if (!places.has(key)) pushPlaces.delete(key);
+        const todo = [...places];
+        // Two at a time, and not on to the rest while the extractor is down
+        await Promise.all([0, 1].map(async () => {
+            while (todo.length && pass.down < 3) await checkPushPlace(...todo.shift(), pass);
+        }));
+        if (pass.dirty) savePush();
+    } catch (err) {
+        console.error('[PUSH]', err.code || err.message);
+    } finally {
+        pushChecking = false;
+    }
+}
+
+async function checkPushPlace(key, { lat, lon }, pass) {
+    const seen = pushPlaces.get(key) || { soon: 0, odds: 0, tzUntil: 0 };
+    pushPlaces.set(key, seen);
+    if (Date.now() > seen.tzUntil) {
+        const { tz, guess } = await findZone(lat, lon);
+        Object.assign(seen, { tz, tzUntil: Date.now() + (guess ? 10 * MINUTE : 7 * DAY) });
+    }
+    const now = Date.now(), night = quietAt(now, seen.tz);
+    // In quiet hours an alert is not looked at: what is still true at 7 AM is told then
+    const awake = type => [...pushStore.devices.values()].filter(d => d.retryAt <= now && !(d.quiet && night))
+        .flatMap(d => d.alerts.filter(a => a.type === type && placeKey(a) === key).map(a => ({ d, a })));
+    const ask = async (type, fetcher, every) => {
+        if (seen[type] > now || !awake(type).length) return null;
+        try {
+            const got = await fetcher({ lat, lon });
+            seen[type] = now + every(got) - 30000;   // passes do not come at exact times
+            return got;
+        } catch (err) {
+            if (!err.status) pass.down++;
+            seen[type] = now + (err.status === 400 ? 6 * HOUR : type === 'odds' ? 10 * MINUTE : 0);
+            return null;
+        }
+    };
+    const [nc, odds, [, forecast]] = await Promise.all([
+        ask('soon', fetchNowcast, n => (n.rain ? PUSH_EVERY_MS : 2 * PUSH_EVERY_MS)),   // dry for 2 hours: every other pass
+        ask('odds', fetchOdds, () => ODDS_EVERY_MS), sharedModules()]);
+
+    // (every step from here to the save is synchronous: a device saved meanwhile is seen whole or not at all)
+    const sends = [];
+    const step = (a, { send, st }) => {
+        const was = a.st;
+        if (st !== was) { a.st = st; pass.dirty = true; }
+        return send && (() => { a.st = was; });
+    };
+    if (nc && nc.rate?.[0] != null) for (const { d, a } of awake('soon')) {
+        const n = shapeNotify(nc, now, a.within, forecast.nextHour);
+        const undo = step(a, soonStep(a.st, n, now));
+        // TTL: a phone that was off must not hear of rain that has already come
+        if (undo) sends.push({ d, type: 'soon', undo: [undo], msg: pushMessage(a, n.text, `soon|${key}`),
+            opts: { urgency: 'high', ttl: Math.min(10 * MINUTE, Math.max(MINUTE, n.start * 1000 - now)) } });
+    }
+    // Odds that end soon come from an old run: the extractor has stopped getting new ones
+    if (odds && odds.times.at(-1) * 1000 - now > 30 * HOUR) {
+        const told = new Map();   // device and kind -> its message: several amounts at once are one storm, the largest names it
+        for (const { d, a } of awake('odds').sort((x, y) => y.a.amount - x.a.amount)) {
+            const o = shapeOddsNotify(odds, a.kind, a.amount, a.chance, seen.tz);
+            const undo = o && step(a, oddsStep(a.st, o, a.chance, now));
+            if (!undo) continue;
+            const id = `${pushId(d.endpoint)}|${a.kind}`, one = told.get(id);
+            if (one) { one.undo.push(undo); continue; }
+            const untilQuiet = d.quiet ? Math.max(30, QUIET_FROM * 60 - localMinutes(now, seen.tz)) * MINUTE : Infinity;
+            told.set(id, { d, type: 'odds', undo: [undo], msg: pushMessage(a, o.text, `odds|${key}|${a.kind}`), opts: { ttl: Math.min(6 * HOUR, untilQuiet) } });
+        }
+        sends.push(...told.values());
+    }
+    if (!sends.length) return;
+    // Before sending: a restart in between loses one alert rather than repeating it
+    try { savePush(); } catch (err) { sends.forEach(s => s.undo.forEach(u => u())); throw err; }
+    await Promise.all(sends.map(async s => {
+        if (await sendPush(s.d, s.msg, s.opts) === 'failed') {
+            s.undo.forEach(u => u());   // told again after the wait, if it is still true
+            seen[s.type] = 0;
+        }
+    }));
+    pass.dirty = true;
+}
+
+const pushMessage = (a, body, tag) => ({ title: a.name, body, tag, url: `/?${new URLSearchParams({ at: placeKey(a), name: a.name })}` });
+
+// ---- Routes ----
+app.get('/api/push/key', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!pushStore) return res.status(503).json({ error: 'Alerts are not available on this server' });
+    res.json({ key: pushStore.keys.publicKey });
+});
+
+function pushRoute(name, handler) {
+    app.post(`/api/push/${name}`, (req, res, next) => { if (!rateLimited(req, res, pushBuckets, 30, 0.2)) next(); },
+        express.json({ limit: '16kb', inflate: false }), async (req, res) => {
+            res.set('Cache-Control', 'no-store');
+            try {
+                if (!pushStore) throw refuse(503, 'Alerts are not available on this server');
+                res.json(await handler(req.body || {}, req));
+            } catch (err) {
+                if (!err.status) console.error(`[PUSH] ${name}:`, err.code || err.name);
+                res.status(err.status || 500).json({ error: err.status ? err.message : 'Alerts are unavailable right now' });
+            }
+        });
+}
+const shapeDevice = d => ({ alerts: (d?.alerts || []).map(({ st, ...a }) => a), quiet: d?.quiet ?? true });
+const pushSite = req => { const h = String(req.headers.host || '').replace(/:\d+$/, ''); return `https://${/^[a-z0-9.-]{1,253}$/i.test(h) ? h : 'localhost'}`; };
+const newDevice = req => {
+    if (pushStore.devices.size >= PUSH_DEVICES_MAX) throw refuse(503, 'This server has all the devices it can take');
+    if (!takeToken(req.ip, pushNewBuckets, 10, 10 / 3600)) throw refuse(429, 'Too many new devices. Try again later.');
+};
+const SENT = { ok: { ok: true }, gone: refuse(410, 'The push service no longer knows this device'), failed: refuse(502, 'The push service did not take the message. Try again later.') };
+
+// Save or replace a device's alerts. A new device first gets a message saying so: it shows the person
+// that alerts reach them, and a made-up endpoint is refused by its push service and never stored.
+pushRoute('save', async (body, req) => {
+    const sub = pushSubscription(body.subscription);
+    if (!sub) throw refuse(400, 'Not a push subscription this server can use');
+    if (!Array.isArray(body.alerts) || body.alerts.length > DEVICE_ALERTS_MAX) throw refuse(400, `Give up to ${DEVICE_ALERTS_MAX} alerts`);
+    const id = pushId(sub.endpoint), { devices } = pushStore;
+    const alerts = [...new Map(body.alerts.map(cleanAlert).map(a => [alertKey(a), a])).values()];
+    if (!alerts.length) {   // nothing to tell this device: nothing to keep
+        if (devices.delete(id)) savePush();
+        return shapeDevice(null);
+    }
+    const mine = new Set(alerts.map(placeKey));
+    if (mine.size > DEVICE_PLACES_MAX) throw refuse(400, `Give up to ${DEVICE_PLACES_MAX} places`);
+    const all = new Set([...devices].flatMap(([k, d]) => (k === id ? [] : d.alerts.map(placeKey))).concat(...mine));
+    if (all.size > PUSH_PLACES_MAX) throw refuse(503, 'This server watches all the places it can');
+    if (!devices.has(id)) {
+        newDevice(req);
+        const names = [...new Set(alerts.map(a => a.name))].join('; ');
+        const dev = { ...sub, site: pushSite(req), alerts: [], fails: 0, failing: 0, retryAt: 0 };
+        const sent = await sendPush(dev, { ...pushMessage(alerts[0], `For ${names}`, 'wx-on'), title: 'Weather alerts are on' }, { ttl: 5 * MINUTE });
+        if (sent !== 'ok') throw SENT[sent];
+        if (!devices.has(id)) devices.set(id, dev);
+    }
+    const dev = devices.get(id), told = new Map(dev.alerts.map(a => [alertKey(a), a.st]));
+    Object.assign(dev, sub, { quiet: body.quiet !== false, alerts: alerts.map(a => ({ ...a, st: told.get(alertKey(a)) || {} })) });
+    savePush();
+    for (const key of mine) Object.assign(pushPlaces.get(key) || {}, { soon: 0, odds: 0 });   // looked at in the next pass
+    return shapeDevice(dev);
+});
+
+pushRoute('get', body => shapeDevice(pushStore.devices.get(pushId(pushEndpoint(body.endpoint) || ''))));
+
+pushRoute('delete', body => {
+    if (pushStore.devices.delete(pushId(pushEndpoint(body.endpoint) || ''))) savePush();
+    return { ok: true };
+});
+
+// The browser gave the device a new endpoint: its alerts move over, for whoever knows the old one
+pushRoute('move', (body, req) => {
+    const sub = pushSubscription(body.subscription), from = pushEndpoint(body.from), { devices } = pushStore;
+    if (!sub || !from) throw refuse(400, 'Not a push subscription this server can use');
+    const old = devices.get(pushId(from)), id = pushId(sub.endpoint);
+    if (!old || from === sub.endpoint) return shapeDevice(devices.get(id));
+    if (!takeToken(req.ip, pushNewBuckets, 10, 10 / 3600)) throw refuse(429, 'Too many new devices. Try again later.');
+    devices.delete(pushId(from));
+    if (!devices.has(id)) devices.set(id, { ...old, ...sub, fails: 0, failing: 0, retryAt: 0 });
+    savePush();
+    return shapeDevice(devices.get(id));
+});
+
+pushRoute('test', async body => {
+    const id = pushId(pushEndpoint(body.endpoint) || ''), dev = pushStore.devices.get(id);
+    if (!dev) throw refuse(404, 'This device has no alerts. Save some first.');
+    if (!takeToken(id, pushTestBuckets, 5, 1 / 60)) throw refuse(429, 'Too many tests. Try again in a minute.');
+    const sent = await sendPush(dev, { ...pushMessage(dev.alerts[0], 'This is what a weather alert looks like.', 'wx-test'), title: 'Test alert' }, { ttl: 5 * MINUTE });
+    savePush();
+    if (sent !== 'ok') throw SENT[sent];
+    return SENT.ok;
+});
+
+// The body parser's errors quote the body, and Express would log them: say only that it was wrong
+app.use('/api/push', (err, req, res, next) => res.status(err.status || 400).json({ error: err.status === 413 ? 'Too large' : 'Invalid request' }));
+
 // ============ Startup ============
 // Drop idle rate-limit buckets, stale login failures and expired sessions
 function sweep() {
     const now = Date.now();
-    for (const buckets of [apiBuckets, tileBuckets, ogBuckets]) {
+    for (const buckets of [apiBuckets, tileBuckets, ogBuckets, pushBuckets, pushNewBuckets, pushTestBuckets]) {
         for (const [ip, b] of buckets) if (now - b.lastRefill > HOUR) buckets.delete(ip);
     }
     for (const ip of loginFailures.keys()) recentFailures(ip);
@@ -1361,6 +1723,7 @@ if (require.main === module) {
     setTimeout(warmRadarTiles, 5000);
     setInterval(warmRadarTiles, MINUTE);
     setInterval(sweep, 10 * MINUTE);
+    loadPush().then(() => { setTimeout(checkPush, 20000); setInterval(checkPush, PUSH_EVERY_MS); });
 }
 
 // ============ Link-preview card (/api/og.png) ============
@@ -1471,18 +1834,15 @@ async function ogSvg(place, body, hist, tz, now) {
 // that the cache or the rate limit answers must not queue a reverse geocode.
 function ogPlace(q) {
     if (typeof q.at === 'string') {
-        const m = /^(-?\d{1,2}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?)$/.exec(q.at);
-        if (!m) return null;
-        const lat = Number(m[1]), lon = Number(m[2]);
-        if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
-        return { lat, lon, name: null };
+        const at = parseLatLon(q.at);
+        return at && { ...at, name: null };
     }
     if (typeof q.station === 'string') {
         const id = q.station.toUpperCase();
         if (!/^[A-Z]{3,4}$/.test(id)) return null;
         let st = null;
         try { st = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'refs-stations.json'), 'utf8')).stations; } catch { /* list not built yet */ }
-        const hit = st?.[id] || st?.[`K${id}`];
+        const hit = airportOf(st, id);
         return hit ? { lat: hit.lat, lon: hit.lon, name: id } : { ...NYC };
     }
     return { ...NYC };
@@ -1538,4 +1898,4 @@ app.get('/api/og.png', async (req, res) => {
     }
 });
 
-module.exports = { app, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, shapeOddsNotify, chanceOf, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };
+module.exports = { app, loadPush, checkPush, sweep, pushEndpoint, pushSubscription, cleanAlert, soonStep, oddsStep, quietAt, airportOf, parseLatLon, shapeNotify, oklchHex, ogSvg, shapeRadarFrames, mrmsCropQuery, shapePlume, shapePtype, shapeOddsNotify, chanceOf, pickSettings, takeToken, bucketObservations, mergeMetars, zoneByLongitude, validZone, photonResult, searchKey, parseAirnow, airAt, shapePollen };

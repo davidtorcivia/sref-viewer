@@ -27,6 +27,8 @@ services:
       - EXTRACTOR_URL=http://extractor:3002
       # Pollen card (Google Pollen API); the card stays empty without it
       - GOOGLE_POLLEN_KEY=${GOOGLE_POLLEN_KEY:-}
+      # Whom push services can contact about alerts; empty, the site's own address
+      - PUSH_CONTACT=${PUSH_CONTACT:-}
     volumes:
       - ./data:/app/data
     depends_on:
