@@ -744,6 +744,24 @@ app.get('/api/radar/nexrad/:time/crop.png', (req, res) => {
     proxyMrms(res, `/nexrad/${req.params.time}/crop.png?${query}&r=${rev}`);
 });
 
+// Cloud from space (GOES) and lightning strikes, for pages that draw them themselves
+for (const [path, from] of [['/api/radar/cloud/frames', '/cloud'], ['/api/radar/strikes', '/strikes']]) {
+    app.get(path, async (req, res) => {
+        try {
+            res.set('Cache-Control', 'public, max-age=60').json(await getJson(`${EXTRACTOR_URL}${from}`, 15000));
+        } catch (err) {
+            res.set('Cache-Control', 'no-store').status(502).json({ error: 'Not available', details: err.message });
+        }
+    });
+}
+app.get('/api/radar/cloud/:time/:kind.png', (req, res) => {
+    const { time, kind } = req.params;
+    const query = mrmsCropQuery(req.query);
+    if (!/^\d{10}$/.test(time) || !['crop', 'flow'].includes(kind) || !query || req.query.mean) return res.status(400).end();
+    if (!takeToken(req.ip, tileBuckets, 1500, 60)) return res.status(429).end();
+    proxyMrms(res, `/cloud/${time}/${kind}.png?${query}`);
+});
+
 const lonToX = (lon, z) => Math.floor((lon + 180) / 360 * 2 ** z);
 function latToY(lat, z) {
     const r = lat * Math.PI / 180;

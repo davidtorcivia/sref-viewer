@@ -150,7 +150,8 @@ plus up to 6 older runs visitors ask for (another 1.3 GB) and about 2 GB of map 
 day, each fetched once: 0.9 GB and a minute or two each, so about 3.5 GB a day before the map fields. The odds of
 thunderstorms add about 50 MB a day, lightning and the Storm Prediction Center's outlooks under 10, the hourly updates
 340 (temperature 145, NBM's rain and snow 75, HRRR's rain 120) and storm mode 180, or 270 from October to May. Leave
-1 GB free for the fetching. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
+1 GB free for the fetching. Cloud from the satellites is another 2.4 GB a day, but only while something has asked for it
+within the last day; its three hours stay in memory, about 60 MB. What it has learned is `data/refs-calibration.npz`; without it, it starts from the shipped
 `extractor/seed.npz`. One from before the ranges were learned in the US only keeps its local errors and takes the
 rest from the seed. A `data/cache.json` left from the SREF days can be deleted.
 
@@ -218,7 +219,7 @@ Tests (GitHub Actions runs them on every push):
 (cd backend && npm test)
 for t in forecast charts radar-gl; do node frontend/$t.test.cjs; done
 docker build -t extractor extractor
-for t in test_members test_rain test_storms test_fields test_forecast_crops; do
+for t in test_members test_rain test_storms test_sky test_fields test_forecast_crops; do
   docker run --rm -v "$PWD/extractor:/src:ro" extractor python3 /src/$t.py
 done
 ```
@@ -240,6 +241,7 @@ sref-viewer/
     calibrate.py       # Learned ranges (pure numpy)
     rain.py            # Rain and snow by the hour, and the storm under way
     storms.py          # Thunderstorm odds, hail and wind outlooks, lightning
+    sky.py             # Cloud from the GOES satellites
     storm_wind.json    # How much likelier a report of damaging wind is, by place
     grib.py            # Fetching and grid math
     seed.npz           # The calibration it ships with
@@ -299,6 +301,13 @@ sref-viewer/
 - `GET /api/radar/frames` - LibreWXR frame index (60s shared cache)
 - `GET /api/radar/tile/:time/:z/:x/:y.png?fc=` - Radar tile proxy: cached 3h, and the
   NYC viewport (z7-8) is pre-rendered for every new frame within a couple of minutes of it appearing
+- `GET /api/radar/cloud/frames` - `{frames: [{time}], bounds, step, source}`: cloud from GOES-18 and 19, a frame every 10
+  minutes for 3 hours. Empty for a minute or two if nobody has asked for a day
+- `GET /api/radar/cloud/:time/crop.png?w=&s=&e=&n=&step=` - its tops, RGB: height in 100 m (0 clear, 255 not seen), share of
+  cloud (0-255), temperature as (K - 180) / 0.6 (255 not seen). `flow.png` is the motion to that frame from the one
+  before, in cells per 2 minutes x 8, + 128, a texel for 8 x 8 pixels. `X-Crop: west,south,east,north,step,cell`
+- `GET /api/radar/strikes` - `{span: 300, frames: [{time, cells: [[lat, lon]]}]}`: lightning to the ground in the 5
+  minutes up to each time, for 2 hours, on the radar's 0.01° grid (lower 48). Not flashes within a cloud
 - `GET /api/radar/alerts?lat=&lon=&radius=` - Weather warning polygons (GeoJSON, 2min shared cache)
 - `GET /api/nowcast?lat=&lon=` - Rain and snow in the next 2 hours, a minute at a time from the
   newest radar scan (`time`, epoch s): the radar moved along its motion, handing over to HRRR's
@@ -363,6 +372,7 @@ sref-viewer/
 - REFS members, RRFS: [NOAA RRFS on AWS Open Data](https://registry.opendata.aws/noaa-rrfs/)
 - NBM, RTMA, HRRR, MRMS: NOAA on AWS Open Data; NEXRAD Level 3: Unidata on AWS
 - Hail and wind outlooks: [Storm Prediction Center](https://www.spc.noaa.gov/); lightning strikes: MRMS (NLDN)
+- Cloud: [NOAA GOES-18 and GOES-19 on AWS Open Data](https://registry.opendata.aws/noaa-goes/)
 - Snow measurements for training: [GHCN-Daily](https://www.ncei.noaa.gov/products/land-based-station/global-historical-climatology-network-daily)
 - Radar tiles: [LibreWXR](https://librewxr.net/) (CC-BY-4.0, self-hostable)
 - Basemap: [OpenFreeMap](https://openfreemap.org/) (OpenMapTiles / OpenStreetMap)

@@ -18,6 +18,9 @@ members into ranges that hold as often as they say is calibrate.py.
     GET /mrms/<epoch>/crop.png?w=&s=&e=&n=[&step=]   -> raw scan crop (gray), X-Crop: bounds,step
     GET /mrms/<epoch>/flow.png?w=&s=&e=&n=[&step=][&mean=1]   -> motion (RGB), same bounds
     GET /mrms/palette.png
+    GET /cloud                       -> {"frames": [{"time"}], ...}, the satellites' cloud (sky.py)
+    GET /cloud/<epoch>/crop.png|flow.png?w=&s=&e=&n=[&step=]   -> its tops (RGB) and motion, X-Crop as above
+    GET /strikes                     -> lightning strikes, 5 minutes a frame
 
 Environment:
   CACHE_DIR             everything that can be fetched again
@@ -55,6 +58,7 @@ import numpy as np
 
 import members
 import rain
+import sky
 import storms
 from grib import (earth_winds, fetch_idx_fields, grid_ij, grid_params, grid_values, http_exists,
                   http_get, sample)
@@ -3509,13 +3513,18 @@ def nc_score():
     write_json(NC_SCORE_FILE, s)
 
 
+@functools.lru_cache(maxsize=80)            # a view's loop, crop and motion; up to ~1 MB each
+def cloud_png(kind, *at):
+    return raw_png(sky.crop(*at) if kind == 'crop' else sky.flow(*at))
+
+
 class Handler(BaseHTTPRequestHandler):
     # keep-alive: the backend's fetch (and Cloudflare's container proxy) reuse connections, and an
     # HTTP/1.0 server closing each one after its response races the next request on it
     # ('Network connection lost'). Every response sets Content-Length, which 1.1 needs.
     protocol_version = 'HTTP/1.1'
     def log_message(self, fmt, *args):
-        if not self.path.startswith(('/health', '/status', '/mrms', '/nexrad')):  # polled constantly
+        if not self.path.startswith(('/health', '/status', '/mrms', '/nexrad', '/cloud', '/strikes')):  # polled constantly
             print('[HTTP]', fmt % args, flush=True)
 
     def send_json(self, code, obj, cached=False):
@@ -3653,6 +3662,21 @@ class Handler(BaseHTTPRequestHandler):
             except NotPublished:
                 return self.send_json(404, {'error': 'Not in the radar ring'})
             return self.send_png(body, {'X-Crop': mrms_crop_bounds(*cells, dom)})
+        if url.path == '/cloud':
+            return self.send_json(200, sky.index())
+        if url.path == '/strikes':
+            return self.send_json(200, storms.strike_index())
+        m = re.fullmatch(r'/cloud/(\d{10})/(crop|flow)\.png', url.path)
+        if m:
+            box = mrms_crop_query(parse_qs(url.query))
+            cells = box and sky.crop_box(*box)
+            if not cells:
+                return self.send_json(400, {'error': 'Invalid crop'})
+            try:
+                body = cloud_png(m.group(2), int(m.group(1)), *cells)
+            except sky.Gone:
+                return self.send_json(404, {'error': 'No cloud frame there'})
+            return self.send_png(body, {'X-Crop': sky.crop_bounds(*cells)})
         if url.path == '/nowcast':
             q = parse_qs(url.query)
             try:
@@ -3746,6 +3770,7 @@ if __name__ == '__main__':
         threading.Thread(target=mrms_poller, args=(d,), daemon=True).start()
     for poller in (storms.strike_poller, storms.outlook_poller):
         threading.Thread(target=poller, daemon=True).start()
+    threading.Thread(target=sky.poller, args=(mrms_motion,), daemon=True).start()
     threading.Thread(target=nx_poller, daemon=True).start()
     threading.Thread(target=hrrr_poller, daemon=True).start()
     threading.Thread(target=hrrr_poller, args=('hi',), daemon=True).start()
