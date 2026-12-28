@@ -298,9 +298,6 @@ sref-viewer/
 - `GET /api/place/:place` - `{lat, lon, tz}` of an airport code or `lat,lon`
 - `GET /api/refs/status/:run?date=YYYY-MM-DD` - what the extractor is doing for a
   cycle being built (drives the status-bar progress while a cold cycle loads)
-- `GET /api/radar/frames` - LibreWXR frame index (60s shared cache)
-- `GET /api/radar/tile/:time/:z/:x/:y.png?fc=` - Radar tile proxy: cached 3h, and the
-  NYC viewport (z7-8) is pre-rendered for every new frame within a couple of minutes of it appearing
 - `GET /api/radar/cloud/frames` - `{frames: [{time}], bounds, step, source}`: cloud from GOES-18 and 19, a frame every 10
   minutes for 3 hours. Empty for a minute or two if nobody has asked for a day
 - `GET /api/radar/cloud/:time/crop.png?w=&s=&e=&n=&step=` - its tops, RGB: height in 100 m (0 clear, 255 not seen), share of
@@ -308,6 +305,9 @@ sref-viewer/
   before, in cells per 2 minutes x 8, + 128, a texel for 8 x 8 pixels. `X-Crop: west,south,east,north,step,cell`
 - `GET /api/radar/strikes` - `{span: 300, frames: [{time, cells: [[lat, lon]]}]}`: lightning to the ground in the 5
   minutes up to each time, for 2 hours, on the radar's 0.01° grid (lower 48). Not flashes within a cloud
+- `GET /api/radar/frames` - LibreWXR frame index (60s shared cache)
+- `GET /api/radar/tile/:time/:z/:x/:y.png?fc=` - Radar tile proxy: cached 3h, and the
+  NYC viewport (z7-8) is pre-rendered for every new frame within a couple of minutes of it appearing
 - `GET /api/radar/alerts?lat=&lon=&radius=` - Weather warning polygons (GeoJSON, 2min shared cache)
 - `GET /api/nowcast?lat=&lon=` - Rain and snow in the next 2 hours, a minute at a time from the
   newest radar scan (`time`, epoch s): the radar moved along its motion, handing over to HRRR's
