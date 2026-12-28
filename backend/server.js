@@ -813,12 +813,27 @@ const fieldBuckets = new Map();
 const FIELD_FRAME = '/api/radar/field/:name/:src/:date/:cycle/:fh';
 app.get(`${FIELD_FRAME}/:z/:x/:y.png`, (req, res) =>
     proxyField(req, res, 'png', `&z=${req.params.z}&x=${req.params.x}&y=${req.params.y}`, true));
-app.get(`${FIELD_FRAME}/grid.bin`, (req, res) => proxyField(req, res, 'grid', '', true));
+// The whole map, or with w, s, e, n and step a part of it close up (X-Grid says which)
+app.get(`${FIELD_FRAME}/grid.bin`, (req, res) => {
+    const part = fieldPart(req.query);
+    if (part === null) return res.status(400).end();
+    proxyField(req, res, 'grid', part, true);
+});
 app.get(`${FIELD_FRAME}/point`, (req, res) => {
     const [lat, lon] = [Number(req.query.lat), Number(req.query.lon)];
     if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180)) return res.status(400).end();
     proxyField(req, res, 'point', `&lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, false);
 });
+
+// '' for the whole map, null for a part that is not one (the extractor snaps and limits the rest)
+function fieldPart(q) {
+    const given = ['w', 's', 'e', 'n', 'step'].filter(k => q[k] !== undefined);
+    if (!given.length) return '';
+    if (given.length < 5 || !['0.025', '0.05'].includes(q.step)
+        || !['w', 's', 'e', 'n'].every(k => typeof q[k] === 'string' && COORD.test(q[k]))) return null;
+    const [w, s, e, n] = ['w', 's', 'e', 'n'].map(k => Number(q[k]));
+    return w < e && s < n && e - w <= 10 && n - s <= 10 ? `&w=${w}&s=${s}&e=${e}&n=${n}&step=${q.step}` : null;
+}
 
 async function proxyField(req, res, kind, extra, immutable) {
     const { name, src, date, cycle, fh } = req.params;
@@ -833,6 +848,7 @@ async function proxyField(req, res, kind, extra, immutable) {
             { signal: AbortSignal.timeout(60000) });
         if (!up.ok) return res.status(up.status >= 500 ? 502 : up.status).end();
         res.set('Content-Type', up.headers.get('content-type'));
+        if (up.headers.get('x-grid')) res.set('X-Grid', up.headers.get('x-grid'));
         // A frame's data never changes; a point's answer grows as more fields get cached, and a
         // tile still missing its Hawaii part (the extractor says no-store) fills in later
         const partial = /no-store/.test(up.headers.get('cache-control') || '');

@@ -321,6 +321,10 @@ assert.match(oklchHex('oklch(0.58 0.14 248)'), /^#[0-9a-f]{6}$/);
         `/tile/1759100000/9/150/192.png?nx=abc`, `/tile/1759100000/9/150/192.png?src=librewxr&nx=1`]) {
         assert.strictEqual((await fetch(root + path)).status, 400, path);
     }
+    // a part of a field's grid is whole or refused, never silently the whole map
+    for (const q of ['w=-75', box, `${box}&step=1`, `${box}&step=0.025&step=0.05`, 'w=-90&s=40&e=-73&n=41&step=0.025', 'w=-73&s=40&e=-75&n=41&step=0.05']) {
+        assert.strictEqual((await fetch(`${root}/field/tmp/rrfs/20261228/06/3/grid.bin?${q}`)).status, 400, q);
+    }
     // the preview card refuses a malformed place before any lookup
     for (const q of ['?at=abc', '?at=91,0', '?at=40.7,-74.0,1', '?at=40.7;-74', '?station=J1', '?station=TOOLONG']) {
         assert.strictEqual((await fetch(`${root.replace('/api/radar', '/api')}/og.png${q}`)).status, 400, q);

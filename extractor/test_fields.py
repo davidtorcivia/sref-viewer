@@ -30,6 +30,7 @@ for k, v in (('Nx', 450), ('Ny', 265), ('LoVInDegrees', 262.5), ('LaDInDegrees',
              ('DxInMetres', 12000), ('DyInMetres', 12000), ('iScansNegatively', 0), ('jScansPositively', 1)):
     ec.codes_set(g, k, v)
 ec.codes_set_values(g, np.full(450 * 265, 273.15))
+g_msg = ec.codes_clone(g)
 p = X.grid_params(g)
 LAMBERT_P = dict(p)                       # the nowcast test's HRRR stand-in grid
 lats = ec.codes_get_array(g, 'latitudes')
@@ -246,8 +247,44 @@ assert g[cell(30.0, -145.0)] == -128, 'open Pacific between the grids is empty'
 # Grid-relative winds turn per grid: Hawaii's Mercator winds stay due east
 u, v = unpack(X.field_grid('wind', rrfs))
 assert (u[cell(21.31, -157.86)], v[cell(21.31, -157.86)]) == (2, 0), 'Hawaii winds unrotated'
+# Close up: a part of the same map, finer, out to whole degrees and never past the map
+assert X.field_box(-122.6, 37.2, -121.9, 38.1) == (-123, 37, -121, 39)
+assert X.field_box(-64, 40, -60.5, 41) == (-64, 40, -61, 41), 'cut at the edge of the map'
+assert X.field_box(-80, 35, -69.9, 36) is None and X.field_box(-75, 41, -74, 41) is None and X.field_box(10, 40, 11, 41) is None
+assert X.field_box(float('nan'), 40, -74, 41) is None and X.field_box(-75, 40, float('inf'), 41) is None
+box = X.field_box(-74.5, 40.2, -73.5, 41.1)
+clat, clon = X.field_box_axes(box, 0.025)
+assert (clat[0], clon[0], len(clat), len(clon)) == (42, -75, 81, 81) and abs(clat[-1] - 40) + abs(clon[-1] + 73) < 1e-9
 X.field_grid.cache_clear()
+real_layers = X.grid_layers       # a slope tells every cell from its neighbor
+X.grid_layers = lambda name, frame, lat, lon: [np.rint((lat[:, None] - 40) * 40 - (lon[None, :] + 73) * 20).astype(np.int8)]
+crop = np.cumsum(np.frombuffer(X.gzip.decompress(X.field_crop('tmp', rrfs, box, 0.025)), np.int8), dtype=np.int8).reshape(81, 81)
+whole = unpack(X.field_grid('tmp', rrfs))[0]
+r, c = cell(42.0, -75.0)
+for i, j in ((0, 0), (5, 3), (20, 20)):           # every 4th cell of the crop is one of the whole map's
+    assert abs(int(crop[4 * i, 4 * j]) - int(whole[r + i, c + j])) <= 1, (i, j)
+assert crop[0, 0] - crop[0, 2] == 1, 'finer than the whole map'
+X.grid_layers = real_layers
+X.field_grid.cache_clear()
+X.field_crop.cache_clear()
 X.field_arrays = real_arrays
+# Smoke goes by the name of all aerosols in the .idx; snow on the ground is masked over water, which is none
+assert [X.rrfs_step('SMOKE', fh) for fh in (0, 6)] == [
+    'anl:aerosol=Particulate organic matter dry', '6 hour fcst:aerosol=Particulate organic matter dry']
+assert X.rrfs_step('SNOD', 24) == '24 hour fcst'
+masked = ec.codes_clone(g_msg)
+ec.codes_set(masked, 'missingValue', 9999)
+ec.codes_set(masked, 'bitmapPresent', 1)
+depth = np.full(450 * 265, 0.5)
+depth[:450] = 9999
+ec.codes_set_values(masked, depth)
+for msg, sea in (('SNOD', 0), ('TMP', 9999)):
+    path = os.path.join(os.environ['CACHE_DIR'], f'{msg}_f006.grib2')
+    with open(path, 'wb') as fp:
+        fp.write(ec.codes_get_message(masked))
+    a, _ = X.decoded(path)
+    assert (a[0] == sea).all() and abs(a[1:] - 0.5).max() < 1e-3, msg
+    os.remove(path)
 
 # NBM .idx step text, as published: hours throughout, the probability descriptor after the step
 assert [X.nbm_step(m, 24) for m in X.DAILY_MSGS] == \
