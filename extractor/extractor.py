@@ -162,10 +162,14 @@ RTMA_HI_LAG_S = 1800                        # hourly Hawaii RTMA posts ~36 min a
 FIELD_TILE = 512
 FIELD_MAXZOOM = 9                           # ~0.25km/px at 40N; MapLibre overzooms past this
 FIELD_GRID_STEP = 0.1                       # degrees, numbers/particles grid
+FIELD_CROP_STEPS = (0.025, 0.05)            # degrees, the same grid close up over a part of the map
+FIELD_CROP_MAX = 10                         # degrees a side
 FIELD_CYCLE_TTL_S = 600
 FIELD_DIR = os.path.join(CACHE_DIR, 'fields')
 CLOUD_LEVEL = 'entire atmosphere (considered as a single layer)'
 ACCUMULATED = ('APCP', 'ASNOW')             # run totals from the cycle start
+SMOKE = 'aerosol=Particulate organic matter dry'   # RRFS lists dust and all aerosols under the same name
+ZERO_WHERE_MISSING = ('SNOD',)              # masked over water, where 9999 m would bleed into the shore
 
 
 def rrfs_step(msg, fh):
@@ -173,7 +177,7 @@ def rrfs_step(msg, fh):
     days, which read '0-1 day acc fcst' (instantaneous fields stay in hours)."""
     if msg in ACCUMULATED:
         return f'0-{fh // 24} day acc fcst' if fh % 24 == 0 else f'0-{fh} hour acc fcst'
-    return 'anl' if fh == 0 else f'{fh} hour fcst'
+    return ('anl' if fh == 0 else f'{fh} hour fcst') + (f':{SMOKE}' if msg == 'SMOKE' else '')
 
 
 def nbm_step(msg, fh):
@@ -209,7 +213,8 @@ SOURCES = {
              'levels': {'TMP': '2 m above ground', 'DPT': '2 m above ground', 'UGRD': '10 m above ground',
                         'VGRD': '10 m above ground', 'TCDC': CLOUD_LEVEL, 'REFC': CLOUD_LEVEL,
                         'CSNOW': 'surface', 'SBTA1613': 'top of atmosphere', 'GUST': 'surface',
-                        'APCP': 'surface', 'ASNOW': 'surface'},
+                        'APCP': 'surface', 'ASNOW': 'surface', 'SNOD': 'surface', 'SMOKE': '8 m above ground'},
+             'names': {'SMOKE': 'MASSDEN'},
              'step': rrfs_step},
     'rtma': {'url': RTMA_URL,
              'levels': {'TMP': '2 m above ground', 'DPT': '2 m above ground', 'UGRD': '10 m above ground',
@@ -311,6 +316,20 @@ FIELDS = {
                 'stops': [(0, (0, 0, 0, 0)), (0.099, (200, 225, 255, 0)), (0.1, (200, 225, 255, 190)),
                           (1, (130, 180, 240, 215)), (3, (70, 120, 220, 235)), (6, (90, 60, 200, 245)),
                           (12, (170, 60, 190, 250)), (24, (230, 120, 200, 255)), (48, (255, 220, 245, 255))]},
+    # Snow lying on the ground, not the run's snowfall
+    'snowdep': {'grib': ['SNOD'], 'value': lambda m: m * 39.37, 'band': 0.05, 'sqrt': True,
+                'grid': {'scale': 2, 'suffix': '"', 'peak': True},
+                'unit': 'in', 'label': 'Snow on the ground', 'ticks': [1, 3, 6, 12, 24],
+                'stops': [(0, (0, 0, 0, 0)), (0.49, (225, 236, 250, 0)), (0.5, (225, 236, 250, 150)),
+                          (3, (180, 208, 244, 205)), (6, (130, 172, 232, 230)), (12, (84, 126, 208, 245)),
+                          (24, (70, 80, 170, 250)), (60, (52, 44, 110, 255))]},
+    # Fine smoke near the ground; the ticks are about the EPA's PM2.5 breakpoints
+    'smoke': {'grib': ['SMOKE'], 'value': lambda d: d * 1e9, 'band': 0.25, 'sqrt': True,
+              'grid': {'scale': 0.5, 'suffix': '', 'peak': True},
+              'unit': 'µg/m³', 'label': 'Smoke near the ground', 'ticks': [10, 35, 55, 125, 225],
+              'stops': [(0, (0, 0, 0, 0)), (3.9, (190, 180, 165, 0)), (4, (190, 180, 165, 60)),
+                        (10, (186, 170, 146, 110)), (35, (176, 142, 100, 170)), (55, (160, 112, 70, 205)),
+                        (125, (128, 72, 48, 235)), (225, (88, 42, 40, 250)), (500, (48, 22, 30, 255))]},
 }
 
 _newest = {}        # probe key -> (checked at, (date, cycle))
@@ -570,6 +589,8 @@ def decoded(path):
         g = ec.codes_new_from_message(fp.read())
     try:
         p = grid_params(g)
+        if os.path.basename(path).startswith(ZERO_WHERE_MISSING):
+            ec.codes_set(g, 'missingValue', 0)
         return grid_values(g, p).astype(np.float32), p
     finally:
         ec.codes_release(g)
@@ -645,7 +666,31 @@ def field_grid(name, frame):
     value times its grid scale, or for 'uv' fields earth-relative u then v in
     0.5 m/s. Gusts have no direction of their own: their vectors take the 10 m
     wind's direction at the gust's speed. Sent as pack_grid bytes."""
-    lat, lon = grid_axes()
+    return grid_over(name, frame, *grid_axes())
+
+
+@functools.lru_cache(maxsize=128)   # ~5-20KB each
+def field_crop(name, frame, box, step):
+    """field_grid over a field_box() alone, step degrees apart."""
+    return grid_over(name, frame, *field_box_axes(box, step))
+
+
+def field_box(w, s, e, n):
+    """(west, south, east, north) of a crop, out to whole degrees so that views near each other share
+    one, and within the map; None if it is off the map or more than FIELD_CROP_MAX a side."""
+    if not (w < e and s < n and e - w <= FIELD_CROP_MAX and n - s <= FIELD_CROP_MAX):
+        return None
+    mw, ms, me, mn = (round(v) for v in MAP_BBOX)
+    box = max(math.floor(w), mw), max(math.floor(s), ms), min(math.ceil(e), me), min(math.ceil(n), mn)
+    return box if box[0] < box[2] and box[1] < box[3] else None
+
+
+def field_box_axes(box, step):
+    w, s, e, n = box
+    return n - step * np.arange(round((n - s) / step) + 1), w + step * np.arange(round((e - w) / step) + 1)
+
+
+def grid_over(name, frame, lat, lon):
     pack = lambda q: pack_grid(np.concatenate([a.ravel() for a in q]))
     try:
         q = with_hi(lambda f: grid_layers(name, f, lat, lon), frame, lambda a: a == -128, lat, lon)
@@ -681,7 +726,7 @@ def pack_grid(flat):
 
 # Tap-to-inspect: these always (fetched if needed), the rest only when cached
 POINT_BASE = ('tmp', 'dpt', 'wind')
-POINT_FIELDS = ('tmp', 'dpt', 'wind', 'gust', 'cloud', 'refc', 'qpf', 'snowtot')
+POINT_FIELDS = ('tmp', 'dpt', 'wind', 'gust', 'cloud', 'refc', 'qpf', 'snowtot', 'snowdep', 'smoke')
 
 
 def point_values(frame, lat, lon, overlay, always=POINT_BASE):
@@ -3608,13 +3653,24 @@ class Handler(BaseHTTPRequestHandler):
                     lat = lon = math.nan
                 if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                     return self.send_json(400, {'error': 'Invalid lat/lon'})
+            headers = {}
+            if kind == 'grid' and 'w' in q:
+                try:
+                    box, step = field_box(*(float(q[k][0]) for k in 'wsen')), float(q['step'][0])
+                except (KeyError, ValueError):
+                    box = step = None
+                if box is None or step not in FIELD_CROP_STEPS:
+                    return self.send_json(400, {'error': 'Invalid crop'})
+                lat, lon = field_box_axes(box, step)
+                headers['X-Grid'] = f'{box[0]},{box[3]},{step:g},{len(lon)},{len(lat)}'
             try:
                 if kind == 'point':
                     return self.send_json(200, point_values(frame, lat, lon, name))
                 if kind == 'png':
                     body, ctype = tile_png(name, frame, int(z), int(x), int(y)), 'image/png'
                 else:
-                    body, ctype = field_grid(name, frame), 'application/octet-stream'
+                    body = field_crop(name, frame, box, step) if headers else field_grid(name, frame)
+                    ctype = 'application/octet-stream'
             except Partial as p:
                 body, ctype, partial = p.body, 'image/png' if kind == 'png' else 'application/octet-stream', True
             except NotPublished:
@@ -3629,6 +3685,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Cache-Control', 'no-store')   # the backend's day-long cache skips it
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(body)))
+            for k, v in headers.items():
+                self.send_header(k, v)
             self.end_headers()
             return self.wfile.write(body)
         if url.path == '/mrms':

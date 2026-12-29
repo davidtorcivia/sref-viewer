@@ -299,6 +299,13 @@ sref-viewer/
 - `GET /api/radar/frames` - LibreWXR frame index (60s shared cache)
 - `GET /api/radar/tile/:time/:z/:x/:y.png?fc=` - Radar tile proxy: cached 3h, and the
   NYC viewport (z7-8) is pre-rendered for every new frame within a couple of minutes of it appearing
+- `GET /api/radar/field?mode=now|hourly|extended&field=` - frames of a map field, its legend and grid. Fields:
+  tmp, dpt, wind, gust, cloud, qpf, snowtot, and from the model only `snowdep` (snow on the ground, in) and
+  `smoke` (fine smoke near the ground, µg/m³)
+- `GET /api/radar/field/:name/:src/:date/:cycle/:fh/grid.bin` - a frame's numbers: int8 by rows from the north,
+  -128 off the grid, times the field's `scale`; `wind` and `gust` u then v in 0.5 m/s; gzip of successive differences.
+  The whole map every 0.1°, or with `w,s,e,n` (at most 10° a side) and `step=0.025|0.05` a part of it close up,
+  out to whole degrees: `X-Grid: west,north,step,nx,ny`
 - `GET /api/radar/alerts?lat=&lon=&radius=` - Weather warning polygons (GeoJSON, 2min shared cache)
 - `GET /api/nowcast?lat=&lon=` - Rain and snow in the next 2 hours, a minute at a time from the
   newest radar scan (`time`, epoch s): the radar moved along its motion, handing over to HRRR's
