@@ -237,10 +237,46 @@ def fetch_strikes(now):
     return False
 
 
+# The strikes of each 5 minutes of the last 2 hours, for the map: slot (epoch, the end of its 5 minutes) -> cells
+STRIKE_SLOT = 300
+STRIKE_KEEP = 7200
+_strike_slots = {}
+
+
+def fetch_strike_slots(now):
+    """Take up the slots not here yet, each from the file nearest to it. A file comes about every minute, at any second."""
+    newest = int(now - 30) // STRIKE_SLOT * STRIKE_SLOT
+    want = range(newest, newest - STRIKE_KEEP, -STRIKE_SLOT)
+    for old in [t for t in _strike_slots if t not in want]:
+        del _strike_slots[old]
+    want = [t for t in want if t not in _strike_slots]
+    if not want:
+        return
+    files = {}
+    for day in dict.fromkeys(t // 86400 * 86400 for t in (want[-1] - 90, want[0])):
+        key = lambda t: STRIKE_PRODUCT.format(m='005', day=time.strftime('%Y%m%d', time.gmtime(day)), at=time.strftime('%Y%m%d-%H%M%S', time.gmtime(t)))
+        xml = http_get(f'{MRMS_URL}/?list-type=2&prefix={os.path.dirname(key(day))}/&start-after={key(max(want[-1] - 90, day))}', timeout=20).decode()
+        files.update({calendar.timegm(time.strptime(s, '%Y%m%d-%H%M%S')): day for s in STRIKE_KEY.findall(xml)})
+    for slot in want:
+        t = min(files, key=lambda t: abs(t - slot), default=None)
+        # the one after it may be nearer still and not be up yet
+        if t is None or abs(t - slot) > 90 or t < slot and now - slot < 120 and max(files) == t:
+            continue
+        stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime(t))
+        _strike_slots[slot] = read_strikes(http_get(f'{MRMS_URL}/{STRIKE_PRODUCT.format(m="005", day=time.strftime("%Y%m%d", time.gmtime(files[t])), at=stamp)}', timeout=20))
+
+
+def strike_index():
+    """Oldest first; a slot whose file never came is left out."""
+    slots = dict(_strike_slots)
+    return {'span': STRIKE_SLOT, 'frames': [{'time': t, 'cells': np.round(slots[t].astype(float), 3).tolist()} for t in sorted(slots)]}
+
+
 def strike_poller():
     while True:
         try:
             fetch_strikes(time.time())
+            fetch_strike_slots(time.time())
         except Exception as err:  # noqa: BLE001 - it says nothing meanwhile
             print(f'[LIGHTNING] {err}', flush=True)
         time.sleep(STRIKE_POLL)

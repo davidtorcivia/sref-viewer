@@ -109,6 +109,25 @@ n = len(asked)
 del files[name(now, '005')]
 assert not S.fetch_strikes(now + 60) and len(asked) == n + 1
 
+# ---- The map's: 5 minutes a slot over two hours, each from the file nearest to it, whichever day it is under
+img2 = np.zeros(S.STRIKE_GRID, np.uint16)
+img2[[10, 1000], [20, 3000]] = 7
+files.clear()
+now = calendar.timegm((2026, 7, 2, 1, 1, 0))
+for s, a in ((-3600 - 90, img), (-3600 - 50, img2), (-3600 - 10, img), (-60 + 5, img)):   # 23:59:30, 0:00:10, 0:00:50, 1:00:05
+    files[name(now + s, '005')] = pack(a)
+S.fetch_strike_slots(now)
+got = S.strike_index()
+assert got['span'] == 300 and [f['time'] - now for f in got['frames']] == [-3660, -60], got
+assert got['frames'][0]['cells'] == [[54.895, -129.795], [44.995, -99.995]], got
+assert len(got['frames'][1]['cells']) == 1
+n = len(asked)
+S.fetch_strike_slots(now + 60)
+assert not any('grib2.gz' in u.split('start-after')[0] for u in asked[n:]), 'nothing fetched twice'
+S.fetch_strike_slots(now + 7300)
+assert S.strike_index()['frames'] == []
+now = calendar.timegm((2026, 7, 2, 0, 3, 0))
+
 # ---- What it means for a place: how far, which way, whether it comes
 cells = lambda *p: np.array(p, np.float32).reshape(-1, 2)
 still = [(40.0, -90.0)] * 61

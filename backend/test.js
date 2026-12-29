@@ -318,6 +318,7 @@ assert.match(oklchHex('oklch(0.58 0.14 248)'), /^#[0-9a-f]{6}$/);
     const root = `http://127.0.0.1:${server.address().port}/api/radar`;
     for (const path of [`/nexrad/1759100000/crop.png?${box}`, `/nexrad/1759100000/crop.png?${box}&r=x`,
         `/nexrad/12345/crop.png?${box}&r=1`, `/nexrad/1759100000/crop.png?${box}&r=1&mean=1`,
+        `/cloud/12345/crop.png?${box}`, `/cloud/1759100000/tile.png?${box}`, `/cloud/1759100000/crop.png?w=-75`, `/cloud/1759100000/flow.png?${box}&mean=1`,
         `/tile/1759100000/9/150/192.png?nx=abc`, `/tile/1759100000/9/150/192.png?src=librewxr&nx=1`]) {
         assert.strictEqual((await fetch(root + path)).status, 400, path);
     }
