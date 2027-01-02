@@ -682,7 +682,7 @@ async function serveTile(req, res, sat) {
         const t = await getTile(time, z, x, y, fc, nx);
         if (t.status !== 200) return res.status(t.status === 404 ? 404 : 502).end();
         res.set('Content-Type', t.type || 'image/png');
-        res.set('Cache-Control', path.endsWith('palette.png') ? 'public, max-age=3600' : 'public, max-age=3600, immutable');
+        res.set('Cache-Control', 'public, max-age=3600, immutable');
         res.send(t.body);
     } catch {
         res.status(502).end();
