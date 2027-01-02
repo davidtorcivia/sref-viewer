@@ -330,6 +330,19 @@ assert.match(oklchHex('oklch(0.58 0.14 248)'), /^#[0-9a-f]{6}$/);
     for (const q of ['?at=abc', '?at=91,0', '?at=40.7,-74.0,1', '?at=40.7;-74', '?station=J1', '?station=TOOLONG']) {
         assert.strictEqual((await fetch(`${root.replace('/api/radar', '/api')}/og.png${q}`)).status, 400, q);
     }
+    // a tile the extractor has drawn reaches the page as it is
+    const real = globalThis.fetch, png = Buffer.from('a drawn tile');
+    globalThis.fetch = (url, ...rest) => String(url).includes('/mrms/1759100000/9/150/192.png')
+        ? Promise.resolve(new Response(png, { headers: { 'Content-Type': 'image/png' } })) : real(url, ...rest);
+    try {
+        const tile = await real(`${root}/tile/1759100000/9/150/192.png?v=mrms&nx=7`);
+        assert.strictEqual(tile.status, 200, 'a drawn tile is served');
+        assert.strictEqual(tile.headers.get('content-type'), 'image/png');
+        assert.strictEqual(tile.headers.get('cache-control'), 'public, max-age=3600, immutable');
+        assert.deepStrictEqual(Buffer.from(await tile.arrayBuffer()), png);
+    } finally {
+        globalThis.fetch = real;
+    }
     server.close();
     console.log('backend: all checks passed');
 })();
