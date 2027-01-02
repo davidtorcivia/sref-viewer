@@ -386,7 +386,7 @@ def indexed_png(pixels, palette):
             + png_chunk(b'IDAT', zlib.compress(raw, 9)) + png_chunk(b'IEND', b''))
 
 
-def raw_png(pixels, level=6):
+def raw_png(pixels, level=2):
     """Gray (h, w), RGB (h, w, 3) or RGBA (h, w, 4) uint8 PNG with no color
     chunks, so a page can upload the bytes as texture data unchanged."""
     h, w = pixels.shape[:2]
@@ -3558,6 +3558,57 @@ def nc_score():
     write_json(NC_SCORE_FILE, s)
 
 
+
+def radar_offers(w, s, e, n):
+    """Fast in-RAM check for which optional painted-map layers have signal inside [w, s, e, n]."""
+    now = time.time()
+    # Cloud: GOES frame within last 90 min overlapping box
+    ci = sky.index()
+    cb = ci.get('bounds') or [0, 0, 0, 0]
+    has_cloud = (bool(ci.get('frames'))
+                 and now - ci['frames'][-1]['time'] <= 5400
+                 and not (e < cb[0] or w > cb[2] or n < cb[1] or s > cb[3]))
+    # Lightning: any strike cell inside box within last 2 hours
+    si = storms.strike_index()
+    has_lightning = False
+    for fr in si.get('frames') or ():
+        if now - fr.get('time', 0) > 7200:
+            continue
+        for cell in fr.get('cells') or ():
+            if len(cell) >= 2 and s <= cell[0] <= n and w <= cell[1] <= e:
+                has_lightning = True
+                break
+        if has_lightning:
+            break
+    # Snow depth (>= 0.5 in) and smoke (>= 4 ug/m3) from cached RRFS grids (never blocks on S3)
+    def check_field(name, threshold):
+        try:
+            frames = field_frames(name, 'hourly')
+            if not frames:
+                return None
+            f = frames[0]
+            try:
+                arrs, grid = field_arrays(name, f, cached_only=True)
+            except NotPublished:
+                threading.Thread(target=lambda: field_arrays(name, f), daemon=True).start()
+                return None
+            mw, ms, me, mn = MAP_BBOX
+            bw, bs, be, bn = max(w, mw), max(s, ms), min(e, me), min(n, mn)
+            if bw >= be or bs >= bn:
+                return False
+            lats = np.linspace(bs, bn, max(2, min(40, int((bn - bs) / 0.25) + 1)))
+            lons = np.linspace(bw, be, max(2, min(40, int((be - bw) / 0.25) + 1)))
+            vals = FIELDS[name]['value'](sample(arrs[0], grid, lats[:, None], lons[None, :]))
+            return bool(np.nanmax(vals) >= threshold) if np.any(np.isfinite(vals)) else False
+        except Exception:
+            return None
+    return {
+        'cloud': has_cloud,
+        'lightning': has_lightning,
+        'snow': check_field('snowdep', 0.5),
+        'smoke': check_field('smoke', 4.0),
+    }
+
 @functools.lru_cache(maxsize=80)            # a view's loop, crop and motion; up to ~1 MB each
 def cloud_png(kind, *at):
     return raw_png(sky.crop(*at) if kind == 'crop' else sky.flow(*at))
@@ -3720,6 +3771,15 @@ class Handler(BaseHTTPRequestHandler):
             except NotPublished:
                 return self.send_json(404, {'error': 'Not in the radar ring'})
             return self.send_png(body, {'X-Crop': mrms_crop_bounds(*cells, dom)})
+        if url.path == '/offers':
+            q = parse_qs(url.query)
+            try:
+                w, s, e, n = (float(q[k][0]) for k in ('w', 's', 'e', 'n'))
+            except (KeyError, ValueError):
+                return self.send_json(400, {'error': 'Invalid bounds'})
+            if not (-180 <= w < e <= 180 and -90 <= s < n <= 90):
+                return self.send_json(400, {'error': 'Invalid bounds'})
+            return self.send_json(200, radar_offers(w, s, e, n))
         if url.path == '/cloud':
             return self.send_json(200, sky.index())
         if url.path == '/strikes':

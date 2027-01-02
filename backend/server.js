@@ -682,7 +682,7 @@ async function serveTile(req, res, sat) {
         const t = await getTile(time, z, x, y, fc, nx);
         if (t.status !== 200) return res.status(t.status === 404 ? 404 : 502).end();
         res.set('Content-Type', t.type || 'image/png');
-        res.set('Cache-Control', 'public, max-age=3600');
+        res.set('Cache-Control', path.endsWith('palette.png') ? 'public, max-age=3600' : 'public, max-age=3600, immutable');
         res.send(t.body);
     } catch {
         res.status(502).end();
@@ -1418,6 +1418,94 @@ app.get('/api/radar/alerts', async (req, res) => {
     }
 });
 
+
+// Fast single-shot probe for optional painted-map layers in/near the viewport (<1ms in extractor RAM)
+app.get('/api/radar/offers', async (req, res) => {
+    const query = mrmsCropQuery({ w: req.query.w, s: req.query.s, e: req.query.e, n: req.query.n });
+    if (!query) return res.status(400).json({ error: 'Invalid bounds' });
+    try {
+        const data = await getJson(`${EXTRACTOR_URL}/offers?${query}`, 5000);
+        res.set('Cache-Control', 'public, max-age=60').json(data);
+    } catch (err) {
+        res.set('Cache-Control', 'no-store').status(502).json({ error: 'Offers unavailable', details: err.message });
+    }
+});
+
+// Single-roundtrip place bundle for mobile clients: forecast, history, alerts, nowcast & air in parallel
+app.get('/api/place-bundle', async (req, res) => {
+    const [lat, lon] = [Number(req.query.lat), Number(req.query.lon)];
+    if (req.query.lat === '' || req.query.lon === '' || !(Math.abs(lat) <= 90 && Math.abs(lon) <= 180)) {
+        return res.status(400).json({ error: 'Invalid lat/lon' });
+    }
+    if (rateLimited(req, res)) return;
+    const radius = Math.min(1500, Math.max(50, parseInt(req.query.radius, 10) || 50));
+    const lat4 = lat.toFixed(4);
+    const lon4 = lon.toFixed(4);
+    const alertsKey = `${lat.toFixed(1)},${lon.toFixed(1)},${radius}`;
+
+    const fetchForecast = (async () => {
+        const tz = await placeZone(lat, lon);
+        const up = await fetch(`${EXTRACTOR_URL}/forecast?lat=${lat4}&lon=${lon4}&tz=${encodeURIComponent(tz)}`,
+            { signal: AbortSignal.timeout(45000) });
+        const body = await up.json();
+        if (!up.ok) throw new Error(body.error || `HTTP ${up.status}`);
+        body.tz = tz;
+        return body;
+    })();
+
+    const fetchHistory = (async () => {
+        const s = await nearestStation(lat, lon);
+        const features = await stationObservations(s.id);
+        return {
+            station: { id: s.id, name: s.name, km: Math.round(kmBetween(lat, lon, s.lat, s.lon) * 10) / 10 },
+            hours: bucketObservations(features, Date.now()),
+        };
+    })();
+
+    const fetchAlerts = (async () => {
+        const hit = alertsCache.get(alertsKey);
+        if (hit && Date.now() - hit.at < ALERTS_TTL_MS) return hit.data;
+        const data = await getJson(
+            `${LIBRE_HOST}/v2/alerts?lat=${lat.toFixed(1)}&lon=${lon.toFixed(1)}&radius=${radius}`, 10000);
+        alertsCache.delete(alertsKey);
+        alertsCache.set(alertsKey, { data, at: Date.now() });
+        if (alertsCache.size > 50) alertsCache.delete(alertsCache.keys().next().value);
+        return data;
+    })();
+
+    const fetchNowcast = (async () => {
+        const up = await fetch(`${EXTRACTOR_URL}/nowcast?lat=${lat4}&lon=${lon4}`, { signal: AbortSignal.timeout(15000) });
+        const body = await up.json();
+        if (!up.ok) throw new Error(body.error || `HTTP ${up.status}`);
+        const fresh = Date.now() / 1000 - body.time < MRMS_STALE_S;
+        return fresh ? body : { stale: true };
+    })();
+
+    const fetchAir = (async () => {
+        const [air, pollen] = await Promise.all([
+            airnowSites().then(s => airAt(s, lat, lon)).catch(() => null),
+            pollenAt(lat, lon).catch(() => null),
+        ]);
+        return { air, pollen };
+    })();
+
+    const [fc, hi, al, nc, ar] = await Promise.allSettled([fetchForecast, fetchHistory, fetchAlerts, fetchNowcast, fetchAir]);
+    const forecast = fc.status === 'fulfilled' ? fc.value : null;
+    if (!forecast && hi.status !== 'fulfilled' && nc.status !== 'fulfilled') {
+        return res.status(502).json({ error: 'Place bundle unavailable' });
+    }
+    const building = !forecast || forecast.building || forecast.daily_building;
+    res.set('Cache-Control', building ? 'no-store' : 'public, max-age=60');
+    res.json({
+        forecast,
+        history: hi.status === 'fulfilled' ? hi.value : null,
+        alerts: al.status === 'fulfilled' ? al.value : null,
+        alertsUnavailable: al.status !== 'fulfilled',
+        nowcast: nc.status === 'fulfilled' ? nc.value : null,
+        air: ar.status === 'fulfilled' ? ar.value : null,
+    });
+});
+
 // ============ Push alerts ============
 // Rain or snow about to start, lightning nearby, and the odds of an amount, sent to the devices that asked (Web Push).
 // A device is known by its push endpoint, which works like a password: whoever holds it can read and
@@ -1977,6 +2065,44 @@ app.get('/api/og.png', async (req, res) => {
     } catch (err) {
         console.error('[OG]', err.message);
         res.status(502).end();
+    }
+});
+
+// ============ Diagnostic Logs (opt-in debug builds only) ============
+const DIAG_TOKEN_FILE = path.join(DATA_DIR, '.diag-token');
+const DIAG_LOG_FILE = path.join(DATA_DIR, 'diag-logs.jsonl');
+const diagBuckets = new Map();
+
+function readDiagToken() {
+    if (process.env.DIAG_LOG_TOKEN) return process.env.DIAG_LOG_TOKEN.trim();
+    try { return fs.readFileSync(DIAG_TOKEN_FILE, 'utf8').trim(); } catch { return ''; }
+}
+
+app.post('/api/diag-log', express.json({ limit: '512kb' }), (req, res) => {
+    const expected = readDiagToken();
+    if (!expected) return res.status(404).end();
+    const got = req.get('X-Diag-Token') || '';
+    const a = Buffer.from(got);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(404).end();
+    if (rateLimited(req, res, diagBuckets, 40, 0.5)) return;
+    try {
+        const entry = {
+            receivedAt: new Date().toISOString(),
+            id: crypto.randomBytes(6).toString('hex'),
+            ...(req.body && typeof req.body === 'object' ? req.body : { raw: String(req.body) }),
+        };
+        try {
+            const st = fs.statSync(DIAG_LOG_FILE);
+            if (st.size > 10 * 1024 * 1024) {
+                fs.renameSync(DIAG_LOG_FILE, DIAG_LOG_FILE + '.prev');
+            }
+        } catch { /* file does not exist yet */ }
+        fs.appendFileSync(DIAG_LOG_FILE, JSON.stringify(entry) + '\n', 'utf8');
+        res.json({ ok: true, id: entry.id });
+    } catch (err) {
+        console.error('[DIAG]', err.message);
+        res.status(500).json({ error: 'write failed' });
     }
 });
 
